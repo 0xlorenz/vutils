@@ -1,0 +1,297 @@
+@unsafe
+
+// Syntax categories for fast specialized SIMD line classification
+enum SyntaxStyle: u8 {
+    plain        // no comments (JSON, Text, Markdown, Diff)
+    c_style      // // and /* ... */ (Valk, C, C++, Rust, Go, JS, TS, Java, C#, Zig, ...)
+    c_nested     // // and nested /* ... */ (Rust, Swift, Kotlin, Zig)
+    c_block_only // /* ... */ only (CSS)
+    hash_line    // # line comments (Shell, YAML, TOML, Makefile, Ruby, Perl, R, Elixir, ...)
+    python_style // # line comments + """ / ''' multiline docstrings
+    html_style   // <!-- ... --> (HTML, XML, SVG, Vue, Svelte)
+    sql_style    // -- line comments + /* ... */ (SQL)
+    lua_style    // -- line comments + --[[ ... ]] (Lua)
+    dash_brace   // -- line comments + {- ... -} (Haskell)
+    semi_line    // ; line comments (Assembly, Lisp, Clojure, INI)
+    percent_line // % line comments (Erlang, TeX/LaTeX)
+}
+
+value MAX_LANGS (64)
+
+struct LangInfo {
+    + id: uint
+    + name: String
+    + style: SyntaxStyle
+}
+
++ fn lang_table() Array[LangInfo] {
+    return Array[LangInfo]{
+        LangInfo { id: 0,  name: "Valk",        style: SyntaxStyle.c_style },
+        LangInfo { id: 1,  name: "C",           style: SyntaxStyle.c_style },
+        LangInfo { id: 2,  name: "C Header",    style: SyntaxStyle.c_style },
+        LangInfo { id: 3,  name: "C++",         style: SyntaxStyle.c_style },
+        LangInfo { id: 4,  name: "C++ Header",  style: SyntaxStyle.c_style },
+        LangInfo { id: 5,  name: "Rust",        style: SyntaxStyle.c_nested },
+        LangInfo { id: 6,  name: "Go",          style: SyntaxStyle.c_style },
+        LangInfo { id: 7,  name: "Zig",         style: SyntaxStyle.c_style },
+        LangInfo { id: 8,  name: "JavaScript",  style: SyntaxStyle.c_style },
+        LangInfo { id: 9,  name: "JSX",         style: SyntaxStyle.c_style },
+        LangInfo { id: 10, name: "TypeScript",  style: SyntaxStyle.c_style },
+        LangInfo { id: 11, name: "TSX",         style: SyntaxStyle.c_style },
+        LangInfo { id: 12, name: "Python",      style: SyntaxStyle.python_style },
+        LangInfo { id: 13, name: "Java",        style: SyntaxStyle.c_style },
+        LangInfo { id: 14, name: "Kotlin",      style: SyntaxStyle.c_nested },
+        LangInfo { id: 15, name: "Swift",       style: SyntaxStyle.c_nested },
+        LangInfo { id: 16, name: "C#",          style: SyntaxStyle.c_style },
+        LangInfo { id: 17, name: "PHP",         style: SyntaxStyle.c_style },
+        LangInfo { id: 18, name: "Ruby",        style: SyntaxStyle.hash_line },
+        LangInfo { id: 19, name: "Shell",       style: SyntaxStyle.hash_line },
+        LangInfo { id: 20, name: "Fish",        style: SyntaxStyle.hash_line },
+        LangInfo { id: 21, name: "PowerShell",  style: SyntaxStyle.hash_line },
+        LangInfo { id: 22, name: "Lua",         style: SyntaxStyle.lua_style },
+        LangInfo { id: 23, name: "SQL",         style: SyntaxStyle.sql_style },
+        LangInfo { id: 24, name: "HTML",        style: SyntaxStyle.html_style },
+        LangInfo { id: 25, name: "XML",         style: SyntaxStyle.html_style },
+        LangInfo { id: 26, name: "SVG",         style: SyntaxStyle.html_style },
+        LangInfo { id: 27, name: "CSS",         style: SyntaxStyle.c_block_only },
+        LangInfo { id: 28, name: "SCSS",        style: SyntaxStyle.c_style },
+        LangInfo { id: 29, name: "Vue",         style: SyntaxStyle.html_style },
+        LangInfo { id: 30, name: "Svelte",      style: SyntaxStyle.html_style },
+        LangInfo { id: 31, name: "JSON",        style: SyntaxStyle.plain },
+        LangInfo { id: 32, name: "JSONC",       style: SyntaxStyle.c_style },
+        LangInfo { id: 33, name: "YAML",        style: SyntaxStyle.hash_line },
+        LangInfo { id: 34, name: "TOML",        style: SyntaxStyle.hash_line },
+        LangInfo { id: 35, name: "Markdown",    style: SyntaxStyle.plain },
+        LangInfo { id: 36, name: "Plain Text",  style: SyntaxStyle.plain },
+        LangInfo { id: 37, name: "Makefile",    style: SyntaxStyle.hash_line },
+        LangInfo { id: 38, name: "Dockerfile",  style: SyntaxStyle.hash_line },
+        LangInfo { id: 39, name: "CMake",       style: SyntaxStyle.hash_line },
+        LangInfo { id: 40, name: "Assembly",    style: SyntaxStyle.semi_line },
+        LangInfo { id: 41, name: "Haskell",     style: SyntaxStyle.dash_brace },
+        LangInfo { id: 42, name: "Elixir",      style: SyntaxStyle.hash_line },
+        LangInfo { id: 43, name: "Erlang",      style: SyntaxStyle.percent_line },
+        LangInfo { id: 44, name: "Clojure",     style: SyntaxStyle.semi_line },
+        LangInfo { id: 45, name: "Dart",        style: SyntaxStyle.c_style },
+        LangInfo { id: 46, name: "Scala",       style: SyntaxStyle.c_nested },
+        LangInfo { id: 47, name: "Perl",        style: SyntaxStyle.hash_line },
+        LangInfo { id: 48, name: "R",           style: SyntaxStyle.hash_line },
+        LangInfo { id: 49, name: "Nix",         style: SyntaxStyle.hash_line },
+        LangInfo { id: 50, name: "Protobuf",    style: SyntaxStyle.c_style },
+        LangInfo { id: 51, name: "GraphQL",     style: SyntaxStyle.hash_line },
+        LangInfo { id: 52, name: "GLSL",        style: SyntaxStyle.c_style },
+        LangInfo { id: 53, name: "WGSL",        style: SyntaxStyle.c_style },
+        LangInfo { id: 54, name: "Solidity",    style: SyntaxStyle.c_style },
+        LangInfo { id: 55, name: "INI",         style: SyntaxStyle.semi_line },
+        LangInfo { id: 56, name: "TeX",         style: SyntaxStyle.percent_line },
+        LangInfo { id: 57, name: "Diff",        style: SyntaxStyle.plain },
+        LangInfo { id: 58, name: "Objective-C", style: SyntaxStyle.c_style },
+        LangInfo { id: 59, name: "Batch",       style: SyntaxStyle.plain },
+    }
+}
+
+fn lc_byte(b: u8) u8 $inline {
+    return (b >= 'A' && b <= 'Z') ? (b + 32) : b
+}
+
+fn eq_lc(p: ptr, len: uint, lit: String) bool $inline {
+    if len != lit.bytes : return false
+    let i: uint = 0
+    while i < len {
+        if lc_byte(@ptrv(p, u8, i)) != lit.get(i) : return false
+        i++
+    }
+    return true
+}
+
+// Ultra-fast zero-allocation language detection directly from dirent filename bytes!
+// Returns language ID (0..59) or -1 if unknown / non-source file (skipped without opening!).
++ fn detect_language(leaf_p: ptr, leaf_len: uint) i32 {
+    if leaf_len == 0 : return -1
+
+    // Find last '.' (excluding leading dot)
+    let dot = leaf_len
+    let i = leaf_len
+    while i > 1 {
+        i--
+        if @ptrv(leaf_p, u8, i) == '.' {
+            dot = i
+            break
+        }
+    }
+
+    if dot == leaf_len {
+        // Extensionless well-known files
+        if eq_lc(leaf_p, leaf_len, "makefile") || eq_lc(leaf_p, leaf_len, "gnumakefile") || eq_lc(leaf_p, leaf_len, "justfile") : return 37
+        if eq_lc(leaf_p, leaf_len, "dockerfile") || eq_lc(leaf_p, leaf_len, "containerfile") : return 38
+        return -1
+    }
+
+    let ep = leaf_p.@offset(dot + 1)
+    let elen = leaf_len - dot - 1
+    if elen == 0 || elen > 10 : return -1
+
+    // Check CMakeLists.txt specifically
+    if elen == 3 && eq_lc(leaf_p, leaf_len, "cmakelists.txt") : return 39
+
+    let c0 = lc_byte(@ptrv(ep, u8, 0))
+
+    if elen == 1 {
+        if c0 == 'c' : return 1
+        if c0 == 'h' : return 2
+        if c0 == 's' : return 40
+        if c0 == 'r' : return 48
+        if c0 == 'm' : return 58
+        return -1
+    }
+
+    if elen == 2 {
+        let c1 = lc_byte(@ptrv(ep, u8, 1))
+        if c0 == 'r' && c1 == 's' : return 5
+        if c0 == 'g' && c1 == 'o' : return 6
+        if c0 == 'j' && c1 == 's' : return 8
+        if c0 == 't' && c1 == 's' : return 10
+        if c0 == 'p' && c1 == 'y' : return 12
+        if c0 == 'k' && c1 == 't' : return 14
+        if c0 == 'c' && c1 == 's' : return 16
+        if c0 == 'r' && c1 == 'b' : return 18
+        if c0 == 's' && c1 == 'h' : return 19
+        if c0 == 'm' && c1 == 'd' : return 35
+        if c0 == 'm' && c1 == 'k' : return 37
+        if c0 == 'c' && c1 == 'c' : return 3
+        if c0 == 'h' && c1 == 'h' : return 4
+        if c0 == 'h' && c1 == 's' : return 41
+        if c0 == 'e' && c1 == 'x' : return 42
+        if c0 == 'p' && c1 == 'l' : return 47
+        if c0 == 'p' && c1 == 'm' : return 47
+        if c0 == 'm' && c1 == 'm' : return 58
+        return -1
+    }
+
+    if elen == 3 {
+        if c0 == 'c' {
+            if eq_lc(ep, 3, "cpp") || eq_lc(ep, 3, "cxx") : return 3
+            if eq_lc(ep, 3, "css") : return 27
+            if eq_lc(ep, 3, "clj") : return 44
+            if eq_lc(ep, 3, "cfg") : return 55
+            if eq_lc(ep, 3, "cmd") : return 59
+        } else if c0 == 'h' {
+            if eq_lc(ep, 3, "hpp") || eq_lc(ep, 3, "hxx") : return 4
+            if eq_lc(ep, 3, "htm") : return 24
+            if eq_lc(ep, 3, "hrl") : return 43
+        } else if c0 == 'z' {
+            if eq_lc(ep, 3, "zig") : return 7
+            if eq_lc(ep, 3, "zsh") : return 19
+        } else if c0 == 'j' {
+            if eq_lc(ep, 3, "jsx") : return 9
+        } else if c0 == 't' {
+            if eq_lc(ep, 3, "tsx") : return 11
+            if eq_lc(ep, 3, "txt") : return 36
+            if eq_lc(ep, 3, "tex") : return 56
+        } else if c0 == 'p' {
+            if eq_lc(ep, 3, "php") : return 17
+            if eq_lc(ep, 3, "pyi") || eq_lc(ep, 3, "pyw") : return 12
+            if eq_lc(ep, 3, "ps1") : return 21
+        } else if c0 == 'm' {
+            if eq_lc(ep, 3, "mjs") : return 8
+            if eq_lc(ep, 3, "mts") : return 10
+        } else if c0 == 's' {
+            if eq_lc(ep, 3, "sql") : return 23
+            if eq_lc(ep, 3, "svg") : return 26
+            if eq_lc(ep, 3, "sol") : return 54
+        } else if c0 == 'l' {
+            if eq_lc(ep, 3, "lua") : return 22
+        } else if c0 == 'x' {
+            if eq_lc(ep, 3, "xml") : return 25
+        } else if c0 == 'v' {
+            if eq_lc(ep, 3, "vue") : return 29
+        } else if c0 == 'y' {
+            if eq_lc(ep, 3, "yml") : return 33
+        } else if c0 == 'a' {
+            if eq_lc(ep, 3, "asm") : return 40
+        } else if c0 == 'e' {
+            if eq_lc(ep, 3, "exs") : return 42
+            if eq_lc(ep, 3, "erl") : return 43
+        } else if c0 == 'n' {
+            if eq_lc(ep, 3, "nix") : return 49
+        } else if c0 == 'g' {
+            if eq_lc(ep, 3, "gql") : return 51
+        } else if c0 == 'i' {
+            if eq_lc(ep, 3, "ini") : return 55
+        } else if c0 == 'b' {
+            if eq_lc(ep, 3, "bat") : return 59
+        } else if c0 == 'k' {
+            if eq_lc(ep, 3, "kts") : return 14
+        }
+        return -1
+    }
+
+    if elen == 4 {
+        if c0 == 'v' && eq_lc(ep, 4, "valk") : return 0
+        if c0 == 'j' && eq_lc(ep, 4, "java") : return 13
+        if c0 == 'j' && eq_lc(ep, 4, "json") : return 31
+        if c0 == 'h' && eq_lc(ep, 4, "html") : return 24
+        if c0 == 'y' && eq_lc(ep, 4, "yaml") : return 33
+        if c0 == 't' && eq_lc(ep, 4, "toml") : return 34
+        if c0 == 's' && eq_lc(ep, 4, "scss") : return 28
+        if c0 == 's' && eq_lc(ep, 4, "sass") : return 28
+        if c0 == 'l' && eq_lc(ep, 4, "less") : return 28
+        if c0 == 'b' && eq_lc(ep, 4, "bash") : return 19
+        if c0 == 'f' && eq_lc(ep, 4, "fish") : return 20
+        if c0 == 'd' && eq_lc(ep, 4, "dart") : return 45
+        if c0 == 'd' && eq_lc(ep, 4, "diff") : return 57
+        if c0 == 'g' && eq_lc(ep, 4, "glsl") : return 52
+        if c0 == 'v' && eq_lc(ep, 4, "vert") : return 52
+        if c0 == 'f' && eq_lc(ep, 4, "frag") : return 52
+        if c0 == 'w' && eq_lc(ep, 4, "wgsl") : return 53
+        if c0 == 'c' && eq_lc(ep, 4, "cljs") : return 44
+        if c0 == 'c' && eq_lc(ep, 4, "cljc") : return 44
+        return -1
+    }
+
+    if elen == 5 {
+        if c0 == 's' && eq_lc(ep, 5, "swift") : return 15
+        if c0 == 's' && eq_lc(ep, 5, "scala") : return 46
+        if c0 == 'j' && eq_lc(ep, 5, "jsonc") : return 32
+        if c0 == 'c' && eq_lc(ep, 5, "cmake") : return 39
+        if c0 == 'p' && eq_lc(ep, 5, "proto") : return 50
+        if c0 == 'p' && eq_lc(ep, 5, "patch") : return 57
+        return -1
+    }
+
+    if elen == 6 {
+        if c0 == 's' && eq_lc(ep, 6, "svelte") : return 30
+        if c0 == 'm' && eq_lc(ep, 6, "markup") : return 24
+        return -1
+    }
+
+    if elen == 7 {
+        if c0 == 'g' && eq_lc(ep, 7, "graphql") : return 51
+        return -1
+    }
+
+    if elen == 8 {
+        if c0 == 'm' && eq_lc(ep, 8, "markdown") : return 35
+        return -1
+    }
+
+    return -1
+}
+
++ fn find_lang_by_name(query: String, langs: Array[LangInfo]) i32 {
+    let q = query.lower()
+    each langs as l {
+        if l.name.lower() == q : return l.id.to(i32)
+    }
+    // Also accept extension aliases like `-t valk`, `-t rs`, `-t cpp`, `-t py`, `-t ts`, `-t js`
+    if q == "rs" : return 5
+    if q == "py" : return 12
+    if q == "js" : return 8
+    if q == "ts" : return 10
+    if q == "cpp" || q == "c++" : return 3
+    if q == "cs" || q == "csharp" : return 16
+    if q == "sh" || q == "bash" : return 19
+    if q == "md" : return 35
+    if q == "txt" : return 36
+    if q == "yml" : return 33
+    return -1
+}

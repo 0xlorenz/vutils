@@ -26,9 +26,23 @@
             "dir": "vfind",
             "args": "--debug"
         },
+        "vloc": {
+            "dir": "vloc",
+            "args": "--release --cpu native",
+            "global": true
+        },
+        "vloc-portable": {
+            "dir": "vloc",
+            "args": "--release"
+        },
+        "vloc-debug": {
+            "dir": "vloc",
+            "args": "--debug"
+        },
         "test": [
             "valk build ./vgrep --test --run",
-            "valk build ./vfind --test --run"
+            "valk build ./vfind --test --run",
+            "valk build ./vloc --test --run"
         ]
     }
 }

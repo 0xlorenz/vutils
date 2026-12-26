@@ -7,6 +7,10 @@ vfind-bin
 vfind-portable
 vfind-debug
 /vfind/vfind
+vloc-bin
+vloc-portable
+vloc-debug
+/vloc/vloc
 /bin/
 /out/
 *.o

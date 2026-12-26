@@ -1,0 +1,734 @@
+@unsafe
+
+struct FileCounts {
+    + blanks: uint (0)
+    + comments: uint (0)
+    + code: uint (0)
+    + bytes: uint (0)
+    + is_binary: bool (false)
+}
+
+// Unsigned lane-wise minimum for 512B/iter NUL detection
+fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
+    return $select($lt(a, b), a, b)
+}
+
++ fn simd_has_nul(data: ptr, len: uint) bool {
+    let chk = len < 8192 ? len : 8192
+    if chk == 0 : return false
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: chk }
+    let zero64 = $splat[u8x64](0)
+    let i: uint = 0
+    if chk >= 512 {
+        let lim = chk - 512
+        while i <= lim {
+            let m01 = vec_min64($load[u8x64](view, i), $load[u8x64](view, i + 64))
+            let m23 = vec_min64($load[u8x64](view, i + 128), $load[u8x64](view, i + 192))
+            let m45 = vec_min64($load[u8x64](view, i + 256), $load[u8x64](view, i + 320))
+            let m67 = vec_min64($load[u8x64](view, i + 384), $load[u8x64](view, i + 448))
+            let m = vec_min64(vec_min64(m01, m23), vec_min64(m45, m67))
+            if $unlikely($mask_bits($eq(m, zero64)) != 0) : return true
+            i += 512
+        }
+    }
+    while i + 64 <= chk {
+        if $unlikely($mask_bits($eq($load[u8x64](view, i), zero64)) != 0) : return true
+        i += 64
+    }
+    while i < chk {
+        if @ptrv(data, u8, i) == 0 : return true
+        i++
+    }
+    return false
+}
+
+// Fast 64-lane SIMD forward scan for 1 byte (e.g. '\n')
+fn simd_find1(data: ptr, from: uint, to: uint, c0: u8) uint $inline {
+    if from >= to : return to
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let v0 = $splat[u8x64](c0)
+    let i = from
+    while i + 64 <= to {
+        let m = $mask_bits($eq($load[u8x64](view, i), v0))
+        if m != 0 : return i + m.trailing_zeros()
+        i += 64
+    }
+    while i < to {
+        if @ptrv(data, u8, i) == c0 : return i
+        i++
+    }
+    return to
+}
+
+// Fast 64-lane SIMD forward scan for any of 2 bytes (e.g. '\n' or '*' inside block comments)
+fn simd_find2(data: ptr, from: uint, to: uint, c0: u8, c1: u8) uint $inline {
+    if from >= to : return to
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let v0 = $splat[u8x64](c0)
+    let v1 = $splat[u8x64](c1)
+    let i = from
+    while i + 64 <= to {
+        let a = $load[u8x64](view, i)
+        let m = $mask_bits($eq(a, v0) | $eq(a, v1))
+        if m != 0 : return i + m.trailing_zeros()
+        i += 64
+    }
+    while i < to {
+        let b = @ptrv(data, u8, i)
+        if b == c0 || b == c1 : return i
+        i++
+    }
+    return to
+}
+
+// Fast 64-lane SIMD forward scan for any of 3 bytes (e.g. '\n', '"', '\\' inside strings)
+fn simd_find3(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8) uint $inline {
+    if from >= to : return to
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let v0 = $splat[u8x64](c0)
+    let v1 = $splat[u8x64](c1)
+    let v2 = $splat[u8x64](c2)
+    let i = from
+    while i + 64 <= to {
+        let a = $load[u8x64](view, i)
+        let m = $mask_bits($eq(a, v0) | $eq(a, v1) | $eq(a, v2))
+        if m != 0 : return i + m.trailing_zeros()
+        i += 64
+    }
+    while i < to {
+        let b = @ptrv(data, u8, i)
+        if b == c0 || b == c1 || b == c2 : return i
+        i++
+    }
+    return to
+}
+
+// Fast 64-lane SIMD forward scan for any of 4 bytes (e.g. '\n', '/', '"', '\'' in C-style code)
+fn simd_find4(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8, c3: u8) uint $inline {
+    if from >= to : return to
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let v0 = $splat[u8x64](c0)
+    let v1 = $splat[u8x64](c1)
+    let v2 = $splat[u8x64](c2)
+    let v3 = $splat[u8x64](c3)
+    let i = from
+    while i + 64 <= to {
+        let a = $load[u8x64](view, i)
+        let m = $mask_bits($eq(a, v0) | $eq(a, v1) | $eq(a, v2) | $eq(a, v3))
+        if m != 0 : return i + m.trailing_zeros()
+        i += 64
+    }
+    while i < to {
+        let b = @ptrv(data, u8, i)
+        if b == c0 || b == c1 || b == c2 || b == c3 : return i
+        i++
+    }
+    return to
+}
+
+// ============================================================================
+// Pure-SIMD blank vs non-blank line counter for comment-free formats
+// (JSON, Markdown, Plain Text, Diff): processes 64 bytes/iter with zero
+// per-byte branches!
+// ============================================================================
+fn count_plain_simd(data: ptr, len: uint) (uint, uint) {
+    if len == 0 : return (0, 0)
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let vnl = $splat[u8x64]('\n')
+    let vsp = $splat[u8x64](' ')
+    let vtb = $splat[u8x64]('\t')
+    let vcr = $splat[u8x64]('\r')
+
+    let blanks: uint = 0
+    let code: uint = 0
+    let line_has_code = false
+    let i: uint = 0
+
+    while i + 64 <= len {
+        let v = $load[u8x64](view, i)
+        let nl_m = $mask_bits($eq(v, vnl))
+        let ws_m = $mask_bits($eq(v, vsp) | $eq(v, vtb) | $eq(v, vcr) | $eq(v, vnl))
+        let nonws_m = ~ws_m
+
+        if nl_m == 0 {
+            if nonws_m != 0 : line_has_code = true
+            i += 64
+            continue
+        }
+
+        // Fast bitmask loop over newlines in this 64-byte vector!
+        let cur_shift: uint = 0
+        let rem_nl = nl_m
+        while rem_nl != 0 {
+            let bit = rem_nl.trailing_zeros()
+            // Check if any non-ws bit exists in [cur_shift .. bit)
+            let before_mask: uint = (bit == 64 ? uint.$max : (((1).to(uint) << bit) - 1)) & ~((cur_shift == 0) ? 0.to(uint) : (((1).to(uint) << cur_shift) - 1))
+            if line_has_code || (nonws_m & before_mask) != 0 {
+                code++
+            } else {
+                blanks++
+            }
+            line_has_code = false
+            cur_shift = bit + 1
+            rem_nl = rem_nl & (rem_nl - 1)
+        }
+        // Check trailing bytes after the last newline in this 64-byte chunk
+        if cur_shift < 64 {
+            let after_mask = ~(((1).to(uint) << cur_shift) - 1)
+            if (nonws_m & after_mask) != 0 : line_has_code = true
+        }
+        i += 64
+    }
+
+    while i < len {
+        let b = @ptrv(data, u8, i)
+        if b == '\n' {
+            if line_has_code : code++ else : blanks++
+            line_has_code = false
+        } else if b != ' ' && b != '\t' && b != '\r' {
+            line_has_code = true
+        }
+        i++
+    }
+    // Trailing line without final '\n'
+    if len > 0 && @ptrv(data, u8, len - 1) != '\n' {
+        if line_has_code : code++ else : blanks++
+    }
+    return (blanks, code)
+}
+
+// ============================================================================
+// Single-line comment fast SIMD counter (`#`, `;`, `%`)
+// 64-byte pure-bitmask fast path whenever no comment char appears in the chunk!
+// ============================================================================
+fn count_single_line_comment(data: ptr, len: uint, cch: u8) (uint, uint, uint) {
+    if len == 0 : return (0, 0, 0)
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let vnl = $splat[u8x64]('\n')
+    let vsp = $splat[u8x64](' ')
+    let vtb = $splat[u8x64]('\t')
+    let vcr = $splat[u8x64]('\r')
+    let vcch = $splat[u8x64](cch)
+
+    let blanks: uint = 0
+    let comments: uint = 0
+    let code: uint = 0
+    let line_code = false
+    let in_line = false
+    let i: uint = 0
+
+    while i < len {
+        // 64-byte branchless SIMD fast path when chunk has no comment character
+        if i + 64 <= len {
+            let v = $load[u8x64](view, i)
+            let cm = $mask_bits($eq(v, vcch))
+            if cm == 0 {
+                let nl_m = $mask_bits($eq(v, vnl))
+                let ws_m = $mask_bits($eq(v, vsp) | $eq(v, vtb) | $eq(v, vcr) | $eq(v, vnl))
+                let nonws_m = ~ws_m
+                if nl_m == 0 {
+                    in_line = true
+                    if nonws_m != 0 : line_code = true
+                    i += 64
+                    continue
+                }
+                let cur_shift: uint = 0
+                let rem_nl = nl_m
+                while rem_nl != 0 {
+                    let bit = rem_nl.trailing_zeros()
+                    let before_mask: uint = (bit == 64 ? uint.$max : (((1).to(uint) << bit) - 1)) & ~((cur_shift == 0) ? 0.to(uint) : (((1).to(uint) << cur_shift) - 1))
+                    if line_code || (nonws_m & before_mask) != 0 : code++
+                    else : blanks++
+                    line_code = false
+                    in_line = false
+                    cur_shift = bit + 1
+                    rem_nl = rem_nl & (rem_nl - 1)
+                }
+                if cur_shift < 64 {
+                    in_line = true
+                    let after_mask = ~(((1).to(uint) << cur_shift) - 1)
+                    if (nonws_m & after_mask) != 0 : line_code = true
+                }
+                i += 64
+                continue
+            }
+        }
+
+        // Scalar / SIMD line-end path when comment char is near or tail < 64B
+        let b = @ptrv(data, u8, i)
+        if b == '\n' {
+            if line_code : code++ else : blanks++
+            line_code = false
+            in_line = false
+            i++
+            continue
+        }
+        in_line = true
+        if b == ' ' || b == '\t' || b == '\r' {
+            i++
+            continue
+        }
+        if !line_code && b == cch {
+            comments++
+            line_code = false
+            in_line = false
+            let nl = simd_find1(data, i + 1, len, '\n')
+            i = nl < len ? nl + 1 : len
+            continue
+        }
+        // Non-whitespace, non-leading-comment byte -> rest of line is code
+        code++
+        line_code = false
+        in_line = false
+        let nl = simd_find1(data, i + 1, len, '\n')
+        i = nl < len ? nl + 1 : len
+    }
+
+    if in_line {
+        if line_code : code++ else : blanks++
+    }
+    return (blanks, comments, code)
+}
+
+// ============================================================================
+// C-style SIMD counter (`//`, `/* ... */`, optional nested block comments,
+// string/char literal awareness) with 64-byte zero-trigger bitmask fast path!
+// ============================================================================
+fn count_c_style(data: ptr, len: uint, allow_line: bool, nested: bool) (uint, uint, uint) {
+    if len == 0 : return (0, 0, 0)
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let vnl = $splat[u8x64]('\n')
+    let vsp = $splat[u8x64](' ')
+    let vtb = $splat[u8x64]('\t')
+    let vcr = $splat[u8x64]('\r')
+    let vsl = $splat[u8x64]('/')
+    let vdq = $splat[u8x64]('"')
+    let vsq = $splat[u8x64]('\'')
+
+    let blanks: uint = 0
+    let comments: uint = 0
+    let code: uint = 0
+
+    let block_depth: uint = 0
+    let in_str: u8 = 0
+    let line_code = false
+    let line_comment = false
+    let in_line = false
+    let i: uint = 0
+
+    while i < len {
+        // Inside a block comment: SIMD-jump straight to '\n', '*', or (if nested) '/'
+        if block_depth > 0 {
+            in_line = true
+            line_comment = true
+            let hit = nested
+                ? simd_find3(data, i, len, '\n', '*', '/')
+                : simd_find2(data, i, len, '\n', '*')
+            if hit >= len { i = len; break }
+            let ch = @ptrv(data, u8, hit)
+            if ch == '\n' {
+                if line_code : code++ else : comments++
+                line_code = false
+                line_comment = false
+                in_line = false
+                i = hit + 1
+                continue
+            }
+            if ch == '*' && hit + 1 < len && @ptrv(data, u8, hit + 1) == '/' {
+                block_depth--
+                i = hit + 2
+                continue
+            }
+            if nested && ch == '/' && hit + 1 < len && @ptrv(data, u8, hit + 1) == '*' {
+                block_depth++
+                i = hit + 2
+                continue
+            }
+            i = hit + 1
+            continue
+        }
+
+        // Inside a string/char literal: SIMD-jump straight to quote, '\\', or '\n'
+        if in_str != 0 {
+            in_line = true
+            line_code = true
+            let hit = simd_find3(data, i, len, in_str, '\\', '\n')
+            if hit >= len { i = len; break }
+            let ch = @ptrv(data, u8, hit)
+            if ch == '\n' {
+                code++
+                line_code = false
+                line_comment = false
+                in_line = false
+                in_str = 0
+                i = hit + 1
+                continue
+            }
+            if ch == '\\' {
+                i = hit + 2 < len ? hit + 2 : len
+                continue
+            }
+            in_str = 0
+            i = hit + 1
+            continue
+        }
+
+        // Normal state: 64-byte branchless SIMD fast path when chunk has no '/', '"', '\''!
+        if i + 64 <= len {
+            let v = $load[u8x64](view, i)
+            let trig_m = $mask_bits($eq(v, vsl) | $eq(v, vdq) | $eq(v, vsq))
+            if trig_m == 0 {
+                let nl_m = $mask_bits($eq(v, vnl))
+                let ws_m = $mask_bits($eq(v, vsp) | $eq(v, vtb) | $eq(v, vcr) | $eq(v, vnl))
+                let nonws_m = ~ws_m
+                if nl_m == 0 {
+                    in_line = true
+                    if nonws_m != 0 : line_code = true
+                    i += 64
+                    continue
+                }
+                let cur_shift: uint = 0
+                let rem_nl = nl_m
+                while rem_nl != 0 {
+                    let bit = rem_nl.trailing_zeros()
+                    let before_mask: uint = (bit == 64 ? uint.$max : (((1).to(uint) << bit) - 1)) & ~((cur_shift == 0) ? 0.to(uint) : (((1).to(uint) << cur_shift) - 1))
+                    if line_code || (nonws_m & before_mask) != 0 : code++
+                    else if line_comment : comments++
+                    else : blanks++
+                    line_code = false
+                    line_comment = false
+                    in_line = false
+                    cur_shift = bit + 1
+                    rem_nl = rem_nl & (rem_nl - 1)
+                }
+                if cur_shift < 64 {
+                    in_line = true
+                    let after_mask = ~(((1).to(uint) << cur_shift) - 1)
+                    if (nonws_m & after_mask) != 0 : line_code = true
+                }
+                i += 64
+                continue
+            }
+        }
+
+        // Trigger is near (or tail < 64B): step cleanly
+        let b = @ptrv(data, u8, i)
+        if b == '\n' {
+            if line_code : code++
+            else if line_comment : comments++
+            else : blanks++
+            line_code = false
+            line_comment = false
+            in_line = false
+            i++
+            continue
+        }
+        in_line = true
+        if b == ' ' || b == '\t' || b == '\r' {
+            i++
+            continue
+        }
+        if b == '/' && i + 1 < len {
+            let b1 = @ptrv(data, u8, i + 1)
+            if allow_line && b1 == '/' {
+                line_comment = true
+                let nl = simd_find1(data, i + 2, len, '\n')
+                if line_code : code++ else : comments++
+                line_code = false
+                line_comment = false
+                in_line = false
+                i = nl < len ? nl + 1 : len
+                continue
+            }
+            if b1 == '*' {
+                line_comment = true
+                block_depth = 1
+                i += 2
+                continue
+            }
+        }
+        if b == '"' {
+            line_code = true
+            in_str = b
+            i++
+            continue
+        }
+        if b == '\'' {
+            line_code = true
+            if nested {
+                if i + 2 < len && @ptrv(data, u8, i + 1) != '\\' && @ptrv(data, u8, i + 2) == '\'' {
+                    i += 3
+                    continue
+                }
+                if i + 3 < len && @ptrv(data, u8, i + 1) == '\\' && @ptrv(data, u8, i + 3) == '\'' {
+                    i += 4
+                    continue
+                }
+                i++
+                continue
+            }
+            in_str = b
+            i++
+            continue
+        }
+
+        // Normal code byte -> jump to next '\n', '/', '"', '\''
+        line_code = true
+        let hit = simd_find4(data, i + 1, len, '\n', '/', '"', '\'')
+        if hit >= len { i = len; break }
+        if @ptrv(data, u8, hit) == '\n' {
+            code++
+            line_code = false
+            line_comment = false
+            in_line = false
+            i = hit + 1
+            continue
+        }
+        i = hit
+    }
+
+    if in_line {
+        if line_code : code++
+        else if line_comment : comments++
+        else : blanks++
+    }
+    return (blanks, comments, code)
+}
+
+// ============================================================================
+// Python SIMD counter (`#` + `"""` / `'''` multiline docstrings)
+// ============================================================================
+fn count_python(data: ptr, len: uint) (uint, uint, uint) {
+    let blanks: uint = 0
+    let comments: uint = 0
+    let code: uint = 0
+    let doc_q: u8 = 0 // 0=none, '"' for """, '\'' for '''
+    let i: uint = 0
+
+    while i < len {
+        let line_code = false
+        let line_comment = false
+
+        while i < len {
+            if doc_q != 0 {
+                line_comment = true
+                let hit = simd_find3(data, i, len, '\n', doc_q, '\\')
+                if hit >= len { i = len; break }
+                let ch = @ptrv(data, u8, hit)
+                if ch == '\n' { i = hit + 1; break }
+                if ch == '\\' { i = hit + 2 < len ? hit + 2 : len; continue }
+                if hit + 2 < len && @ptrv(data, u8, hit + 1) == doc_q && @ptrv(data, u8, hit + 2) == doc_q {
+                    doc_q = 0
+                    i = hit + 3
+                    continue
+                }
+                i = hit + 1
+                continue
+            }
+
+            while i < len {
+                let b = @ptrv(data, u8, i)
+                if b == ' ' || b == '\t' || b == '\r' { i++; continue }
+                break
+            }
+            if i >= len : break
+
+            let b = @ptrv(data, u8, i)
+            if b == '\n' { i++; break }
+            if b == '#' {
+                line_comment = true
+                let nl = simd_find1(data, i + 1, len, '\n')
+                i = nl < len ? nl + 1 : len
+                break
+            }
+            if !line_code && (b == '"' || b == '\'') && i + 2 < len && @ptrv(data, u8, i + 1) == b && @ptrv(data, u8, i + 2) == b {
+                line_comment = true
+                doc_q = b
+                i += 3
+                continue
+            }
+            line_code = true
+            let nl = simd_find1(data, i + 1, len, '\n')
+            i = nl < len ? nl + 1 : len
+            break
+        }
+
+        if line_code : code++
+        else if line_comment : comments++
+        else : blanks++
+    }
+    return (blanks, comments, code)
+}
+
+// ============================================================================
+// HTML/XML/SVG/Vue/Svelte (`<!-- ... -->`), SQL (`--` + `/* */`),
+// Lua (`--` + `--[[ ]]`), Haskell (`--` + `{- -}`)
+// ============================================================================
+fn count_html_style(data: ptr, len: uint) (uint, uint, uint) {
+    let blanks: uint = 0
+    let comments: uint = 0
+    let code: uint = 0
+    let in_block = false
+    let i: uint = 0
+
+    while i < len {
+        let line_code = false
+        let line_comment = false
+        while i < len {
+            if in_block {
+                line_comment = true
+                let hit = simd_find2(data, i, len, '\n', '-')
+                if hit >= len { i = len; break }
+                if @ptrv(data, u8, hit) == '\n' { i = hit + 1; break }
+                if hit + 2 < len && @ptrv(data, u8, hit + 1) == '-' && @ptrv(data, u8, hit + 2) == '>' {
+                    in_block = false
+                    i = hit + 3
+                    continue
+                }
+                i = hit + 1
+                continue
+            }
+            while i < len {
+                let b = @ptrv(data, u8, i)
+                if b == ' ' || b == '\t' || b == '\r' { i++; continue }
+                break
+            }
+            if i >= len : break
+            let b = @ptrv(data, u8, i)
+            if b == '\n' { i++; break }
+            if b == '<' && i + 3 < len && @ptrv(data, u8, i + 1) == '!' && @ptrv(data, u8, i + 2) == '-' && @ptrv(data, u8, i + 3) == '-' {
+                line_comment = true
+                in_block = true
+                i += 4
+                continue
+            }
+            line_code = true
+            let hit = simd_find2(data, i + 1, len, '\n', '<')
+            if hit >= len { i = len; break }
+            if @ptrv(data, u8, hit) == '\n' { i = hit + 1; break }
+            i = hit
+        }
+        if line_code : code++
+        else if line_comment : comments++
+        else : blanks++
+    }
+    return (blanks, comments, code)
+}
+
+fn count_dash_style(data: ptr, len: uint, style: SyntaxStyle) (uint, uint, uint) {
+    let blanks: uint = 0
+    let comments: uint = 0
+    let code: uint = 0
+    let in_block = false
+    let i: uint = 0
+
+    while i < len {
+        let line_code = false
+        let line_comment = false
+        while i < len {
+            if in_block {
+                line_comment = true
+                let end_ch: u8 = style == SyntaxStyle.sql_style ? '*' : (style == SyntaxStyle.lua_style ? ']' : '-')
+                let hit = simd_find2(data, i, len, '\n', end_ch)
+                if hit >= len { i = len; break }
+                if @ptrv(data, u8, hit) == '\n' { i = hit + 1; break }
+                if hit + 1 < len {
+                    let next = @ptrv(data, u8, hit + 1)
+                    if (style == SyntaxStyle.sql_style && next == '/')
+                        || (style == SyntaxStyle.lua_style && next == ']')
+                        || (style == SyntaxStyle.dash_brace && next == '}') {
+                        in_block = false
+                        i = hit + 2
+                        continue
+                    }
+                }
+                i = hit + 1
+                continue
+            }
+            while i < len {
+                let b = @ptrv(data, u8, i)
+                if b == ' ' || b == '\t' || b == '\r' { i++; continue }
+                break
+            }
+            if i >= len : break
+            let b = @ptrv(data, u8, i)
+            if b == '\n' { i++; break }
+            if b == '-' && i + 1 < len && @ptrv(data, u8, i + 1) == '-' {
+                if style == SyntaxStyle.lua_style && i + 3 < len && @ptrv(data, u8, i + 2) == '[' && @ptrv(data, u8, i + 3) == '[' {
+                    line_comment = true
+                    in_block = true
+                    i += 4
+                    continue
+                }
+                line_comment = true
+                let nl = simd_find1(data, i + 2, len, '\n')
+                i = nl < len ? nl + 1 : len
+                break
+            }
+            if style == SyntaxStyle.sql_style && b == '/' && i + 1 < len && @ptrv(data, u8, i + 1) == '*' {
+                line_comment = true
+                in_block = true
+                i += 2
+                continue
+            }
+            if style == SyntaxStyle.dash_brace && b == '{' && i + 1 < len && @ptrv(data, u8, i + 1) == '-' {
+                line_comment = true
+                in_block = true
+                i += 2
+                continue
+            }
+            line_code = true
+            let nl = simd_find1(data, i + 1, len, '\n')
+            i = nl < len ? nl + 1 : len
+            break
+        }
+        if line_code : code++
+        else if line_comment : comments++
+        else : blanks++
+    }
+    return (blanks, comments, code)
+}
+
++ fn count_buffer_lines(data: ptr, len: uint, style: SyntaxStyle) FileCounts {
+    if len == 0 : return FileCounts {}
+    if simd_has_nul(data, len) : return FileCounts { is_binary: true }
+
+    if style == SyntaxStyle.plain {
+        let bl, cd = count_plain_simd(data, len)
+        return FileCounts { blanks: bl, comments: 0, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.c_style {
+        let bl, cm, cd = count_c_style(data, len, true, false)
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.c_nested {
+        let bl, cm, cd = count_c_style(data, len, true, true)
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.c_block_only {
+        let bl, cm, cd = count_c_style(data, len, false, false)
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.hash_line {
+        let bl, cm, cd = count_single_line_comment(data, len, '#')
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.semi_line {
+        let bl, cm, cd = count_single_line_comment(data, len, ';')
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.percent_line {
+        let bl, cm, cd = count_single_line_comment(data, len, '%')
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.python_style {
+        let bl, cm, cd = count_python(data, len)
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    if style == SyntaxStyle.html_style {
+        let bl, cm, cd = count_html_style(data, len)
+        return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+    }
+    let bl, cm, cd = count_dash_style(data, len, style)
+    return FileCounts { blanks: bl, comments: cm, code: cd, bytes: len }
+}

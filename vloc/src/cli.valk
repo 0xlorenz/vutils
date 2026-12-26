@@ -1,0 +1,305 @@
+use valk.core
+
+value VLOC_VERSION ("0.1.0")
+
+enum OutputFormat: u8 {
+    table
+    compact
+    json
+    csv
+}
+
+enum SortBy: u8 {
+    code
+    lines
+    comments
+    blanks
+    files
+    bytes
+    name
+}
+
+enum ColorMode: u8 {
+    auto
+    always
+    never
+}
+
+class CliOptions {
+    + paths: Array[String] (.{})
+    + exclude_globs: Array[String] (.{})
+    + type_filters: Array[String] (.{})
+    + lang_mask: u64 (0) // 0 = all languages enabled; otherwise bit (1 << lang_id)
+    + show_files: bool (false)
+    + sort_by: SortBy (SortBy.code)
+    + output_format: OutputFormat (OutputFormat.table)
+    + hidden: bool (false)
+    + no_ignore: bool (false)
+    + no_ignore_vcs: bool (false)
+    + no_ignore_parent: bool (false)
+    + follow_links: bool (false)
+    + max_depth: uint (0)
+    + has_max_depth: bool (false)
+    + threads: uint (0)
+    + color: ColorMode (ColorMode.auto)
+    + use_color: bool (false)
+    + list_languages: bool (false)
+    + show_help: bool (false)
+    + show_version: bool (false)
+    + parse_error: String ("")
+}
+
++ fn print_usage() {
+    let h = "vloc " + VLOC_VERSION + " - ultra-fast parallel lines-of-code counter\n\n"
+        + "USAGE:\n"
+        + "    vloc [OPTIONS] [PATHS...]\n\n"
+        + "ARGS:\n"
+        + "    [PATHS...]                  Directories or files to count (default: .)\n\n"
+        + "OPTIONS:\n"
+        + "    -f, --files                 Print per-file breakdown under each language\n"
+        + "    -s, --sort <COLUMN>         Sort by: code (default), lines, comments, blanks, files, bytes, name\n"
+        + "    -o, --output <FORMAT>       Output format: table (default), compact, json, csv\n"
+        + "    -t, --type <LANG>           Only count specified language(s) (repeatable or comma-separated)\n"
+        + "    -e, --exclude <GLOB>        Exclude files/directories matching glob (repeatable)\n"
+        + "    -H, --hidden                Include hidden files and directories\n"
+        + "    -I, --no-ignore             Do not respect .gitignore, .ignore, .vlocignore\n"
+        + "        --no-ignore-vcs         Do not respect .gitignore\n"
+        + "        --no-ignore-parent      Do not respect ignore files in parent directories\n"
+        + "    -L, --follow                Follow symbolic links\n"
+        + "    -d, --max-depth <NUM>       Maximum directory traversal depth\n"
+        + "    -j, --threads <NUM>         Number of worker threads (0 = auto)\n"
+        + "        --color <WHEN>          When to use color: auto, always, never\n"
+        + "        --no-color              Disable colored output\n"
+        + "        --languages             List all supported languages and exit\n"
+        + "    -h, --help                  Print help information\n"
+        + "    -V, --version               Print version information\n"
+    @unsafe { sys_write_all(1, h.data, h.bytes) }
+}
+
++ fn print_version() {
+    let v = "vloc " + VLOC_VERSION + "\n"
+    @unsafe { sys_write_all(1, v.data, v.bytes) }
+}
+
++ fn uint_to_str(v: uint) String {
+    if v == 0 : return "0"
+    let buf: [u8 x 24] = @undefined
+    let idx: uint = 24
+    let n = v
+    while n > 0 {
+        idx--
+        buf[idx] = ('0' + (n % 10)).to(u8)
+        n = n / 10
+    }
+    let out = ""
+    @unsafe { out = String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx) }
+    return out
+}
+
++ fn print_languages() {
+    let langs = lang_table()
+    let out = ByteBuffer.new(1024)
+    out.write_string("Supported languages (")
+    out.write_string(uint_to_str(langs.length))
+    out.write_string("):\n")
+    each langs as l {
+        out.write_string("  ")
+        out.write_string(l.name)
+        out.write_byte('\n')
+    }
+    @unsafe { sys_write_all(1, out.data, out.length) }
+}
+
+fn parse_sort(v: String) (bool, SortBy) {
+    let q = v.lower()
+    if q == "code" : return (true, SortBy.code)
+    if q == "lines" || q == "total" : return (true, SortBy.lines)
+    if q == "comments" || q == "comment" : return (true, SortBy.comments)
+    if q == "blanks" || q == "blank" : return (true, SortBy.blanks)
+    if q == "files" || q == "file" : return (true, SortBy.files)
+    if q == "bytes" || q == "size" : return (true, SortBy.bytes)
+    if q == "name" || q == "lang" || q == "language" : return (true, SortBy.name)
+    return (false, SortBy.code)
+}
+
+fn parse_format(v: String) (bool, OutputFormat) {
+    let q = v.lower()
+    if q == "table" : return (true, OutputFormat.table)
+    if q == "compact" : return (true, OutputFormat.compact)
+    if q == "json" : return (true, OutputFormat.json)
+    if q == "csv" : return (true, OutputFormat.csv)
+    return (false, OutputFormat.table)
+}
+
+fn add_type_list(opts: CliOptions, raw: String) {
+    let parts = raw.split(",")
+    each parts as p {
+        let t = p.trim(" ")
+        if t.bytes > 0 : opts.type_filters.append(t)
+    }
+}
+
++ fn parse_cli(args: Array[String]) CliOptions {
+    let opts = CliOptions {}
+    let end_of_flags = false
+    let i: uint = 1
+
+    while i < args.length {
+        let a = args[i]
+        if end_of_flags || a.bytes == 0 || a.get(0) != '-' || a == "-" {
+            opts.paths.append(a)
+            i++
+            continue
+        }
+        if a == "--" {
+            end_of_flags = true
+            i++
+            continue
+        }
+
+        // Long flags
+        if a.starts_with("--") {
+            let key = a
+            let val = ""
+            let has_eq = false
+            let eq_idx = a.index_of("=") ! uint.$max
+            if eq_idx != uint.$max {
+                key = a.range(0, eq_idx)
+                val = a.range(eq_idx + 1, a.bytes - eq_idx - 1)
+                has_eq = true
+            }
+
+            if key == "--help" { opts.show_help = true; return opts }
+            if key == "--version" { opts.show_version = true; return opts }
+            if key == "--languages" { opts.list_languages = true; return opts }
+            if key == "--files" { opts.show_files = true; i++; continue }
+            if key == "--hidden" { opts.hidden = true; i++; continue }
+            if key == "--no-ignore" { opts.no_ignore = true; i++; continue }
+            if key == "--no-ignore-vcs" { opts.no_ignore_vcs = true; i++; continue }
+            if key == "--no-ignore-parent" { opts.no_ignore_parent = true; i++; continue }
+            if key == "--follow" { opts.follow_links = true; i++; continue }
+            if key == "--no-color" { opts.color = ColorMode.never; i++; continue }
+
+            if key == "--sort" || key == "--output" || key == "--type" || key == "--exclude"
+                || key == "--max-depth" || key == "--threads" || key == "--color" {
+                if !has_eq {
+                    if i + 1 >= args.length {
+                        opts.parse_error = "missing value for " + key
+                        return opts
+                    }
+                    i++
+                    val = args[i]
+                }
+                if key == "--sort" {
+                    let ok, sb = parse_sort(val)
+                    if !ok { opts.parse_error = "invalid --sort value: " + val; return opts }
+                    opts.sort_by = sb
+                } else if key == "--output" {
+                    let ok, fmt = parse_format(val)
+                    if !ok { opts.parse_error = "invalid --output value: " + val; return opts }
+                    opts.output_format = fmt
+                } else if key == "--type" {
+                    add_type_list(opts, val)
+                } else if key == "--exclude" {
+                    opts.exclude_globs.append(val)
+                } else if key == "--max-depth" {
+                    let d = val.to_uint() ! { opts.parse_error = "invalid --max-depth: " + val; return opts }
+                    opts.max_depth = d
+                    opts.has_max_depth = true
+                } else if key == "--threads" {
+                    let t = val.to_uint() ! { opts.parse_error = "invalid --threads: " + val; return opts }
+                    opts.threads = t
+                } else if key == "--color" {
+                    let c = val.lower()
+                    if c == "auto" : opts.color = ColorMode.auto
+                    else if c == "always" : opts.color = ColorMode.always
+                    else if c == "never" : opts.color = ColorMode.never
+                    else { opts.parse_error = "invalid --color value: " + val; return opts }
+                }
+                i++
+                continue
+            }
+
+            opts.parse_error = "unknown option: " + key
+            return opts
+        }
+
+        // Short flags (bundleable)
+        let j: uint = 1
+        while j < a.bytes {
+            let ch = a.get(j)
+            if ch == 'h' { opts.show_help = true; return opts }
+            if ch == 'V' { opts.show_version = true; return opts }
+            if ch == 'f' { opts.show_files = true; j++; continue }
+            if ch == 'H' { opts.hidden = true; j++; continue }
+            if ch == 'I' { opts.no_ignore = true; j++; continue }
+            if ch == 'L' { opts.follow_links = true; j++; continue }
+
+            if ch == 's' || ch == 'o' || ch == 't' || ch == 'e' || ch == 'd' || ch == 'j' {
+                let val = ""
+                if j + 1 < a.bytes {
+                    val = a.range(j + 1, a.bytes - j - 1)
+                } else {
+                    if i + 1 >= args.length {
+                        opts.parse_error = "missing value for -" + a.range(j, 1)
+                        return opts
+                    }
+                    i++
+                    val = args[i]
+                }
+                if ch == 's' {
+                    let ok, sb = parse_sort(val)
+                    if !ok { opts.parse_error = "invalid -s value: " + val; return opts }
+                    opts.sort_by = sb
+                } else if ch == 'o' {
+                    let ok, fmt = parse_format(val)
+                    if !ok { opts.parse_error = "invalid -o value: " + val; return opts }
+                    opts.output_format = fmt
+                } else if ch == 't' {
+                    add_type_list(opts, val)
+                } else if ch == 'e' {
+                    opts.exclude_globs.append(val)
+                } else if ch == 'd' {
+                    let d = val.to_uint() ! { opts.parse_error = "invalid -d value: " + val; return opts }
+                    opts.max_depth = d
+                    opts.has_max_depth = true
+                } else if ch == 'j' {
+                    let t = val.to_uint() ! { opts.parse_error = "invalid -j value: " + val; return opts }
+                    opts.threads = t
+                }
+                break
+            }
+
+            opts.parse_error = "unknown flag: -" + a.range(j, 1)
+            return opts
+        }
+        i++
+    }
+
+    if opts.paths.length == 0 : opts.paths.append(".")
+
+    // Resolve -t / --type language filter bitmask
+    if opts.type_filters.length > 0 {
+        let langs = lang_table()
+        each opts.type_filters as tf {
+            let id = find_lang_by_name(tf, langs)
+            if id < 0 {
+                opts.parse_error = "unknown language: " + tf + " (use --languages to list supported languages)"
+                return opts
+            }
+            opts.lang_mask = opts.lang_mask | ((1).to(u64) << id.to(u64))
+        }
+    }
+
+    // Resolve color output
+    let no_color_env = core.getenv("NO_COLOR") ! ""
+    if opts.color == ColorMode.always {
+        opts.use_color = true
+    } else if opts.color == ColorMode.never || no_color_env.bytes > 0 {
+        opts.use_color = false
+    } else {
+        opts.use_color = opts.output_format == OutputFormat.table && sys_is_tty(1)
+    }
+
+    return opts
+}

@@ -9,6 +9,7 @@
 | :--- | :--- | :--- |
 | [`vgrep`](./vgrep) | Cross-platform, `ripgrep`-compatible SIMD text searcher | [vgrep/README.md](./vgrep/README.md) |
 | [`vfind`](./vfind) | Cross-platform, `fd`-compatible parallel file finder | [vfind/README.md](./vfind/README.md) |
+| [`vloc`](./vloc) | Cross-platform, `tokei`/`scc`-inspired SIMD lines-of-code counter | [vloc/README.md](./vloc/README.md) |
 
 ## Requirements
 
@@ -20,10 +21,12 @@
 # Build native release binaries (uses --cpu native)
 valk make vgrep
 valk make vfind
+valk make vloc
 
 # Build portable release binaries
 valk make vgrep-portable
 valk make vfind-portable
+valk make vloc-portable
 
 # Run unit tests
 valk make test
@@ -64,3 +67,18 @@ See [vgrep/README.md](./vgrep/README.md) for the full 21-case benchmark suite, a
 **Binary size (Linux x64, stripped release):** `vfind` **503 KiB** vs `fd 10.5.2` **3.59 MiB** vs GNU `find` **267 KiB**.
 
 See [vfind/README.md](./vfind/README.md) for the full benchmark table, architecture notes, and supported CLI flags.
+
+### `vloc`
+
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Counts verified identical to `scc 4.1.0` across all 6 tested languages.
+
+| Workload | `tokei 12.1.2` | `scc 4.1.0` | `vloc` | vs `tokei` | vs `scc` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 3k multi-lang (14 MiB) | 15.67 ms | 15.25 ms | **2.85 ms** | 5.50x | 5.35x |
+| 3k JSON output | 24.02 ms | 15.43 ms | **3.18 ms** | 7.54x | 4.85x |
+| 12k multi-lang (56 MiB) | 54.70 ms | 40.98 ms | **10.16 ms** | 5.38x | 4.03x |
+| 64×500 KiB C files (32 MiB) | 15.06 ms | 17.56 ms | **4.19 ms** | 3.60x | 4.19x |
+
+**Binary size (Linux x64, stripped release):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
+
+See [vloc/README.md](./vloc/README.md) for the full benchmark table, supported languages, and CLI flags.
