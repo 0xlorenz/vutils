@@ -16,7 +16,7 @@
 
 ## Requirements
 
-- [Valk](https://valk-lang.dev) (`nightly` / `0.12.2+`, required for `imut T`, `sync.WorkDeque[T]`, `fs.open_dir`/`fs.mmap`, 64-lane `$mask_bits`, and `$target_avx512bw`)
+- [Valk](https://valk-lang.dev) (`0.12.2+`)
 
 ## Building & Testing
 
