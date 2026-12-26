@@ -1,0 +1,866 @@
+@unsafe
+
+use valk.mem
+
+// ============================================================================
+// Direct-Byte SIMD JSON Value Skipper & Streaming Projection Planner
+// ============================================================================
+// Textbook projection pushdown + streaming execution (like simdjson On-Demand):
+// - Skips unreferenced JSON values in raw bytes via 64-lane SIMD without building DOM nodes
+// - Preserves exact jq semantics: duplicate keys keep the last value, escaped keys/non-object
+//   elements fall back seamlessly to the full JsonDoc parser & evaluator.
+
+// Fast 64-lane SIMD scanner for structural bytes inside nested objects/arrays:
+// finds '"', '{', '}', '[', ']'
+fn simd_find_struct(data: ptr, start: uint, len: uint) uint $inline {
+    let i = start
+    if i + 64 <= len {
+        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        let vq  = $splat[u8x64]('"')
+        let vlb = $splat[u8x64]('{')
+        let vrb = $splat[u8x64]('}')
+        let vls = $splat[u8x64]('[')
+        let vrs = $splat[u8x64](']')
+        while i + 64 <= len {
+            let v = $load[u8x64](view, i)
+            let m = $mask_bits($eq(v, vq) | $eq(v, vlb) | $eq(v, vrb) | $eq(v, vls) | $eq(v, vrs))
+            if m != 0 : return i + m.trailing_zeros()
+            i += 64
+        }
+    }
+    while i < len {
+        let b = @ptrv(data, u8, i)
+        if b == '"' || b == '{' || b == '}' || b == '[' || b == ']' : return i
+        i++
+    }
+    return len
+}
+
+// Skips a JSON string starting at opening '"' (returns (ok, pos_after_closing_quote))
+fn simd_skip_json_string(data: ptr, pos: uint, len: uint) (bool, uint) $inline {
+    let cur = pos + 1
+    while cur < len {
+        let hit = simd_find_str_special(data, cur, len)
+        if hit >= len : return (false, hit)
+        let b = @ptrv(data, u8, hit)
+        if $likely(b == '"') : return (true, hit + 1)
+        if b < 0x20 : return (false, hit)
+        // Backslash escape: skip escaped char
+        if hit + 1 >= len : return (false, hit)
+        cur = hit + 2
+    }
+    return (false, len)
+}
+
+// Skips any JSON value starting at `pos` (already past leading whitespace).
+// Returns (ok, pos_after_value).
++ fn simd_skip_json_value(data: ptr, pos: uint, len: uint) (bool, uint) {
+    if pos >= len : return (false, pos)
+    let ch = @ptrv(data, u8, pos)
+
+    if ch == '"' : return simd_skip_json_string(data, pos, len)
+
+    if ch == '{' || ch == '[' {
+        let depth: uint = 1
+        let cur = pos + 1
+        while cur < len {
+            let hit = simd_find_struct(data, cur, len)
+            if hit >= len : return (false, len)
+            let b = @ptrv(data, u8, hit)
+            if b == '"' {
+                let ok, nxt = simd_skip_json_string(data, hit, len)
+                if !ok : return (false, nxt)
+                cur = nxt
+                continue
+            }
+            if b == '{' || b == '[' {
+                depth++
+            } else {
+                depth--
+                if depth == 0 : return (true, hit + 1)
+            }
+            cur = hit + 1
+        }
+        return (false, len)
+    }
+
+    if (ch >= '0' && ch <= '9') || ch == '-' {
+        let i = pos + 1
+        while i < len {
+            let b = @ptrv(data, u8, i)
+            if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\n' || b == '\t' || b == '\r' : break
+            i++
+        }
+        return (true, i)
+    }
+
+    if ch == 't' && pos + 4 <= len && @ptrv(data, u8, pos + 1) == 'r' && @ptrv(data, u8, pos + 2) == 'u' && @ptrv(data, u8, pos + 3) == 'e' {
+        return (true, pos + 4)
+    }
+    if ch == 'f' && pos + 5 <= len && @ptrv(data, u8, pos + 1) == 'a' && @ptrv(data, u8, pos + 2) == 'l' && @ptrv(data, u8, pos + 3) == 's' && @ptrv(data, u8, pos + 4) == 'e' {
+        return (true, pos + 5)
+    }
+    if ch == 'n' && pos + 4 <= len && @ptrv(data, u8, pos + 1) == 'u' && @ptrv(data, u8, pos + 2) == 'l' && @ptrv(data, u8, pos + 3) == 'l' {
+        return (true, pos + 4)
+    }
+    return (false, pos)
+}
+
+// ============================================================================
+// Query Plan Representation
+// ============================================================================
+enum PredValKind: u8 {
+    truthy    // .field
+    cmp_int   // .field <op> i64
+    cmp_str   // .field <op> string
+    cmp_bool  // .field == true/false
+    cmp_null  // .field ==/!= null
+}
+
+class DirectPred {
+    + key: String
+    + key_slot: uint (0)
+    + kind: PredValKind
+    + op: BinOp (BinOp.eq)
+    + ival: i64 (0)
+    + sval: String ("")
+    + bval: bool (false)
+}
+
+class DirectOutField {
+    + out_key: String
+    + src_key: String
+    + key_slot: uint (0)
+}
+
+enum PlanKind: u8 {
+    none
+    array_length     // . | length  OR  .field | length
+    direct_project   // [prefix.field]?[] | [select(preds)]? | (.out_field OR {k: .v, ...})
+    stream_array_dom // [prefix.field]?[] | <arbitrary expr> (streams 1 element at a time!)
+}
+
+enum OutKind: u8 {
+    single_field     // .id
+    obj_project      // {id, level, ms}
+}
+
++ class StreamPlan {
+    + kind: PlanKind (PlanKind.none)
+    + is_array_iter: bool (false)   // true if starts with .[] or .field[]
+    + has_prefix_field: bool (false)
+    + prefix_field: String ("")
+    + preds: Array[DirectPred] (.{})
+    + out_kind: OutKind (OutKind.single_field)
+    + out_fields: Array[DirectOutField] (.{})
+    + tracked_keys: Array[String] (.{})
+    + key_len_mask: u64 (0)
+    + stream_body: ?Expr (null)     // for stream_array_dom
+}
+
+fn plan_add_key(plan: StreamPlan, key: String) uint {
+    let i: uint = 0
+    while i < plan.tracked_keys.length {
+        if plan.tracked_keys[i] == key : return i
+        i++
+    }
+    let idx = plan.tracked_keys.length
+    plan.tracked_keys.append(key)
+    if key.bytes < 64 : plan.key_len_mask = plan.key_len_mask | ((1).to(u64) << key.bytes.to(u64))
+    else : plan.key_len_mask = plan.key_len_mask | ((1).to(u64) << 63)
+    return idx
+}
+
+fn extract_preds(plan: StreamPlan, e: Expr) bool {
+    if e.kind == ExprKind.field {
+        let slot = plan_add_key(plan, e.sval)
+        plan.preds.append(DirectPred { key: e.sval, key_slot: slot, kind: PredValKind.truthy })
+        return true
+    }
+    if e.kind == ExprKind.bin_op {
+        let l = e.left
+        let r = e.right
+        if !isset(l) || !isset(r) : return false
+        if e.bin_op == BinOp.land {
+            return extract_preds(plan, l) && extract_preds(plan, r)
+        }
+        let op = e.bin_op
+        if op != BinOp.eq && op != BinOp.ne && op != BinOp.lt && op != BinOp.le && op != BinOp.gt && op != BinOp.ge {
+            return false
+        }
+        if l.kind != ExprKind.field : return false
+        if r.kind == ExprKind.int_lit {
+            let slot = plan_add_key(plan, l.sval)
+            plan.preds.append(DirectPred { key: l.sval, key_slot: slot, kind: PredValKind.cmp_int, op: op, ival: r.ival })
+            return true
+        }
+        if r.kind == ExprKind.str_lit {
+            let slot = plan_add_key(plan, l.sval)
+            plan.preds.append(DirectPred { key: l.sval, key_slot: slot, kind: PredValKind.cmp_str, op: op, sval: r.sval })
+            return true
+        }
+        if r.kind == ExprKind.bool_lit && (op == BinOp.eq || op == BinOp.ne) {
+            let slot = plan_add_key(plan, l.sval)
+            plan.preds.append(DirectPred { key: l.sval, key_slot: slot, kind: PredValKind.cmp_bool, op: op, bval: r.bval })
+            return true
+        }
+        if r.kind == ExprKind.null_lit && (op == BinOp.eq || op == BinOp.ne) {
+            let slot = plan_add_key(plan, l.sval)
+            plan.preds.append(DirectPred { key: l.sval, key_slot: slot, kind: PredValKind.cmp_null, op: op })
+            return true
+        }
+    }
+    return false
+}
+
+fn flatten_pipes(e: Expr, out: Array[Expr]) {
+    if e.kind == ExprKind.pipe {
+        let l = e.left
+        let r = e.right
+        if isset(l) : flatten_pipes(l, out)
+        if isset(r) : flatten_pipes(r, out)
+        return
+    }
+    out.append(e)
+}
+
++ fn compile_stream_plan(expr: Expr, opts: CliOptions) StreamPlan {
+    let plan = StreamPlan {}
+    if opts.slurp || opts.null_input || opts.raw_input || opts.arg_vars.length > 0 : return plan
+
+    let stages = Array[Expr]{}
+    flatten_pipes(expr, stages)
+    if stages.length == 0 : return plan
+
+    // Check Plan A: `length` or `.field | length`
+    if stages.length == 1 && stages[0].kind == ExprKind.call && stages[0].sval == "length" && stages[0].args.length == 0 {
+        plan.kind = PlanKind.array_length
+        return plan
+    }
+    if stages.length == 2 && stages[0].kind == ExprKind.field && stages[1].kind == ExprKind.call && stages[1].sval == "length" && stages[1].args.length == 0 {
+        plan.kind = PlanKind.array_length
+        plan.has_prefix_field = true
+        plan.prefix_field = stages[0].sval
+        return plan
+    }
+
+    // Detect optional array iteration prefix: `.[] | ...` or `.field[] | ...`
+    let idx: uint = 0
+    if stages[0].kind == ExprKind.iterate {
+        plan.is_array_iter = true
+        idx = 1
+    } else if stages.length >= 2 && stages[0].kind == ExprKind.field && stages[1].kind == ExprKind.iterate {
+        plan.is_array_iter = true
+        plan.has_prefix_field = true
+        plan.prefix_field = stages[0].sval
+        idx = 2
+    }
+
+    if idx >= stages.length : return plan
+
+    // Try Plan B: optional `select(...)` stages followed by `.field` or `{k: .v, ...}`
+    let can_direct = true
+    let cur_i = idx
+    while cur_i + 1 < stages.length {
+        let st = stages[cur_i]
+        if st.kind == ExprKind.call && st.sval == "select" && st.args.length == 1 {
+            if !extract_preds(plan, st.args[0]) { can_direct = false; break }
+            cur_i++
+            continue
+        }
+        can_direct = false
+        break
+    }
+
+    if can_direct {
+        let last = stages[cur_i]
+        if last.kind == ExprKind.field && !last.optional {
+            let slot = plan_add_key(plan, last.sval)
+            plan.out_kind = OutKind.single_field
+            plan.out_fields.append(DirectOutField { out_key: last.sval, src_key: last.sval, key_slot: slot })
+            if plan.tracked_keys.length <= 16 {
+                plan.kind = PlanKind.direct_project
+                return plan
+            }
+        } else if last.kind == ExprKind.obj_lit && last.obj_fields.length > 0 && last.obj_fields.length <= 16 {
+            let all_fields = true
+            each last.obj_fields as f {
+                if isset(f.key_expr) || f.val_expr.kind != ExprKind.field || f.val_expr.optional {
+                    all_fields = false
+                    break
+                }
+                let slot = plan_add_key(plan, f.val_expr.sval)
+                plan.out_fields.append(DirectOutField { out_key: f.key_name, src_key: f.val_expr.sval, key_slot: slot })
+            }
+            if all_fields && plan.tracked_keys.length <= 16 {
+                plan.out_kind = OutKind.obj_project
+                plan.kind = PlanKind.direct_project
+                return plan
+            }
+        }
+    }
+
+    // Plan C: general streaming element-by-element DOM for any `.[] | <rest>` or `.field[] | <rest>`!
+    if plan.is_array_iter {
+        let body = stages[idx]
+        let bi = idx + 1
+        while bi < stages.length {
+            body = Expr { kind: ExprKind.pipe, left: body, right: stages[bi] }
+            bi++
+        }
+        plan.kind = PlanKind.stream_array_dom
+        plan.stream_body = body
+        return plan
+    }
+
+    return plan
+}
+
+// ============================================================================
+// Fast Direct-Byte Object Scanner & Predicate Evaluator
+// ============================================================================
+struct RawSlice {
+    + start: uint
+    + end: uint
+    + present: u8
+    + has_esc: u8
+}
+
+// Fast integer parse on a raw JSON number slice; returns (is_int, value)
+fn parse_raw_i64(data: ptr, start: uint, end: uint) (bool, i64) $inline {
+    if start >= end : return (false, 0)
+    let i = start
+    let neg = false
+    if @ptrv(data, u8, i) == '-' {
+        neg = true
+        i++
+        if i >= end : return (false, 0)
+    }
+    let acc: u64 = 0
+    let digits: uint = 0
+    while i < end {
+        let b = @ptrv(data, u8, i)
+        if b < '0' || b > '9' : return (false, 0)
+        if digits >= 18 : return (false, 0)
+        acc = acc * 10 + (b - '0').to(u64)
+        digits++
+        i++
+    }
+    if digits == 0 : return (false, 0)
+    return (true, neg ? -(acc.to(i64)) : acc.to(i64))
+}
+
+fn eval_direct_pred(data: ptr, pred: DirectPred, sl: *RawSlice) (bool, bool) $inline {
+    // Returns (handled_directly, matches)
+    let present = sl.present != 0
+    let k = pred.kind
+
+    if k == PredValKind.truthy {
+        if !present : return (true, false)
+        let ch = @ptrv(data, u8, sl.start)
+        return (true, ch != 'n' && ch != 'f')
+    }
+    if k == PredValKind.cmp_null {
+        let is_null = !present || @ptrv(data, u8, sl.start) == 'n'
+        return (true, pred.op == BinOp.eq ? is_null : !is_null)
+    }
+    if k == PredValKind.cmp_bool {
+        if !present : return (true, pred.op == BinOp.ne)
+        let ch = @ptrv(data, u8, sl.start)
+        if ch != 't' && ch != 'f' : return (true, pred.op == BinOp.ne)
+        let bv = ch == 't'
+        let eq = bv == pred.bval
+        return (true, pred.op == BinOp.eq ? eq : !eq)
+    }
+    if k == PredValKind.cmp_int {
+        if !present : return (false, false)
+        let ch = @ptrv(data, u8, sl.start)
+        if !((ch >= '0' && ch <= '9') || ch == '-') : return (false, false)
+        let ok, iv = parse_raw_i64(data, sl.start, sl.end)
+        if !ok : return (false, false)
+        let b = pred.ival
+        let op = pred.op
+        if op == BinOp.eq : return (true, iv == b)
+        if op == BinOp.ne : return (true, iv != b)
+        if op == BinOp.lt : return (true, iv < b)
+        if op == BinOp.le : return (true, iv <= b)
+        if op == BinOp.gt : return (true, iv > b)
+        return (true, iv >= b)
+    }
+    // cmp_str
+    if !present : return (false, false)
+    if @ptrv(data, u8, sl.start) != '"' || sl.has_esc != 0 : return (false, false)
+    let c = compare_bytes(data.@offset(sl.start + 1), sl.end - sl.start - 2, pred.sval.data, pred.sval.bytes)
+    let op = pred.op
+    if op == BinOp.eq : return (true, c == 0)
+    if op == BinOp.ne : return (true, c != 0)
+    if op == BinOp.lt : return (true, c < 0)
+    if op == BinOp.le : return (true, c <= 0)
+    if op == BinOp.gt : return (true, c > 0)
+    return (true, c >= 0)
+}
+
+fn can_emit_raw_slice(data: ptr, sl: *RawSlice, raw_str: bool, opts: CliOptions) bool $inline {
+    if sl.present == 0 : return true
+    let ch = @ptrv(data, u8, sl.start)
+    if ch == '{' || ch == '[' : return false
+    if ch == '"' && sl.has_esc != 0 && raw_str : return false
+    return true
+}
+
+fn emit_raw_field_value(
+    data: ptr,
+    sl: *RawSlice,
+    raw_str: bool,
+    out: ByteBuffer,
+    opts: CliOptions
+) bool $inline {
+    if sl.present == 0 {
+        if opts.use_color : out.write_string(ANSI_NULL)
+        out.write_string("null")
+        if opts.use_color : out.write_string(ANSI_RESET)
+        return false
+    }
+    let ch = @ptrv(data, u8, sl.start)
+    let slen = sl.end - sl.start
+
+    if ch == '"' {
+        if raw_str {
+            write_raw(out, data.@offset(sl.start + 1), slen - 2)
+        } else {
+            if opts.use_color : out.write_string(ANSI_STR)
+            write_raw(out, data.@offset(sl.start), slen)
+            if opts.use_color : out.write_string(ANSI_RESET)
+        }
+        return true
+    }
+    if ch == 'n' {
+        if opts.use_color : out.write_string(ANSI_NULL)
+        out.write_string("null")
+        if opts.use_color : out.write_string(ANSI_RESET)
+        return false
+    }
+    if ch == 't' || ch == 'f' {
+        if opts.use_color : out.write_string(ANSI_BOOL)
+        write_raw(out, data.@offset(sl.start), slen)
+        if opts.use_color : out.write_string(ANSI_RESET)
+        return ch == 't'
+    }
+    if opts.use_color : out.write_string(ANSI_NUM)
+    write_raw(out, data.@offset(sl.start), slen)
+    if opts.use_color : out.write_string(ANSI_RESET)
+    return true
+}
+
+// Scans one `{ ... }` JSON object starting at `obj_start` (`data[obj_start] == '{'`).
+// Returns (status, pos_after_obj):
+//   status = 1: handled completely via direct-byte path!
+//   status = 0: fallback to full JsonDoc evaluator for this single element (e.g. escaped key, complex field value)
+//   status = -1: JSON parse error!
++ fn process_direct_object(
+    data: ptr,
+    obj_start: uint,
+    len: uint,
+    plan: StreamPlan,
+    opts: CliOptions,
+    out: ByteBuffer,
+    st: *RunStats
+) (i32, uint) {
+    if obj_start >= len || @ptrv(data, u8, obj_start) != '{' : return (0, obj_start)
+
+    let nkeys = plan.tracked_keys.length
+    let slots: [RawSlice x 16] = @undefined
+    let sp = (@ref(slots)).@cast(ptr)
+    let si: uint = 0
+    while si < nkeys {
+        let s = sp.@offset(si * size_of(RawSlice)).@cast(*RawSlice)
+        s.present = 0
+        s.has_esc = 0
+        si++
+    }
+
+    let p = simd_skip_ws(data, obj_start + 1, len)
+    if p >= len : return (-1, p)
+    if @ptrv(data, u8, p) != '}' {
+        while true {
+            if p >= len || @ptrv(data, u8, p) != '"' : return (-1, p)
+            let kstart = p + 1
+            let khit = simd_find_str_special(data, kstart, len)
+            if khit >= len : return (-1, khit)
+            let kb = @ptrv(data, u8, khit)
+            if kb != '"' {
+                // Escaped key -> cleanly fall back to full parser for this object!
+                if kb == '\\' : return (0, obj_start)
+                return (-1, khit)
+            }
+            let klen = khit - kstart
+            let kp = data.@offset(kstart)
+
+            // Check if this key is one of our tracked keys (1-cycle length-mask pre-filter!)
+            let matched_slot: int = -1
+            let lbit: u64 = (1).to(u64) << (klen < 63 ? klen.to(u64) : 63)
+            if (plan.key_len_mask & lbit) != 0 {
+                let ki: uint = 0
+                while ki < nkeys {
+                    let tk = plan.tracked_keys[ki]
+                    if tk.bytes == klen && (klen == 0 || (@ptrv(kp, u8, 0) == tk.get(0) && mem.equals_bytes(kp, tk.data, klen))) {
+                        matched_slot = ki.to(int)
+                        break
+                    }
+                    ki++
+                }
+            }
+
+            p = simd_skip_ws(data, khit + 1, len)
+            if p >= len || @ptrv(data, u8, p) != ':' : return (-1, p)
+            p = simd_skip_ws(data, p + 1, len)
+            if p >= len : return (-1, p)
+
+            let vstart = p
+            let vhas_esc: u8 = 0
+            let vch = @ptrv(data, u8, vstart)
+            let vend: uint = vstart
+            if vch == '"' {
+                let hit = simd_find_str_special(data, vstart + 1, len)
+                if hit >= len : return (-1, hit)
+                let hb = @ptrv(data, u8, hit)
+                if $likely(hb == '"') {
+                    vend = hit + 1
+                } else if hb == '\\' {
+                    vhas_esc = 1
+                    let ok, nxt = simd_skip_json_string(data, vstart, len)
+                    if !ok : return (-1, nxt)
+                    vend = nxt
+                } else {
+                    return (-1, hit)
+                }
+            } else {
+                let ok, nxt = simd_skip_json_value(data, vstart, len)
+                if !ok : return (-1, nxt)
+                vend = nxt
+            }
+
+            if matched_slot >= 0 {
+                let sl = sp.@offset(matched_slot.to(uint) * size_of(RawSlice)).@cast(*RawSlice)
+                sl.start = vstart
+                sl.end = vend
+                sl.present = 1
+                sl.has_esc = vhas_esc
+            }
+
+            p = simd_skip_ws(data, vend, len)
+            if p >= len : return (-1, p)
+            let sep = @ptrv(data, u8, p)
+            if sep == ',' {
+                p = simd_skip_ws(data, p + 1, len)
+                continue
+            }
+            if sep == '}' : break
+            return (-1, p)
+        }
+    }
+    let after_obj = p + 1
+
+    // Evaluate predicates (conjunction) directly on captured raw slices!
+    each plan.preds as pred {
+        let sl = sp.@offset(pred.key_slot * size_of(RawSlice)).@cast(*RawSlice)
+        let handled, hit = eval_direct_pred(data, pred, sl)
+        if !handled : return (0, obj_start)
+        if !hit : return (1, after_obj)
+    }
+
+    // Matched! Verify all output fields are directly emittable before writing!
+    if plan.out_kind == OutKind.single_field {
+        let f = plan.out_fields[0]
+        let sl = sp.@offset(f.key_slot * size_of(RawSlice)).@cast(*RawSlice)
+        if !can_emit_raw_slice(data, sl, opts.raw_output, opts) : return (0, obj_start)
+        let truthy = emit_raw_field_value(data, sl, opts.raw_output, out, opts)
+        if !opts.join_output : out.write_byte('\n')
+        st.emitted++
+        st.last_truthy = truthy
+        return (1, after_obj)
+    }
+
+    // Object projection `{ k1: v1, ... }`
+    let nfields = plan.out_fields.length
+    let ci: uint = 0
+    while ci < nfields {
+        let sl = sp.@offset(plan.out_fields[ci].key_slot * size_of(RawSlice)).@cast(*RawSlice)
+        if !can_emit_raw_slice(data, sl, false, opts) : return (0, obj_start)
+        ci++
+    }
+
+    let compact = opts.compact
+    let color = opts.use_color
+
+    let order: [uint x 16] = @undefined
+    let oi: uint = 0
+    while oi < nfields { order[oi] = oi; oi++ }
+    if opts.sort_keys && nfields > 1 {
+        let a: uint = 1
+        while a < nfields {
+            let key_i = order[a]
+            let b = a
+            while b > 0 && plan.out_fields[key_i].out_key < plan.out_fields[order[b - 1]].out_key {
+                order[b] = order[b - 1]
+                b--
+            }
+            order[b] = key_i
+            a++
+        }
+    }
+
+    out.write_byte('{')
+    if !compact : out.write_byte('\n')
+    oi = 0
+    while oi < nfields {
+        let f = plan.out_fields[order[oi]]
+        if !compact : write_indent(out, 1, opts.indent_n, opts.use_tab)
+        if color : out.write_string(ANSI_KEY)
+        write_json_string_bytes(out, f.out_key.data, f.out_key.bytes)
+        if color : out.write_string(ANSI_RESET)
+        out.write_string(compact ? ":" : ": ")
+        let sl = sp.@offset(f.key_slot * size_of(RawSlice)).@cast(*RawSlice)
+        emit_raw_field_value(data, sl, false, out, opts)
+        if oi + 1 < nfields : out.write_byte(',')
+        if !compact : out.write_byte('\n')
+        oi++
+    }
+    out.write_byte('}')
+    if !opts.join_output : out.write_byte('\n')
+    st.emitted++
+    st.last_truthy = true
+    return (1, after_obj)
+}
+
+// 64-lane SIMD check: returns true if `"` + key + `"` appears anywhere in data[start..len].
+// Used to guarantee in ~0.2ms (at ~40 GB/s) that no duplicate top-level key follows a prefix array!
+fn simd_contains_quoted_key(data: ptr, start: uint, len: uint, key: String) bool {
+    let klen = key.bytes
+    let need = klen + 2
+    if start + need > len : return false
+    let lim = len - need
+    let i = start
+    let first_b: u8 = klen > 0 ? key.get(0) : '"'
+    if i + 64 <= len {
+        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        let vq = $splat[u8x64]('"')
+        while i + 64 <= lim {
+            let m = $mask_bits($eq($load[u8x64](view, i), vq))
+            let rem = m
+            while rem != 0 {
+                let pos = i + rem.trailing_zeros()
+                if @ptrv(data, u8, pos + 1) == first_b
+                    && @ptrv(data, u8, pos + klen + 1) == '"'
+                    && (klen == 0 || mem.equals_bytes(data.@offset(pos + 1), key.data, klen)) {
+                    return true
+                }
+                rem = rem & (rem - 1)
+            }
+            i += 64
+        }
+    }
+    while i <= lim {
+        if @ptrv(data, u8, i) == '"'
+            && @ptrv(data, u8, i + 1) == first_b
+            && @ptrv(data, u8, i + klen + 1) == '"'
+            && (klen == 0 || mem.equals_bytes(data.@offset(i + 1), key.data, klen)) {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+// Locates the opening '[' of either a top-level array (prefix="") or a top-level
+// object's field (prefix="events") in a SINGLE pass!
+fn locate_target_array(data: ptr, len: uint, has_prefix: bool, prefix: String) (bool, uint) {
+    let p = simd_skip_ws(data, 0, len)
+    if p >= len : return (false, 0)
+    if !has_prefix {
+        return (@ptrv(data, u8, p) == '[', p)
+    }
+    if @ptrv(data, u8, p) != '{' : return (false, 0)
+    let e = len
+    while e > 0 && (@ptrv(data, u8, e - 1) == ' ' || @ptrv(data, u8, e - 1) == '\n' || @ptrv(data, u8, e - 1) == '\r' || @ptrv(data, u8, e - 1) == '\t') : e--
+    if e == 0 || @ptrv(data, u8, e - 1) != '}' : return (false, 0)
+
+    p = simd_skip_ws(data, p + 1, len)
+    if p >= len || @ptrv(data, u8, p) == '}' : return (false, 0)
+
+    while true {
+        if p >= len || @ptrv(data, u8, p) != '"' : return (false, 0)
+        let kstart = p + 1
+        let khit = simd_find_str_special(data, kstart, len)
+        if khit >= len || @ptrv(data, u8, khit) != '"' : return (false, 0)
+        let klen = khit - kstart
+        let is_match = klen == prefix.bytes && mem.equals_bytes(data.@offset(kstart), prefix.data, klen)
+
+        p = simd_skip_ws(data, khit + 1, len)
+        if p >= len || @ptrv(data, u8, p) != ':' : return (false, 0)
+        p = simd_skip_ws(data, p + 1, len)
+        if p >= len : return (false, 0)
+
+        if is_match {
+            if @ptrv(data, u8, p) != '[' : return (false, 0)
+            // Verify in ~0.2ms (SIMD) that `"prefix"` never appears again later in the buffer (guarantees no duplicate key!)
+            if simd_contains_quoted_key(data, p + 1, len, prefix) : return (false, 0)
+            return (true, p)
+        }
+        let ok, nxt = simd_skip_json_value(data, p, len)
+        if !ok : return (false, 0)
+        p = simd_skip_ws(data, nxt, len)
+        if p >= len : return (false, 0)
+        let sep = @ptrv(data, u8, p)
+        if sep == ',' { p = simd_skip_ws(data, p + 1, len); continue }
+        return (false, 0)
+    }
+}
+
+// Executes Plan A (`array_length`), Plan B (`direct_project` on array), or Plan C (`stream_array_dom`)
+// on a single-document JSON buffer. Returns true if handled completely, false to fall back to general DOM!
++ fn try_run_array_stream_plan(
+    data: ptr,
+    len: uint,
+    expr: Expr,
+    plan: StreamPlan,
+    opts: CliOptions,
+    st: *RunStats
+) bool {
+    if plan.kind == PlanKind.none : return false
+    if plan.kind == PlanKind.direct_project && !plan.is_array_iter : return false
+
+    let found, arr_pos = locate_target_array(data, len, plan.has_prefix_field, plan.prefix_field)
+    if !found : return false
+
+    // Plan A: fast element count without building DOM!
+    if plan.kind == PlanKind.array_length {
+        let p = simd_skip_ws(data, arr_pos + 1, len)
+        if p >= len : return false
+        let cnt: i64 = 0
+        if @ptrv(data, u8, p) != ']' {
+            while true {
+                let ok, nxt = simd_skip_json_value(data, p, len)
+                if !ok : return false
+                cnt++
+                p = simd_skip_ws(data, nxt, len)
+                if p >= len : return false
+                let sep = @ptrv(data, u8, p)
+                if sep == ',' { p = simd_skip_ws(data, p + 1, len); continue }
+                if sep == ']' : break
+                return false
+            }
+        }
+        // If top-level array, confirm no second JSON document follows
+        if !plan.has_prefix_field {
+            let after = simd_skip_ws(data, p + 1, len)
+            if after < len : return false
+        }
+        let out = ByteBuffer.new(32)
+        if opts.use_color : out.write_string(ANSI_NUM)
+        write_i64_buf(out, cnt)
+        if opts.use_color : out.write_string(ANSI_RESET)
+        if !opts.join_output : out.write_byte('\n')
+        sys_write_all(1, out.data, out.length)
+        st.emitted = 1
+        st.last_truthy = true
+        return true
+    }
+
+    // For top-level array without prefix, verify there's only 1 document?
+    // Even better: if something trails after ']', stream handles it cleanly or we only handle single doc when last non-ws byte is ']'!
+    if !plan.has_prefix_field {
+        let e = len
+        while e > 0 && (@ptrv(data, u8, e - 1) == ' ' || @ptrv(data, u8, e - 1) == '\n' || @ptrv(data, u8, e - 1) == '\r' || @ptrv(data, u8, e - 1) == '\t') : e--
+        if e == 0 || @ptrv(data, u8, e - 1) != ']' : return false
+    }
+
+    let out = ByteBuffer.new(65536)
+    let elem_doc = JsonDoc.new(256)
+    let p = simd_skip_ws(data, arr_pos + 1, len)
+    if p >= len { elem_doc.free_doc(); return false }
+
+    let fallback_expr: Expr = expr
+    if plan.kind == PlanKind.stream_array_dom {
+        let sb = plan.stream_body
+        if isset(sb) : fallback_expr = sb
+    } else {
+        // Reconstruct per-element fallback expression from stages after iterate
+        let stages = Array[Expr]{}
+        flatten_pipes(expr, stages)
+        let start_i: uint = plan.has_prefix_field ? 2 : 1
+        let b = stages[start_i]
+        let bi = start_i + 1
+        while bi < stages.length {
+            b = Expr { kind: ExprKind.pipe, left: b, right: stages[bi] }
+            bi++
+        }
+        fallback_expr = b
+    }
+
+    if @ptrv(data, u8, p) != ']' {
+        while true {
+            let handled_elem = false
+            let next_p = p
+
+            if plan.kind == PlanKind.direct_project && @ptrv(data, u8, p) == '{' {
+                let rc, np = process_direct_object(data, p, len, plan, opts, out, st)
+                if rc == 1 {
+                    handled_elem = true
+                    next_p = np
+                } else if rc < 0 {
+                    // Let general parser emit clean parse error
+                    elem_doc.free_doc()
+                    return false
+                }
+            }
+
+            if !handled_elem {
+                // Element-level streaming DOM fallback (reuses tiny L1-hot elem_doc!)
+                elem_doc.reset(data, len)
+                let eid, np = json_parse_next(elem_doc, p)
+                if eid == J_INVALID {
+                    let msg = "vjq: parse error at byte " + uint_s(elem_doc.err_pos) + ": " + elem_doc.err_msg + "\n"
+                    sys_write_all(2, msg.data, msg.bytes)
+                    st.ok = false
+                    elem_doc.free_doc()
+                    return true
+                }
+                if !eval_and_emit_one(elem_doc, fallback_expr, eid, opts, out, st) {
+                    elem_doc.free_doc()
+                    return true
+                }
+                next_p = np
+            }
+
+            if out.length >= 65536 {
+                sys_write_all(1, out.data, out.length)
+                out.clear()
+            }
+
+            p = simd_skip_ws(data, next_p, len)
+            if p >= len {
+                let msg = "vjq: parse error: unterminated array\n"
+                sys_write_all(2, msg.data, msg.bytes)
+                st.ok = false
+                elem_doc.free_doc()
+                return true
+            }
+            let sep = @ptrv(data, u8, p)
+            if sep == ',' {
+                p = simd_skip_ws(data, p + 1, len)
+                continue
+            }
+            if sep == ']' : break
+            let msg = "vjq: parse error: expected ',' or ']' in array\n"
+            sys_write_all(2, msg.data, msg.bytes)
+            st.ok = false
+            elem_doc.free_doc()
+            return true
+        }
+    }
+
+    if out.length > 0 : sys_write_all(1, out.data, out.length)
+    elem_doc.free_doc()
+    return true
+}

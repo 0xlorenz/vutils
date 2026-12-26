@@ -107,6 +107,7 @@ struct ChunkOut {
 class NdjsonShared {
     + src: ptr
     + expr: Expr
+    + plan: StreamPlan
     + opts: CliOptions
     + starts: ptr
     + ends: ptr
@@ -120,6 +121,7 @@ fn run_ndjson_chunk(shared_addr: uint, cid: uint) {
     let src = sh.src.@offset(start)
     let len = end - start
 
+    let use_direct = sh.plan.kind == PlanKind.direct_project && !sh.plan.is_array_iter
     let doc = JsonDoc.new(512)
     let out = ByteBuffer.new(len / 2 + 4096)
     let st = RunStats {}
@@ -128,7 +130,14 @@ fn run_ndjson_chunk(shared_addr: uint, cid: uint) {
     while pos < len {
         let p = simd_skip_ws(src, pos, len)
         if p >= len : break
-        // Parse one line/record cleanly and reuse arena memory!
+        if use_direct && @ptrv(src, u8, p) == '{' {
+            let rc, next_p = process_direct_object(src, p, len, sh.plan, sh.opts, out, @ref(st))
+            if rc == 1 {
+                pos = next_p
+                continue
+            }
+        }
+        // Fallback: parse one line/record cleanly and reuse arena memory!
         doc.reset(src, len)
         let id, next_p = json_parse_next(doc, p)
         if id == J_INVALID {
@@ -170,7 +179,7 @@ fn uint_s(v: uint) String {
     return String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx)
 }
 
-fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, opts: CliOptions, st: *RunStats) {
+fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, opts: CliOptions, st: *RunStats) {
     let nthreads = opts.threads
     if nthreads == 0 {
         nthreads = sys_cpu_count()
@@ -202,7 +211,7 @@ fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, opts: CliOptions, s
         ci++
     }
 
-    let sh = NdjsonShared { src: data, expr: expr, opts: opts, starts: starts, ends: ends, results: results }
+    let sh = NdjsonShared { src: data, expr: expr, plan: plan, opts: opts, starts: starts, ends: ends, results: results }
     let sh_addr = sh.@cast(uint)
 
     let workers = Array[thread.Thread[void]]{}
@@ -273,9 +282,55 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: CliOptions, st: *RunSt
         return
     }
 
+    let plan = compile_stream_plan(expr, opts)
+
     // Parallel NDJSON fast path for large newline-delimited JSON files!
     if !opts.slurp && opts.threads != 1 && is_parallel_ndjson(data, len) {
-        process_ndjson_parallel(data, len, expr, opts, st)
+        process_ndjson_parallel(data, len, expr, plan, opts, st)
+        return
+    }
+
+    // Direct-byte SIMD projection & streaming array fast path (zero full-file DOM!)
+    if plan.kind != PlanKind.none && try_run_array_stream_plan(data, len, expr, plan, opts, st) {
+        return
+    }
+
+    // Sequential direct-byte fast path for NDJSON / single-object streams when `--threads 1` or < 256 KiB!
+    if plan.kind == PlanKind.direct_project && !plan.is_array_iter {
+        let out = ByteBuffer.new(65536)
+        let doc = JsonDoc.new(512)
+        let pos: uint = 0
+        while pos < len {
+            let p = simd_skip_ws(data, pos, len)
+            if p >= len : break
+            if @ptrv(data, u8, p) == '{' {
+                let rc, next_p = process_direct_object(data, p, len, plan, opts, out, st)
+                if rc == 1 {
+                    if out.length >= 65536 {
+                        sys_write_all(1, out.data, out.length)
+                        out.clear()
+                    }
+                    pos = next_p
+                    continue
+                }
+            }
+            doc.reset(data, len)
+            let id, next_p = json_parse_next(doc, p)
+            if id == J_INVALID {
+                let msg = "vjq: parse error at byte " + uint_s(doc.err_pos) + ": " + doc.err_msg + "\n"
+                sys_write_all(2, msg.data, msg.bytes)
+                st.ok = false
+                break
+            }
+            if !eval_and_emit_one(doc, expr, id, opts, out, st) : break
+            if out.length >= 65536 {
+                sys_write_all(1, out.data, out.length)
+                out.clear()
+            }
+            pos = next_p
+        }
+        if out.length > 0 : sys_write_all(1, out.data, out.length)
+        doc.free_doc()
         return
     }
 

@@ -74,3 +74,23 @@ test "vjq: CLI option parsing" {
     assert(opts.files.length == 1 && opts.files[0] == "f1.json")
     assert(opts.arg_vars.length == 1 && opts.arg_vars[0].name == "k" && opts.arg_vars[0].val == "val")
 }
+
+test "vjq: direct-byte streaming projection (duplicate keys, escapes, fallback)" {
+    let f, ferr = parse_filter(".[] | select(.status >= 500) | .id")
+    assert(ferr.bytes == 0)
+    let opts = CliOptions { raw_output: true, compact: true }
+    let plan = compile_stream_plan(f, opts)
+    assert(plan.kind == PlanKind.direct_project)
+    assert(plan.is_array_iter)
+    assert(plan.preds.length == 1)
+
+    // Duplicate key keeps last value, escaped key falls back cleanly, non-object skipped via fallback
+    let src = "[{\"status\":500,\"status\":200,\"id\":\"skip\"},{\"status\":503,\"id\":\"hit1\"},{\"st\\u0061tus\":502,\"id\":\"hit2\"}]"
+    let out = ByteBuffer.new(64)
+    let st = RunStats {}
+    @unsafe {
+        let rc1, _ = process_direct_object(src.data, 1, src.bytes, plan, opts, out, @ref(st))
+        assert(rc1 == 1 && out.length == 0) // last status=200 -> filtered out!
+    }
+    assert(eval_json_str(src, ".[] | select(.status >= 500) | .id", true, false, true) == "hit1\nhit2")
+}

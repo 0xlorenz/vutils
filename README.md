@@ -106,15 +106,15 @@ See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture 
 
 ### `vjq`
 
-11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Output verified byte-for-byte identical to `jq 1.8.2` across all 8 tested queries.
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Output verified byte-for-byte identical to `jq 1.8.2` across all 9 tested queries.
 
 | Workload | `jq 1.8.2` | `jaq 3.2.0` | `vjq` | vs `jq` | vs `jaq` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 9.2M JSON: `.events[] \| select(...) \| .email` (`-r`) | 157.22 ms | 237.01 ms | **26.83 ms** | 5.86x | 8.83x |
-| 9.2M JSON: `map(select(...) \| {id, user, region})` (`-c`) | 163.38 ms | 278.07 ms | **27.64 ms** | 5.91x | 10.06x |
-| 9.2M JSON: compact identity (`-c .`) | 238.56 ms | 302.38 ms | **37.07 ms** | 6.44x | 8.16x |
-| 10.1M NDJSON: `select(.status == 500) \| {...}` (`-c`) | 128.15 ms | 188.72 ms | **6.22 ms** | 20.62x | 30.36x |
+| 14.9M array: `.[] \| select(.status >= 500) \| .id` (`-r`) | 216.11 ms | 425.15 ms | **16.92 ms** | 12.77x | 25.13x |
+| 9.2M JSON: `.events[] \| select(...) \| .email` (`-r`) | 150.78 ms | 240.52 ms | **12.05 ms** | 12.51x | 19.96x |
+| 9.2M JSON: compact identity (`-c .`) | 237.45 ms | 331.78 ms | **40.79 ms** | 5.82x | 8.13x |
+| 10.1M NDJSON: `select(.status == 500) \| {...}` (`-c`) | 122.11 ms | 193.16 ms | **3.95 ms** | 30.89x | 48.87x |
 
-**Binary size (Linux x64, stripped release):** `vjq` **515 KiB** (portable: **482 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.3 MiB**.
+**Binary size (Linux x64, stripped release):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.3 MiB**.
 
-See [vjq/README.md](./vjq/README.md) for the full 8-case benchmark table, supported filter syntax/builtins, and CLI flags.
+See [vjq/README.md](./vjq/README.md) for the full 9-case benchmark table, supported filter syntax/builtins, and CLI flags.
