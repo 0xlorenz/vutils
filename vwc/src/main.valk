@@ -223,6 +223,7 @@ fn count_file_path(path: String, flags: u32, nthreads: uint, allow_par_single: b
     }
     let mapped = fs.mmap(path) ! null
     if isset(mapped) {
+        mapped.advise(.sequential) _
         let view = mapped.view()
         let c = (allow_par_single && view.length >= PAR_SINGLE_FILE_MIN && nthreads > 1)
             ? count_mmap_parallel(view.data, view.length, flags, nthreads)

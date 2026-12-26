@@ -4,6 +4,20 @@ use valk.ext
 use valk.io
 use valk.core
 use valk.mem
+use valk.signal
+
++ fn sys_cpu_count() uint {
+    let n = core.cpu_thread_count()
+    return n > 0 ? n : 1
+}
+
++ fn sys_fast_exit(code: i32) $exit {
+    core.exit_fast(code)
+}
+
++ fn sys_ignore_sigpipe_default() {
+    signal.restore_pipe()
+}
 
 #if OS == "linux"
 
@@ -12,8 +26,6 @@ value PROT_READ (1)
 value MAP_PRIVATE (2)
 value MADV_SEQUENTIAL (2)
 value MADV_HUGEPAGE (14)
-value SC_NPROCESSORS_ONLN (84)
-value SIGPIPE_NUM (13)
 
 extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
 extern fn fstat(fd: i32, statbuf: *ext.libc_stat) i32;
@@ -23,22 +35,6 @@ extern fn write(fd: i32, buf: ptr, size: uint) int;
 extern fn mmap(addr: ptr, len: uint, prot: i32, flags: i32, fd: i32, offset: int) ptr;
 extern fn munmap(addr: ptr, len: uint) i32;
 extern fn madvise(addr: ptr, len: uint, advice: i32) i32;
-extern fn signal(signum: i32, handler: ptr) ptr;
-extern fn sysconf(name: i32) int;
-extern fn _exit(code: i32) void $exit;
-
-+ fn sys_cpu_count() uint {
-    let n = sysconf(SC_NPROCESSORS_ONLN)
-    return n > 0 ? n.to(uint) : 1
-}
-
-+ fn sys_fast_exit(code: i32) $exit {
-    _exit(code)
-}
-
-+ fn sys_ignore_sigpipe_default() {
-    signal(SIGPIPE_NUM, (0).@cast(ptr))
-}
 
 + fn sys_open_ro(path_cstr: ptr) i32 {
     return openat(ext.AT_FDCWD, path_cstr, ext.O_RDONLY | ext.O_CLOEXEC | O_NOCTTY)
@@ -94,13 +90,6 @@ extern fn _exit(code: i32) void $exit;
 }
 
 #else
-
-+ fn sys_cpu_count() uint {
-    let n = core.cpu_thread_count()
-    return n > 0 ? n : 1
-}
-
-+ fn sys_ignore_sigpipe_default() {}
 
 + fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
     if len == 0 : return true

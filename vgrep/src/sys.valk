@@ -5,6 +5,8 @@ use valk.fs
 use valk.io
 use valk.mem
 use valk.core
+use valk.signal
+use valk.thread
 
 // Entry kinds from dirent / fallback walk
 value KIND_UNKNOWN (0)
@@ -12,6 +14,30 @@ value KIND_REG (1)
 value KIND_DIR (2)
 value KIND_LNK (3)
 value KIND_OTHER (4)
+
++ fn sys_cpu_count() uint {
+    let n = core.cpu_thread_count()
+    return n > 0 ? n : 1
+}
+
++ fn sys_sched_yield() $inline {
+    thread.yield()
+}
+
++ fn sys_fast_exit(code: i32) $exit {
+    core.exit_fast(code)
+}
+
++ fn sys_ignore_sigpipe_default() {
+    // Restore default SIGPIPE so closing a pipe terminates quietly like rg/grep
+    signal.restore_pipe()
+}
+
++ fn sys_is_tty(fd: i32) bool {
+    if fd == 0 : return io.stdin().is_terminal()
+    if fd == 1 : return io.stdout().is_terminal()
+    return io.stderr().is_terminal()
+}
 
 #if OS == "linux"
 
@@ -32,14 +58,10 @@ value PROT_READ (1)
 value MAP_PRIVATE (2)
 value MADV_SEQUENTIAL (2)
 value MADV_HUGEPAGE (14)
-value SC_NPROCESSORS_ONLN (84)
-value SIGPIPE_NUM (13)
 
 extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
 extern fn fstatat(dirfd: i32, pathname: ptr, statbuf: *ext.libc_stat, flags: i32) i32;
 extern fn madvise(addr: ptr, length: uint, advice: i32) i32;
-extern fn signal(signum: i32, handler: ptr) ptr;
-extern fn isatty(fd: i32) i32;
 extern fn fstat(fd: i32, statbuf: *ext.libc_stat) i32;
 extern fn close(fd: i32) i32;
 extern fn read(fd: i32, buf: ptr, size: uint) int;
@@ -49,35 +71,10 @@ extern fn syscall(number: int, ...) int;
 extern fn mmap(address: ?ptr, length: uint, prot: i32, flags: i32, fd: i32, offset: int) ptr;
 extern fn munmap(address: ptr, length: uint) i32;
 extern fn getrlimit(resource: i32, rlim: ptr) i32;
-extern fn sysconf(name: i32) int;
-extern fn sched_yield() i32;
-extern fn _exit(code: i32) void $exit;
-
-+ fn sys_cpu_count() uint {
-    let n = sysconf(SC_NPROCESSORS_ONLN)
-    return n > 0 ? n.to(uint) : 1
-}
-
-+ fn sys_sched_yield() $inline {
-    sched_yield()
-}
-
-+ fn sys_fast_exit(code: i32) $exit {
-    _exit(code)
-}
-
-+ fn sys_ignore_sigpipe_default() {
-    // Restore default SIGPIPE so closing a pipe terminates quietly like rg/grep
-    signal(SIGPIPE_NUM, (0).@cast(ptr))
-}
-
-+ fn sys_is_tty(fd: i32) bool {
-    return isatty(fd) != 0
-}
 
 + fn sys_stdin_is_readable_input() bool {
     // True when fd 0 is a pipe, regular file, or socket (not a tty and not /dev/null char dev)
-    if isatty(0) != 0 : return false
+    if io.stdin().is_terminal() : return false
     let st: ext.libc_stat = @undefined
     if fstat(0, @ref(st)) != 0 : return false
     let fmt = st.st_mode & ext.S_IFMT
@@ -223,22 +220,8 @@ extern fn _exit(code: i32) void $exit;
 #else
 
 // Portable fallback for non-Linux targets (macOS, Windows, etc.)
-+ fn sys_ignore_sigpipe_default() {}
-
-#if OS != "win"
-extern fn isatty(fd: i32) i32;
-#end
-
-+ fn sys_is_tty(fd: i32) bool {
-    #if OS == "win"
-    return false
-    #else
-    return isatty(fd) != 0
-    #end
-}
-
 + fn sys_stdin_is_readable_input() bool {
-    return !sys_is_tty(0)
+    return !io.stdin().is_terminal()
 }
 
 + fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {

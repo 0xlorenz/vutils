@@ -1177,61 +1177,79 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
 
 #else
 
-// Cross-platform portable walker (macOS / Windows)
+// Cross-platform portable walker (macOS / Windows) using fs.Dir + FileInfo
 fn walk_dir_portable(
     tree: DuTree,
     w: DuWorker,
+    dir: fs.Dir,
     dir_path: String,
     depth: uint,
     bid: u32,
     opts: imut CliOptions
 ) {
-    let iter = fs.read_dir(dir_path) ! return
     let max_d = opts.max_depth
-    while true {
-        let entry = iter.next_with_kind() ! break
-        if !isset(entry) : break
-        let name = entry.name
-        let full = fs.add(dir_path, name)
-        if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, full.data, full.bytes, name.data, name.bytes) : continue
-        let is_dir = entry.kind == .dir ? true : (entry.kind == .file ? false : fs.is_dir(full))
-        if is_dir {
+    dir.each_entry(fn(name: local &[u8], kind: fs.DirEntryKind) bool {
+        let name_s = name.to_string()
+        let full = fs.add(dir_path, name_s)
+        if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, full.data, full.bytes, name.data, name.length) : return true
+        let info = dir.stat(name, opts.dereference) ! return true
+        if info.kind == .directory {
             let cbid = bid
-            if depth + 1 <= max_d : cbid = tree.add_node(bid, (depth + 1).to(u16), true, name.data, name.bytes, full.data, full.bytes)
+            if depth + 1 <= max_d : cbid = tree.add_node(bid, (depth + 1).to(u16), true, name.data, name.length, full.data, full.bytes)
             w.add_to_bucket(cbid.to(uint), 0, 0, 1)
-            if depth + 1 < MAX_WALK_DEPTH : walk_dir_portable(tree, w, full, depth + 1, cbid, opts)
+            if depth + 1 < MAX_WALK_DEPTH {
+                let sub = dir.open_dir(name) ! return true
+                walk_dir_portable(tree, w, sub, full, depth + 1, cbid, opts)
+                sub.close() _
+            }
         } else {
-            let sz = fs.size(full) ! 0
+            let sz = opts.apparent_size ? info.size : info.allocated_size
             if (opts.show_all || (depth == 0 && (opts.output_format == OutputFormat.table || opts.output_format == OutputFormat.tree))) && depth + 1 <= max_d {
-                let fbid = tree.add_node(bid, (depth + 1).to(u16), false, name.data, name.bytes, full.data, full.bytes)
+                let fbid = tree.add_node(bid, (depth + 1).to(u16), false, name.data, name.length, full.data, full.bytes)
                 w.add_to_bucket(fbid.to(uint), sz, 1, 0)
             } else {
                 w.add_to_bucket(bid.to(uint), sz, 1, 0)
             }
         }
-    }
-    iter.close() _
+        return true
+    }) _
 }
 
 fn scan_root_portable(root_path: String, opts: imut CliOptions) (bool, Array[NodeEntry]) {
-    if !fs.exists(root_path) {
-        let msg = "vdu: cannot access '" + root_path + "'\n"
-        sys_write_all(2, msg.data, msg.bytes)
-        return (false, Array[NodeEntry]{})
+    let root_info = fs.FileInfo { size: 0, kind: .other, permissions: 0, modified_time: 0 }
+    if opts.dereference {
+        root_info = fs.stat(root_path) ! {
+            let msg = "vdu: cannot access '" + root_path + "'\n"
+            sys_write_all(2, msg.data, msg.bytes)
+            return (false, Array[NodeEntry]{})
+        }
+    } else {
+        root_info = fs.lstat(root_path) ! {
+            let msg = "vdu: cannot access '" + root_path + "'\n"
+            sys_write_all(2, msg.data, msg.bytes)
+            return (false, Array[NodeEntry]{})
+        }
     }
-    if fs.is_file(root_path) {
+    if root_info.kind != .directory {
+        let sz = opts.apparent_size ? root_info.size : root_info.allocated_size
         let single = NodeEntry {
             id: 0, parent_id: 0, depth: 0, is_dir: false,
             name: root_path, path: root_path,
-            bytes: fs.size(root_path) ! 0, files: 1, dirs: 0
+            bytes: sz, files: 1, dirs: 0
         }
         return (true, Array[NodeEntry]{ single })
+    }
+    let root_dir = fs.open_dir(root_path) ! {
+        let msg = "vdu: cannot access '" + root_path + "'\n"
+        sys_write_all(2, msg.data, msg.bytes)
+        return (false, Array[NodeEntry]{})
     }
     let tree = DuTree.new(64)
     let root_id = tree.add_node(0, 0, true, root_path.data, root_path.bytes, root_path.data, root_path.bytes)
     let w = DuWorker.new(opts, 64)
     w.add_to_bucket(root_id.to(uint), 0, 0, 1)
-    walk_dir_portable(tree, w, root_path, 0, root_id, opts)
+    walk_dir_portable(tree, w, root_dir, root_path, 0, root_id, opts)
+    root_dir.close() _
     tree.merge_worker_buckets(w.buckets, w.buckets_cap)
     w.free_buffers()
     let nodes = tree.materialize_and_rollup()
