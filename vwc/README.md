@@ -41,21 +41,21 @@ vwc [OPTIONS] [FILES...]
 
 ## Benchmarks
 
-11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64) on a 126 MiB ASCII file, a 161 MiB multilingual UTF-8 file (French, German, Japanese, Cyrillic, Emoji, NBSP), and 2,194 source files via `--files0-from`. Output verified **byte-for-byte identical** to GNU `wc 9.12` across all 9 workloads.
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64) on a 126 MiB ASCII file, a 161 MiB multilingual UTF-8 file (French, German, Japanese, Cyrillic, Emoji, NBSP), and 2,213 source files via `--files0-from`. Output verified **byte-for-byte identical** to GNU `wc 9.12` across all 9 workloads.
 
 | Workload | GNU `wc 9.12` | `vwc` (1 thread) | `vwc` (auto) | 1T vs `wc` | Auto vs `wc` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 126M ASCII: default (`-lwc`) | 185.10 ms | 10.90 ms | **6.29 ms** | 16.98x | 29.45x |
-| 126M ASCII: lines (`-l`) | 15.68 ms | 14.77 ms | **6.08 ms** | 1.06x | 2.58x |
-| 126M ASCII: words (`-w`) | 183.97 ms | 11.87 ms | **6.40 ms** | 15.50x | 28.76x |
-| 126M ASCII: chars (`-m`) | 183.02 ms | 14.00 ms | **6.36 ms** | 13.08x | 28.79x |
-| 126M ASCII: bytes (`-c`) | 0.44 ms | 0.37 ms | **0.38 ms** | 1.18x | 1.15x |
-| 126M ASCII: max-line (`-L`) | 183.78 ms | 16.40 ms | **6.90 ms** | 11.21x | 26.62x |
-| 161M UTF-8: default (`-lwc`) | 375.26 ms | 34.78 ms | **9.81 ms** | 10.79x | 38.24x |
-| 161M UTF-8: chars (`-m`) | 373.78 ms | 17.42 ms | **7.98 ms** | 21.46x | 46.83x |
-| 2,194 files: `--files0-from` (`-lwc`) | 32.64 ms | 10.24 ms | **2.70 ms** | 3.19x | 12.08x |
+| 126M ASCII: default (`-lwc`) | 187.13 ms | 15.73 ms | **5.70 ms** | 11.89x | 32.86x |
+| 126M ASCII: lines (`-l`) | 18.04 ms | 15.14 ms | **5.81 ms** | 1.19x | 3.11x |
+| 126M ASCII: words (`-w`) | 186.60 ms | 15.65 ms | **5.54 ms** | 11.92x | 33.71x |
+| 126M ASCII: chars (`-m`) | 190.15 ms | 15.13 ms | **5.49 ms** | 12.57x | 34.64x |
+| 126M ASCII: bytes (`-c`) | 0.56 ms | 0.48 ms | **0.46 ms** | 1.16x | 1.21x |
+| 126M ASCII: max-line (`-L`) | 188.35 ms | 20.76 ms | **5.92 ms** | 9.07x | 31.80x |
+| 161M UTF-8: default (`-lwc`) | 382.79 ms | 36.15 ms | **8.45 ms** | 10.59x | 45.30x |
+| 161M UTF-8: chars (`-m`) | 383.48 ms | 17.08 ms | **6.46 ms** | 22.45x | 59.38x |
+| 2,213 files: `--files0-from` (`-lwc`) | 35.42 ms | 13.12 ms | **4.58 ms** | 2.70x | 7.73x |
 
-**Binary size (Linux x64):** `vwc` **236 KiB** (portable: **205 KiB**) vs GNU `wc 9.12` **87 KiB**.
+**Binary size (Linux x64):** `vwc` **253 KiB** (portable: **222 KiB**) vs GNU `wc 9.12` **86 KiB**.
 
 ## Building & Testing
 

@@ -16,7 +16,7 @@
 
 ## Requirements
 
-- [Valk](https://valk-lang.dev) (`nightly` / `0.12.2+`, required for 64-lane `$mask_bits`, `$target_avx512bw`, and `ZstdStreamDecoder` improvements)
+- [Valk](https://valk-lang.dev) (`nightly` / `0.12.2+`, required for `imut T`, `sync.WorkDeque[T]`, `fs.open_dir`/`fs.mmap`, 64-lane `$mask_bits`, and `$target_avx512bw`)
 
 ## Building & Testing
 
@@ -45,35 +45,35 @@ valk make test
 
 ### `vgrep`
 
-11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64, searching the `valk` compiler repo — 2,484 files — plus synthetic 158 MiB / 15 MiB test files). Output verified to match `rg 16.0.0` exactly across all tested modes.
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64, searching the `valk` compiler repo — 2,503 files — plus synthetic 158 MiB / 15 MiB test files). Output verified to match `rg 16.0.0` exactly across all tested modes.
 
 | Workload | `rg 16.0.0` | `bgrep 0.1.9` | `vgrep` | vs `rg` | vs `bgrep` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Repo `--files` | 4.97 ms | 1.81 ms | **1.66 ms** | 2.99x | 1.09x |
-| Repo literal | 7.34 ms | 5.00 ms | **3.37 ms** | 2.18x | 1.48x |
-| Repo multi-pattern (`-e` ×4) | 6.73 ms | 4.22 ms | **3.57 ms** | 1.89x | 1.18x |
-| Repo regex | 7.15 ms | 4.00 ms | **3.39 ms** | 2.11x | 1.18x |
-| 158 MiB file (`-n`, 1,900 hits) | 20.64 ms | 13.47 ms | **6.02 ms** | 3.43x | 2.24x |
-| 15 MiB `.gz` (`-z -c`) | 5.39 ms | 7.24 ms | **2.54 ms** | 2.12x | 2.85x |
-| 15 MiB `.zst` (`-z -c`) | 6.89 ms | 3.56 ms | **3.48 ms** | 1.98x | 1.02x |
+| Repo `--files` | 5.32 ms | 2.24 ms | **2.04 ms** | 2.61x | 1.10x |
+| Repo literal | 7.77 ms | 5.30 ms | **4.46 ms** | 1.74x | 1.19x |
+| Repo multi-pattern (`-e` ×4) | 7.82 ms | 6.62 ms | **5.12 ms** | 1.53x | 1.29x |
+| Repo regex | 8.37 ms | 5.85 ms | **5.04 ms** | 1.66x | 1.16x |
+| 158 MiB file (`-n`, 1,900 hits) | 23.93 ms | 15.20 ms | **6.90 ms** | 3.47x | 2.20x |
+| 15 MiB `.gz` (`-z -c`) | 6.00 ms | 7.45 ms | **2.78 ms** | 2.16x | 2.68x |
+| 15 MiB `.zst` (`-z -c`) | 8.00 ms | 3.86 ms | **3.77 ms** | 2.12x | 1.02x |
 
-**Binary size (Linux x64):** `vgrep` **780 KiB** (portable: **747 KiB**) vs `rg 16.0.0` **3.47 MiB** vs `bgrep 0.1.9` **4.25 MiB**.
+**Binary size (Linux x64):** `vgrep` **785 KiB** (portable: **755 KiB**) vs `rg 16.0.0` **3.47 MiB** vs `bgrep 0.1.9` **4.25 MiB**.
 
 See [vgrep/README.md](./vgrep/README.md) for the full 21-case benchmark suite, architecture notes, and supported CLI flags.
 
 ### `vfind`
 
-11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Output verified to match `fd 10.5.2` exactly across 12 tested modes.
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Output verified to match `fd 10.5.2` exactly across 11 tested modes.
 
 | Workload | GNU `find` | `fd 10.5.2` | `vfind` | vs `find` | vs `fd` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Repo all entries | 103.09 ms | 6.03 ms | **1.69 ms** | 60.96x | 3.57x |
-| Repo `-e valk` | 110.73 ms | 6.48 ms | **1.63 ms** | 67.91x | 3.97x |
-| Repo regex | 157.73 ms | 6.10 ms | **1.96 ms** | 80.59x | 3.11x |
-| 20k tree all entries | 7.60 ms | 7.44 ms | **2.50 ms** | 3.04x | 2.98x |
-| 20k tree `-S +50k` | 22.49 ms | 11.33 ms | **4.72 ms** | 4.76x | 2.40x |
+| Repo all entries | 92.37 ms | 6.44 ms | **1.85 ms** | 49.96x | 3.48x |
+| Repo `-e valk` | 98.60 ms | 6.33 ms | **1.88 ms** | 52.51x | 3.37x |
+| Repo regex | 142.61 ms | 6.40 ms | **2.06 ms** | 69.39x | 3.12x |
+| 20k tree all entries | 8.24 ms | 8.25 ms | **3.60 ms** | 2.29x | 2.29x |
+| 20k tree `-S +50k` | 23.39 ms | 12.09 ms | **4.93 ms** | 4.74x | 2.45x |
 
-**Binary size (Linux x64):** `vfind` **503 KiB** vs `fd 10.5.2` **3.59 MiB** vs GNU `find` **267 KiB**.
+**Binary size (Linux x64):** `vfind` **508 KiB** (portable: **476 KiB**) vs `fd 10.5.2` **3.59 MiB** vs GNU `find` **267 KiB**.
 
 See [vfind/README.md](./vfind/README.md) for the full benchmark table, architecture notes, and supported CLI flags.
 
@@ -83,27 +83,27 @@ See [vfind/README.md](./vfind/README.md) for the full benchmark table, architect
 
 | Workload | `tokei 12.1.2` | `scc 4.1.0` | `vloc` | vs `tokei` | vs `scc` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 3k multi-lang (14 MiB) | 15.67 ms | 15.25 ms | **2.85 ms** | 5.50x | 5.35x |
-| 3k JSON output | 24.02 ms | 15.43 ms | **3.18 ms** | 7.54x | 4.85x |
-| 12k multi-lang (56 MiB) | 54.70 ms | 40.98 ms | **10.16 ms** | 5.38x | 4.03x |
-| 64×500 KiB C files (32 MiB) | 15.06 ms | 17.56 ms | **4.19 ms** | 3.60x | 4.19x |
+| 3k multi-lang (14 MiB) | 17.10 ms | 16.22 ms | **3.25 ms** | 5.26x | 4.99x |
+| 3k JSON output | 27.50 ms | 17.71 ms | **3.55 ms** | 7.75x | 4.99x |
+| 12k multi-lang (56 MiB) | 59.73 ms | 44.69 ms | **9.38 ms** | 6.37x | 4.76x |
+| 64×500 KiB C files (32 MiB) | 16.99 ms | 20.22 ms | **3.85 ms** | 4.41x | 5.25x |
 
-**Binary size (Linux x64):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
+**Binary size (Linux x64):** `vloc` **406 KiB** (portable: **376 KiB**) vs `tokei 12.1.2` **5.9 MiB** vs `scc 4.1.0` **17.2 MiB**.
 
 See [vloc/README.md](./vloc/README.md) for the full benchmark table, supported languages, and CLI flags.
 
 ### `vdu`
 
-11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Exact byte-for-byte parity verified against GNU `du 9.12` on both allocated blocks and apparent size across 75,653 files (8.7 GiB).
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Exact byte-for-byte parity verified against GNU `du 9.12` on both allocated blocks and apparent size across 67,150 files (6.4 GiB).
 
 | Workload | GNU `du 9.12` | `dua 3.2.0` | `dust 1.2.8` | `vdu` | vs `du` | vs `dua` | vs `dust` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 75k repo (`-s` summary) | 147.62 ms | 85.57 ms | 42.86 ms | **19.51 ms** | 7.57x | 4.39x | 2.20x |
-| 75k repo (`-t -d 3` tree) | 148.88 ms | 84.40 ms | 51.15 ms | **20.05 ms** | 7.43x | 4.21x | 2.55x |
-| 75k repo (`-s -A` apparent) | 149.01 ms | 85.39 ms | 42.67 ms | **17.70 ms** | 8.42x | 4.82x | 2.41x |
-| 30k tree (`-s` summary) | 31.84 ms | 24.25 ms | 10.22 ms | **5.28 ms** | 6.03x | 4.59x | 1.94x |
+| 67k repo (`-s` summary) | 135.29 ms | 82.31 ms | 41.95 ms | **20.77 ms** | 6.51x | 3.96x | 2.02x |
+| 67k repo (`-t -d 3` tree) | 136.70 ms | 78.70 ms | 51.63 ms | **20.66 ms** | 6.62x | 3.81x | 2.50x |
+| 67k repo (`-s -A` apparent) | 137.26 ms | 78.66 ms | 42.63 ms | **19.83 ms** | 6.92x | 3.97x | 2.15x |
+| 30k tree (`-s` summary) | 32.94 ms | 26.59 ms | 11.44 ms | **5.49 ms** | 6.00x | 4.84x | 2.08x |
 
-**Binary size (Linux x64):** `vdu` **307 KiB** (portable: **262 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.3 MiB** vs GNU `du 9.12` **143 KiB**.
+**Binary size (Linux x64):** `vdu` **318 KiB** (portable: **286 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.2 MiB** vs GNU `du 9.12` **142 KiB**.
 
 See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture notes, and supported CLI flags.
 
@@ -113,12 +113,12 @@ See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture 
 
 | Workload | `jq 1.8.2` | `jaq 3.2.0` | `vjq` | vs `jq` | vs `jaq` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 14.9M array: `.[] \| select(.status >= 500) \| .id` (`-r`) | 216.11 ms | 425.15 ms | **16.92 ms** | 12.77x | 25.13x |
-| 9.2M JSON: `.events[] \| select(...) \| .email` (`-r`) | 150.78 ms | 240.52 ms | **12.05 ms** | 12.51x | 19.96x |
-| 9.2M JSON: compact identity (`-c .`) | 237.45 ms | 331.78 ms | **40.79 ms** | 5.82x | 8.13x |
-| 10.1M NDJSON: `select(.status == 500) \| {...}` (`-c`) | 122.11 ms | 193.16 ms | **3.95 ms** | 30.89x | 48.87x |
+| 14.9M array: `.[] \| select(.status >= 500) \| .id` (`-r`) | 218.27 ms | 437.14 ms | **17.82 ms** | 12.25x | 24.53x |
+| 9.2M JSON: `.events[] \| select(...) \| .email` (`-r`) | 156.21 ms | 253.78 ms | **12.12 ms** | 12.89x | 20.95x |
+| 9.2M JSON: compact identity (`-c .`) | 242.24 ms | 306.79 ms | **34.99 ms** | 6.92x | 8.77x |
+| 10.1M NDJSON: `select(.status == 500) \| {...}` (`-c`) | 121.33 ms | 186.14 ms | **4.41 ms** | 27.50x | 42.19x |
 
-**Binary size (Linux x64):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.3 MiB**.
+**Binary size (Linux x64):** `vjq` **644 KiB** (portable: **622 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.2 MiB**.
 
 See [vjq/README.md](./vjq/README.md) for the full 9-case benchmark table, supported filter syntax/builtins, and CLI flags.
 
@@ -128,13 +128,13 @@ See [vjq/README.md](./vjq/README.md) for the full 9-case benchmark table, suppor
 
 | Workload | GNU `wc 9.12` | `vwc` (1T) | `vwc` | 1T vs `wc` | vs `wc` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 126M ASCII (`-lwc`) | 185.10 ms | 10.90 ms | **6.29 ms** | 16.98x | 29.45x |
-| 126M ASCII (`-L` max line) | 183.78 ms | 16.40 ms | **6.90 ms** | 11.21x | 26.62x |
-| 161M UTF-8 (`-lwc`) | 375.26 ms | 34.78 ms | **9.81 ms** | 10.79x | 38.24x |
-| 161M UTF-8 (`-m` chars) | 373.78 ms | 17.42 ms | **7.98 ms** | 21.46x | 46.83x |
-| 2,194 files (`--files0-from`) | 32.64 ms | 10.24 ms | **2.70 ms** | 3.19x | 12.08x |
+| 126M ASCII (`-lwc`) | 187.13 ms | 15.73 ms | **5.70 ms** | 11.89x | 32.86x |
+| 126M ASCII (`-L` max line) | 188.35 ms | 20.76 ms | **5.92 ms** | 9.07x | 31.80x |
+| 161M UTF-8 (`-lwc`) | 382.79 ms | 36.15 ms | **8.45 ms** | 10.59x | 45.30x |
+| 161M UTF-8 (`-m` chars) | 383.48 ms | 17.08 ms | **6.46 ms** | 22.45x | 59.38x |
+| 2,213 files (`--files0-from`) | 35.42 ms | 13.12 ms | **4.58 ms** | 2.70x | 7.73x |
 
-**Binary size (Linux x64):** `vwc` **236 KiB** (portable: **205 KiB**) vs GNU `wc 9.12` **87 KiB**.
+**Binary size (Linux x64):** `vwc` **253 KiB** (portable: **222 KiB**) vs GNU `wc 9.12` **86 KiB**.
 
 See [vwc/README.md](./vwc/README.md) for the full 9-case benchmark table, SIMD architecture notes, and supported CLI flags.
 

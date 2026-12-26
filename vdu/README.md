@@ -12,8 +12,8 @@ A cross-platform, parallel disk usage analyzer written in [Valk](https://valk-la
   - Automatic hardlink deduplication by `(st_dev, st_ino)` whenever `st_nlink > 1` (disable with `-l` / `--count-links`).
   - Optional mount-boundary guard (`-x` / `--one-file-system`) and cycle-safe symlink following (`-L` / `--dereference`).
 - **Lock-free parallel traversal & zero-contention aggregation**:
-  - Root-directory pre-walk with round-robin work seeding and Chase-Lev lock-free work-stealing deques.
-  - Zero-allocation inline `fstatat` for normal directories with automatic `RawStatBatchJob` sharding for huge flat directories (`> 128` files).
+  - Unified cross-platform `fs.Dir` traversal with root-directory pre-walk, round-robin work seeding, and `sync.WorkDeque[imut DuJob]` work-stealing deques.
+  - Zero-allocation inline `fstatat` for normal directories with automatic file-batch sharding for huge flat directories (`> 128` files).
   - Flat per-worker bucket accumulators for displayed depths (`<= --max-depth`) with single-pass post-walk tree rollup (zero shared tree locks during traversal).
   - Hardlink deduplication hash set is only locked when `st_nlink > 1` (zero lock contention on normal files).
 - **Rich output modes**:
@@ -55,19 +55,19 @@ vdu [OPTIONS] [PATHS...]
 
 ## Benchmarks
 
-11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Exact byte-for-byte parity verified against GNU `du 9.12` on both allocated disk blocks (`-B 1`) and apparent size (`-b`) across `/home/ctx/www/valk` (75,653 files, 8.7 GiB).
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Exact byte-for-byte parity verified against GNU `du 9.12` on both allocated disk blocks (`-B 1`) and apparent size (`-b`) across `/home/ctx/www/valk` (67,150 files, 6.4 GiB).
 
 | Workload | GNU `du 9.12` | `dua 3.2.0` | `dust 1.2.8` | `vdu` | vs `du` | vs `dua` | vs `dust` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `valk` repo (`-s`, 75k files) | 147.62 ms | 85.57 ms | 42.86 ms | **19.51 ms** | 7.57x | 4.39x | 2.20x |
-| `valk` repo (`-d 1` top-level) | 148.37 ms | 85.21 ms | 45.47 ms | **18.98 ms** | 7.82x | 4.49x | 2.40x |
-| `valk` repo (`-t -d 3` tree) | 148.88 ms | 84.40 ms | 51.15 ms | **20.05 ms** | 7.43x | 4.21x | 2.55x |
-| `valk` repo (`-s -A` apparent) | 149.01 ms | 85.39 ms | 42.67 ms | **17.70 ms** | 8.42x | 4.82x | 2.41x |
-| 30k tree (`-s` summary) | 31.84 ms | 24.25 ms | 10.22 ms | **5.28 ms** | 6.03x | 4.59x | 1.94x |
-| 30k tree (`-t -d 3` tree) | 32.28 ms | 24.57 ms | 12.90 ms | **5.65 ms** | 5.71x | 4.34x | 2.28x |
-| 30k tree (`-s -A` apparent) | 32.19 ms | 24.44 ms | 10.30 ms | **5.15 ms** | 6.25x | 4.74x | 2.00x |
+| `valk` repo (`-s`, 67k files) | 135.29 ms | 82.31 ms | 41.95 ms | **20.77 ms** | 6.51x | 3.96x | 2.02x |
+| `valk` repo (`-d 1` top-level) | 139.75 ms | 82.42 ms | 43.16 ms | **19.98 ms** | 7.00x | 4.13x | 2.16x |
+| `valk` repo (`-t -d 3` tree) | 136.70 ms | 78.70 ms | 51.63 ms | **20.66 ms** | 6.62x | 3.81x | 2.50x |
+| `valk` repo (`-s -A` apparent) | 137.26 ms | 78.66 ms | 42.63 ms | **19.83 ms** | 6.92x | 3.97x | 2.15x |
+| 30k tree (`-s` summary) | 32.94 ms | 26.59 ms | 11.44 ms | **5.49 ms** | 6.00x | 4.84x | 2.08x |
+| 30k tree (`-t -d 3` tree) | 34.10 ms | 25.54 ms | 15.68 ms | **6.38 ms** | 5.34x | 4.00x | 2.46x |
+| 30k tree (`-s -A` apparent) | 32.99 ms | 26.26 ms | 11.69 ms | **6.61 ms** | 4.99x | 3.97x | 1.77x |
 
-**Binary size (Linux x64):** `vdu` **307 KiB** (portable: **262 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.3 MiB** vs GNU `du 9.12` **143 KiB**.
+**Binary size (Linux x64):** `vdu` **318 KiB** (portable: **286 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.2 MiB** vs GNU `du 9.12` **142 KiB**.
 
 ## Building & Testing
 

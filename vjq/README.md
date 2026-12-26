@@ -57,19 +57,19 @@ vjq [OPTIONS] [FILTER] [FILES...]
 
 | Workload | `jq 1.8.2` | `jaq 3.2.0` | `vjq` | vs `jq` | vs `jaq` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 14.9M array: `.[] \| select(.status >= 500) \| .id` (`-r`) | 216.11 ms | 425.15 ms | **16.92 ms** | 12.77x | 25.13x |
-| 9.2M JSON: `.events \| length` | 129.29 ms | 213.68 ms | **15.56 ms** | 8.31x | 13.73x |
-| 9.2M JSON: `.events[] \| select(.score > 950) \| .email` (`-r`) | 150.78 ms | 240.52 ms | **12.05 ms** | 12.51x | 19.96x |
-| 9.2M JSON: `map(select(...) \| {id, user, region})` (`-c`) | 155.29 ms | 257.62 ms | **28.96 ms** | 5.36x | 8.89x |
-| 9.2M JSON: compact identity (`-c .`) | 237.45 ms | 331.78 ms | **40.79 ms** | 5.82x | 8.13x |
-| 10.1M NDJSON: `select(.status == 500) \| {ts, service, path}` (`-c`) | 122.11 ms | 193.16 ms | **3.95 ms** | 30.89x | 48.87x |
-| 10.1M NDJSON: `.service` (`-r`) | 98.11 ms | 158.68 ms | **4.00 ms** | 24.50x | 39.62x |
-| 10.1M NDJSON (`--threads 1`): `select(.status == 500) \| {...}` (`-c`) | 124.67 ms | 192.83 ms | **10.68 ms** | 11.67x | 18.05x |
-| 10.1M NDJSON (`--threads 1`): `.service` (`-r`) | 98.46 ms | 159.43 ms | **10.01 ms** | 9.84x | 15.93x |
+| 14.9M array: `.[] \| select(.status >= 500) \| .id` (`-r`) | 218.27 ms | 437.14 ms | **17.82 ms** | 12.25x | 24.53x |
+| 9.2M JSON: `.events \| length` | 135.64 ms | 199.43 ms | **16.12 ms** | 8.42x | 12.37x |
+| 9.2M JSON: `.events[] \| select(.score > 950) \| .email` (`-r`) | 156.21 ms | 253.78 ms | **12.12 ms** | 12.89x | 20.95x |
+| 9.2M JSON: `map(select(...) \| {id, user, region})` (`-c`) | 162.94 ms | 276.12 ms | **31.53 ms** | 5.17x | 8.76x |
+| 9.2M JSON: compact identity (`-c .`) | 242.24 ms | 306.79 ms | **34.99 ms** | 6.92x | 8.77x |
+| 10.1M NDJSON: `select(.status == 500) \| {ts, service, path}` (`-c`) | 121.33 ms | 186.14 ms | **4.41 ms** | 27.50x | 42.19x |
+| 10.1M NDJSON: `.service` (`-r`) | 98.30 ms | 153.06 ms | **3.49 ms** | 28.15x | 43.84x |
+| 10.1M NDJSON (`--threads 1`): `select(.status == 500) \| {...}` (`-c`) | 122.65 ms | 191.09 ms | **11.45 ms** | 10.71x | 16.69x |
+| 10.1M NDJSON (`--threads 1`): `.service` (`-r`) | 99.41 ms | 158.00 ms | **9.70 ms** | 10.25x | 16.29x |
 
-**Peak RSS on 14.9 MiB array:** `vjq` **19.4 MiB** vs `jq 1.8.2` **133.8 MiB** vs `jaq 3.2.0` **195.2 MiB**.
+**Peak RSS on 14.9 MiB array:** `vjq` **19.3 MiB** vs `jq 1.8.2` **134.0 MiB** vs `jaq 3.2.0` **198.3 MiB**.
 
-**Binary size (Linux x64):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`31 KiB` + `libjq` `423 KiB` + `libonig` `681 KiB`) vs `jaq 3.2.0` **4.3 MiB**.
+**Binary size (Linux x64):** `vjq` **644 KiB** (portable: **622 KiB**) vs `jq 1.8.2` **1.1 MiB** (`30 KiB` + `libjq` `423 KiB` + `libonig` `681 KiB`) vs `jaq 3.2.0` **4.2 MiB**.
 
 ## Building & Testing
 

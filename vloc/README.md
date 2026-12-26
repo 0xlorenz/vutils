@@ -13,7 +13,7 @@ A cross-platform, parallel lines-of-code counter written in [Valk](https://valk-
   - Full string/character literal awareness (`"//"`, `"/* */"` never false-trigger comments), nested block comments (`/* /* ... */ */` for Rust/Kotlin/Swift/Scala), Rust lifetime handling (`'a`), Python triple-quoted docstrings, HTML `<!-- ... -->`, SQL `--`/`/* */`, Lua `--`/`--[[ ]]`, Haskell `--`/`{- -}`.
   - 512-byte/iteration SIMD binary NUL detection.
 - **Lock-free work-stealing parallel traversal**:
-  - Root-directory pre-walk with round-robin work seeding, Chase-Lev lock-free work-stealing deques, and automatic file-batch splitting for large directories.
+  - Unified cross-platform `fs.Dir` traversal with root-directory pre-walk, round-robin work seeding, `sync.WorkDeque[imut LocJob]` work-stealing deques, `fs.mmap` for large files (`>= 64 KiB`), and automatic file-batch splitting for large directories.
   - Per-worker cache-local language total arrays merged once on completion (zero lock contention during counting).
   - Bloom-filtered `.gitignore`, `.ignore`, and `.vlocignore` support.
 - **Multiple output formats**: aligned ANSI `table` (default), `compact`, `json`, and `csv`, plus per-file breakdowns (`-f`) and flexible sorting (`-s`).
@@ -49,17 +49,17 @@ vloc [OPTIONS] [PATHS...]
 
 | Workload | `tokei 12.1.2` | `scc 4.1.0` | `vloc` | vs `tokei` | vs `scc` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 3k multi-lang (14 MiB) | 15.67 ms | 15.25 ms | **2.85 ms** | 5.50x | 5.35x |
-| 3k JSON output (`-o json`) | 24.02 ms | 15.43 ms | **3.18 ms** | 7.54x | 4.85x |
-| 3k per-file (`-f`) | 17.11 ms | 22.66 ms | **4.31 ms** | 3.97x | 5.26x |
-| 12k multi-lang (56 MiB) | 54.70 ms | 40.98 ms | **10.16 ms** | 5.38x | 4.03x |
-| 12k per-file (`-f`) | 59.92 ms | 67.70 ms | **13.59 ms** | 4.41x | 4.98x |
-| 64×500 KiB C files (32 MiB) | 15.06 ms | 17.56 ms | **4.19 ms** | 3.60x | 4.19x |
-| `valk` repo (2,410 files*) | 22.50 ms | 13.21 ms | **4.49 ms** | 5.01x | 2.94x |
+| 3k multi-lang (14 MiB) | 17.10 ms | 16.22 ms | **3.25 ms** | 5.26x | 4.99x |
+| 3k JSON output (`-o json`) | 27.50 ms | 17.71 ms | **3.55 ms** | 7.75x | 4.99x |
+| 3k per-file (`-f`) | 18.71 ms | 25.20 ms | **5.57 ms** | 3.36x | 4.53x |
+| 12k multi-lang (56 MiB) | 59.73 ms | 44.69 ms | **9.38 ms** | 6.37x | 4.76x |
+| 12k per-file (`-f`) | 64.35 ms | 72.61 ms | **18.21 ms** | 3.53x | 3.99x |
+| 64×500 KiB C files (32 MiB) | 16.99 ms | 20.22 ms | **3.85 ms** | 4.41x | 5.25x |
+| `valk` repo (2,429 files*) | 25.02 ms | 14.35 ms | **5.22 ms** | 4.80x | 2.75x |
 
-*\*On the `valk` repo, `vloc` reads and parses all 2,204 `.valk` source files (359,118 total lines), whereas `tokei` and `scc` do not recognize `.valk` and skip them.*
+*\*On the `valk` repo, `vloc` reads and parses all 2,223 `.valk` source files (362,511 total lines), whereas `tokei` and `scc` do not recognize `.valk` and skip them.*
 
-**Binary size (Linux x64):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
+**Binary size (Linux x64):** `vloc` **406 KiB** (portable: **376 KiB**) vs `tokei 12.1.2` **5.9 MiB** vs `scc 4.1.0` **17.2 MiB**.
 
 ## Building & Testing
 
