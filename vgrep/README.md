@@ -1,7 +1,7 @@
 # vgrep
 
 > **Experimental — not ready for production.**  
-> `vgrep` is an experimental, `ripgrep`-compatible CLI text searcher written in [Valk](https://valk-lang.dev). It targets Linux first with portable fallbacks for other platforms.
+> `vgrep` is an experimental, cross-platform, `ripgrep`-compatible CLI text searcher written in [Valk](https://valk-lang.dev).
 
 ## Highlights
 
@@ -96,5 +96,5 @@ valk make test
 - `src/zip.valk` — in-process `.gz` / `.zst` streaming decompression search
 - `src/json.valk` — `ripgrep`-compatible JSON Lines serializer
 - `src/uring.valk` — Linux `io_uring` batched small-file reader
-- `src/sys.valk` — Linux syscall wrappers and portable fallbacks
+- `src/sys.valk` — platform I/O and OS syscall wrappers
 - `src/vgrep-tests.valk` — unit tests

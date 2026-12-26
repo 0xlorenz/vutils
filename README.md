@@ -7,7 +7,7 @@
 
 | Utility | Description | Details |
 | :--- | :--- | :--- |
-| [`vgrep`](./vgrep) | `ripgrep`-compatible SIMD text searcher (Linux-first with portable fallbacks) | [vgrep/README.md](./vgrep/README.md) |
+| [`vgrep`](./vgrep) | Cross-platform, `ripgrep`-compatible SIMD text searcher | [vgrep/README.md](./vgrep/README.md) |
 
 ## Requirements
 
