@@ -532,7 +532,7 @@ fn parse_filesize(s: String) uint !SyntaxError {
 
 + fn print_help() {
     let text =
-        "vgrep " + VGREP_VERSION + " - fast ripgrep-compatible search tool written in Valk\n\n" +
+        "vgrep " + VGREP_VERSION + " - fast ripgrep-compatible search tool\n\n" +
         "USAGE:\n" +
         "    vgrep [OPTIONS] PATTERN [PATH ...]\n" +
         "    vgrep [OPTIONS] -e PATTERN ... [PATH ...]\n" +
