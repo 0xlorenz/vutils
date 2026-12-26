@@ -1018,7 +1018,10 @@ fn eval_builtin(ctx: EvalCtx, name: String, args: Array[Expr], val: u32, out: Ar
         if n.tag == J_STR_RAW || n.tag == J_STR_OWNED {
             let s = doc.node_to_string(val).trim(" ")
             let iv = s.to_int() ! {
-                let fv = sys_parse_f64(s.data)
+                let fv = s.to_float() ! {
+                    ctx.fail("cannot convert string to number: " + s)
+                    return
+                }
                 out.append(doc.make_float(fv))
                 return
             }

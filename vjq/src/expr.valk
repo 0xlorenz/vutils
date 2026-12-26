@@ -736,8 +736,7 @@ class FilterParser {
         }
         if t.kind == TokKind.float_tok {
             this.advance()
-            let fv: f64 = 0.0
-            @unsafe { fv = sys_parse_f64(t.text.data) }
+            let fv = t.text.to_float() ! 0.0
             return Expr { kind: ExprKind.float_lit, fval: fv }
         }
         if t.kind == TokKind.str_tok {

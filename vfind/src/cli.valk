@@ -1,5 +1,4 @@
-@unsafe
-
+use valk.io
 use valk.time
 
 value VFIND_VERSION ("0.1.0")
@@ -477,7 +476,7 @@ fn parse_uint_strict(s: String) ?uint {
                 val = a.range(j, a.bytes - j)
                 j = a.bytes
             } else {
-                if i >= args.length : return (opts, "vfind: -" + String.copy_from_ptr(@ref(ch).@cast(ptr), 1) + " requires a value")
+                if i >= args.length : return (opts, "vfind: -" + a.range(j - 1, 1) + " requires a value")
                 val = args[i]
                 i++
             }
@@ -521,7 +520,7 @@ fn parse_uint_strict(s: String) ?uint {
                 continue
             }
             if ch == 'C' { opts.base_dir = val; continue }
-            return (opts, "vfind: unknown option: -" + String.copy_from_ptr(@ref(ch).@cast(ptr), 1))
+            return (opts, "vfind: unknown option: -" + a.range(j - 1, 1))
         }
     }
 
@@ -555,7 +554,7 @@ fn parse_uint_strict(s: String) ?uint {
     }
 
     // Color & strip-cwd-prefix defaults (matching fd)
-    let tty = sys_is_tty(1)
+    let tty = io.stdout().is_terminal()
     if opts.color_choice == ColorChoice.always : opts.use_color = true
     else if opts.color_choice == ColorChoice.never : opts.use_color = false
     else : opts.use_color = tty && !opts.print0 && opts.exec_mode == 0 && !opts.has_format
@@ -616,5 +615,5 @@ fn parse_uint_strict(s: String) ?uint {
         "  -j, --threads <N>           Number of worker threads\n" +
         "  -h, --help                  Show this help\n" +
         "  -V, --version               Show version\n"
-    sys_write_all(1, h.data, h.bytes)
+    io.write_all(io.stdout(), h) _
 }

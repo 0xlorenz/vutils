@@ -1,41 +1,39 @@
 test "vfind: pattern matching (literal, exact, glob, suffix, prefix, regex)" {
-    @unsafe {
-        let m_lit, e1 = SingleMatcher.build("build", PatternMode.regex, CaseMode.smart)
-        assert(!isset(e1))
-        assert(m_lit.kind == MatcherKind.literal)
-        assert(m_lit.matches("build.valk".data, 10))
-        assert(m_lit.matches("MyBuildFile.txt".data, 15))
-        assert(!m_lit.matches("other.txt".data, 9))
+    let m_lit, e1 = SingleMatcher.build("build", PatternMode.regex, CaseMode.smart)
+    assert(!isset(e1))
+    assert(m_lit.kind == MatcherKind.literal)
+    assert(m_lit.matches("build.valk"))
+    assert(m_lit.matches("MyBuildFile.txt"))
+    assert(!m_lit.matches("other.txt"))
 
-        let m_cs, e2 = SingleMatcher.build("Build", PatternMode.regex, CaseMode.smart)
-        assert(!isset(e2))
-        assert(!m_cs.matches("build.valk".data, 10))
-        assert(m_cs.matches("MyBuildFile.txt".data, 15))
+    let m_cs, e2 = SingleMatcher.build("Build", PatternMode.regex, CaseMode.smart)
+    assert(!isset(e2))
+    assert(!m_cs.matches("build.valk"))
+    assert(m_cs.matches("MyBuildFile.txt"))
 
-        let m_suf, e3 = SingleMatcher.build("*.valk", PatternMode.glob, CaseMode.smart)
-        assert(!isset(e3))
-        assert(m_suf.kind == MatcherKind.suffix)
-        assert(m_suf.matches("main.valk".data, 9))
-        assert(m_suf.matches("MAIN.VALK".data, 9))
-        assert(!m_suf.matches("main.valk.bak".data, 13))
+    let m_suf, e3 = SingleMatcher.build("*.valk", PatternMode.glob, CaseMode.smart)
+    assert(!isset(e3))
+    assert(m_suf.kind == MatcherKind.suffix)
+    assert(m_suf.matches("main.valk"))
+    assert(m_suf.matches("MAIN.VALK"))
+    assert(!m_suf.matches("main.valk.bak"))
 
-        let m_pre, e4 = SingleMatcher.build("test_*", PatternMode.glob, CaseMode.sensitive)
-        assert(!isset(e4))
-        assert(m_pre.kind == MatcherKind.prefix)
-        assert(m_pre.matches("test_foo.valk".data, 13))
-        assert(!m_pre.matches("Test_foo.valk".data, 13))
+    let m_pre, e4 = SingleMatcher.build("test_*", PatternMode.glob, CaseMode.sensitive)
+    assert(!isset(e4))
+    assert(m_pre.kind == MatcherKind.prefix)
+    assert(m_pre.matches("test_foo.valk"))
+    assert(!m_pre.matches("Test_foo.valk"))
 
-        let m_ex, e5 = SingleMatcher.build("valk.json", PatternMode.exact, CaseMode.sensitive)
-        assert(!isset(e5))
-        assert(m_ex.matches("valk.json".data, 9))
-        assert(!m_ex.matches("my_valk.json".data, 12))
+    let m_ex, e5 = SingleMatcher.build("valk.json", PatternMode.exact, CaseMode.sensitive)
+    assert(!isset(e5))
+    assert(m_ex.matches("valk.json"))
+    assert(!m_ex.matches("my_valk.json"))
 
-        let m_re, e6 = SingleMatcher.build("^test_[0-9]+\\.valk$", PatternMode.regex, CaseMode.sensitive)
-        assert(!isset(e6))
-        assert(m_re.kind == MatcherKind.regex_full)
-        assert(m_re.matches("test_42.valk".data, 12))
-        assert(!m_re.matches("test_ab.valk".data, 12))
-    }
+    let m_re, e6 = SingleMatcher.build("^test_[0-9]+\\.valk$", PatternMode.regex, CaseMode.sensitive)
+    assert(!isset(e6))
+    assert(m_re.kind == MatcherKind.regex_full)
+    assert(m_re.matches("test_42.valk"))
+    assert(!m_re.matches("test_ab.valk"))
 }
 
 test "vfind: size and duration parsing" {
@@ -63,16 +61,14 @@ test "vfind: format template placeholders" {
 }
 
 test "vfind: ignore rules and bloom filter" {
-    @unsafe {
-        let ig = IgnoreNode.root()
-        let rules = "*.o\n/build/\n!important.o\n**/node_modules/\n"
-        ig.add_bytes(rules.data, rules.bytes, TIER_GITIGNORE)
-        let rel = ByteBuffer.new(64)
+    let ig = IgnoreNode.root()
+    let rules = "*.o\n/build/\n!important.o\n**/node_modules/\n"
+    ig.add_bytes(rules, TIER_GITIGNORE)
+    let rel = ByteBuffer.new(64)
 
-        assert(ig.check_lazy("src".data, 3, "foo.o".data, 5, false, rel) == 1)
-        assert(ig.check_lazy("src".data, 3, "important.o".data, 11, false, rel) == 2)
-        assert(ig.check_lazy("".data, 0, "build".data, 5, true, rel) == 1)
-        assert(ig.check_lazy("src".data, 3, "build".data, 5, true, rel) == 0)
-        assert(ig.check_lazy("app/web".data, 7, "node_modules".data, 12, true, rel) == 1)
-    }
+    assert(ig.check_lazy("src", "foo.o", false, rel) == 1)
+    assert(ig.check_lazy("src", "important.o", false, rel) == 2)
+    assert(ig.check_lazy("", "build", true, rel) == 1)
+    assert(ig.check_lazy("src", "build", true, rel) == 0)
+    assert(ig.check_lazy("app/web", "node_modules", true, rel) == 1)
 }

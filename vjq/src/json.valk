@@ -573,13 +573,8 @@ fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
         return (id, i)
     }
 
-    // General float / exponent / huge integer -> strtod
-    let tmp: [u8 x 128] = @undefined
-    let tp = (@ref(tmp)).@cast(ptr)
-    let clen = nlen < 127 ? nlen : 127
-    mem.copy_bytes(data.@offset(start), tp, clen)
-    @ptrv(tp, u8, clen) = 0
-    let fv = sys_parse_f64(tp)
+    // General float / exponent / huge integer -> stdlib float parser
+    let fv = mem.view[u8](data.@offset(start), nlen).to_string().to_float() ! 0.0
     let bits = (@ref(fv)).@cast(*u64)[0]
     let id = doc.alloc_node(J_FLOAT, 0, bits, start.to(u32), nlen.to(u32))
     return (id, i)
@@ -936,10 +931,7 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
         } else if t == J_INT {
             write_i64_buf(out, n.val.@cast(i64))
         } else {
-            let tmp: [u8 x 64] = @undefined
-            let tp = (@ref(tmp)).@cast(ptr)
-            let flen = sys_fmt_f64(doc.node_as_f64(id), tp, 64)
-            write_raw(out, tp, flen)
+            out.write_f64_ascii_shortest(doc.node_as_f64(id))
         }
         if color : out.write_string(ANSI_RESET)
         return

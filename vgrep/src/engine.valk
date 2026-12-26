@@ -1736,7 +1736,7 @@ fn emit_fast_jump(
 
         if !started {
             if opts.json_mode {
-                json_emit_begin(out, path_ptr, path_len)
+                json_emit_begin(out, mem.view[u8](path_ptr, path_len))
                 started = true
             } else if opts.show_heading && opts.show_filename {
                 write_heading(out, path_ptr, path_len, opts)
@@ -1802,7 +1802,7 @@ fn emit_line_by_line(
         if matched {
             if !started {
                 if opts.json_mode {
-                    json_emit_begin(out, path_ptr, path_len)
+                    json_emit_begin(out, mem.view[u8](path_ptr, path_len))
                     started = true
                 } else if opts.show_heading && opts.show_filename {
                     write_heading(out, path_ptr, path_len, opts)
@@ -1908,7 +1908,7 @@ fn write_line_prefix(out: ByteBuffer, opts: imut CliOptions, path_ptr: ptr, path
 
 fn emit_context_line(opts: imut CliOptions, path_ptr: ptr, path_len: uint, data: ptr, ls: uint, le: uint, full_end: uint, line_num: uint, byte_off: uint, out: ByteBuffer) {
     if opts.json_mode {
-        json_emit_context(out, opts, path_ptr, path_len, data.@offset(ls), full_end - ls, line_num, byte_off)
+        json_emit_context(out, opts, mem.view[u8](path_ptr, path_len), mem.view[u8](data.@offset(ls), full_end - ls), line_num, byte_off)
         return
     }
     write_line_prefix(out, opts, path_ptr, path_len, line_num, 0, byte_off, '-')
@@ -1979,7 +1979,7 @@ fn emit_matched_line(
             let empty_s = Array[uint]{}
             let empty_e = Array[uint]{}
             let empty_r = Array[String]{}
-            json_emit_match(out, opts, path_ptr, path_len, data, ls, full_end, line_num, byte_off, empty_s, empty_e, empty_r)
+            json_emit_match(out, opts, mem.view[u8](path_ptr, path_len), mem.view[u8](data, full_end), ls, full_end, line_num, byte_off, empty_s, empty_e, empty_r)
             return 0
         }
         write_line_prefix(out, opts, path_ptr, path_len, line_num, 0, byte_off, ':')
@@ -1995,7 +1995,7 @@ fn emit_matched_line(
     collect_line_spans(eng, opts, data, ls, le, hint_ms, hint_me, starts, ends, repls)
 
     if opts.json_mode {
-        json_emit_match(out, opts, path_ptr, path_len, data, ls, full_end, line_num, byte_off, starts, ends, repls)
+        json_emit_match(out, opts, mem.view[u8](path_ptr, path_len), mem.view[u8](data, full_end), ls, full_end, line_num, byte_off, starts, ends, repls)
         return starts.length
     }
 

@@ -1,6 +1,10 @@
 @unsafe
 
+use valk.core
+use valk.fs
+use valk.io
 use valk.mem
+use valk.signal
 use valk.thread
 
 fn bind_cli_vars(ctx: EvalCtx, opts: imut CliOptions) bool {
@@ -16,7 +20,7 @@ fn bind_cli_vars(ctx: EvalCtx, opts: imut CliOptions) bool {
             doc.src_len = saved_len
             if vid == J_INVALID {
                 let msg = "vjq: invalid JSON for --argjson " + av.name + ": " + doc.err_msg + "\n"
-                sys_write_all(2, msg.data, msg.bytes)
+                io.write_all(io.stderr(), msg) _
                 return false
             }
             ctx.push_var(av.name, vid)
@@ -51,7 +55,7 @@ fn eval_and_emit_one(doc: JsonDoc, expr: Expr, root_id: u32, opts: imut CliOptio
     eval_expr(ctx, expr, root_id, results)
     if ctx.err.bytes > 0 {
         let msg = "vjq: error: " + ctx.err + "\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         st.ok = false
         return false
     }
@@ -141,8 +145,8 @@ fn run_ndjson_chunk(shared_addr: uint, cid: uint) {
         doc.reset(src, len)
         let id, next_p = json_parse_next(doc, p)
         if id == J_INVALID {
-            let msg = "vjq: parse error at byte " + uint_s(start + doc.err_pos) + ": " + doc.err_msg + "\n"
-            sys_write_all(2, msg.data, msg.bytes)
+            let msg = "vjq: parse error at byte " + (start + doc.err_pos).to_string() + ": " + doc.err_msg + "\n"
+            io.write_all(io.stderr(), msg) _
             st.ok = false
             break
         }
@@ -166,23 +170,11 @@ fn run_ndjson_chunk(shared_addr: uint, cid: uint) {
     slot.ok = st.ok
 }
 
-fn uint_s(v: uint) String {
-    if v == 0 : return "0"
-    let buf: [u8 x 24] = @undefined
-    let idx: uint = 24
-    let n = v
-    while n > 0 {
-        idx--
-        buf[idx] = ('0' + (n % 10)).to(u8)
-        n = n / 10
-    }
-    return String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx)
-}
-
 fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, opts: imut CliOptions, st: *RunStats) {
     let nthreads = opts.threads
     if nthreads == 0 {
-        nthreads = sys_cpu_count()
+        let n = core.cpu_thread_count()
+        nthreads = n > 0 ? n : 1
         if nthreads > 12 : nthreads = 12
         if nthreads < 1 : nthreads = 1
     }
@@ -237,7 +229,7 @@ fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, o
         let slot = results.@offset(i * size_of(ChunkOut)).@cast(*ChunkOut)
         if !slot.ok : st.ok = false
         if slot.len > 0 {
-            sys_write_all(1, slot.data, slot.len)
+            io.write_all(io.stdout(), mem.view[u8](slot.data, slot.len)) _
             mem.free(slot.data)
         }
         if slot.emitted > 0 {
@@ -271,13 +263,13 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
                 let id = doc.alloc_str_bytes(data.@offset(pos), line_end - pos)
                 if !eval_and_emit_one(doc, expr, id, opts, out, st) : break
                 if out.length >= 65536 {
-                    sys_write_all(1, out.data, out.length)
+                    io.write_all(io.stdout(), out) _
                     out.clear()
                 }
                 pos = nl < len ? nl + 1 : len
             }
         }
-        if out.length > 0 : sys_write_all(1, out.data, out.length)
+        if out.length > 0 : io.write_all(io.stdout(), out) _
         doc.free_doc()
         return
     }
@@ -307,7 +299,7 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
                 let rc, next_p = process_direct_object(data, p, len, plan, opts, out, st)
                 if rc == 1 {
                     if out.length >= 65536 {
-                        sys_write_all(1, out.data, out.length)
+                        io.write_all(io.stdout(), out) _
                         out.clear()
                     }
                     pos = next_p
@@ -317,19 +309,19 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
             doc.reset(data, len)
             let id, next_p = json_parse_next(doc, p)
             if id == J_INVALID {
-                let msg = "vjq: parse error at byte " + uint_s(doc.err_pos) + ": " + doc.err_msg + "\n"
-                sys_write_all(2, msg.data, msg.bytes)
+                let msg = "vjq: parse error at byte " + doc.err_pos.to_string() + ": " + doc.err_msg + "\n"
+                io.write_all(io.stderr(), msg) _
                 st.ok = false
                 break
             }
             if !eval_and_emit_one(doc, expr, id, opts, out, st) : break
             if out.length >= 65536 {
-                sys_write_all(1, out.data, out.length)
+                io.write_all(io.stdout(), out) _
                 out.clear()
             }
             pos = next_p
         }
-        if out.length > 0 : sys_write_all(1, out.data, out.length)
+        if out.length > 0 : io.write_all(io.stdout(), out) _
         doc.free_doc()
         return
     }
@@ -347,8 +339,8 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
             if p >= len : break
             let id, next_p = json_parse_next(doc, p)
             if id == J_INVALID {
-                let msg = "vjq: parse error at byte " + uint_s(doc.err_pos) + ": " + doc.err_msg + "\n"
-                sys_write_all(2, msg.data, msg.bytes)
+                let msg = "vjq: parse error at byte " + doc.err_pos.to_string() + ": " + doc.err_msg + "\n"
+                io.write_all(io.stderr(), msg) _
                 st.ok = false
                 doc.free_doc()
                 return
@@ -358,7 +350,7 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
         }
         let arr_id = doc.make_array(elems)
         eval_and_emit_one(doc, expr, arr_id, opts, out, st)
-        if out.length > 0 : sys_write_all(1, out.data, out.length)
+        if out.length > 0 : io.write_all(io.stdout(), out) _
         doc.free_doc()
         return
     }
@@ -371,38 +363,76 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
         doc.reset(data, len)
         let id, next_p = json_parse_next(doc, p)
         if id == J_INVALID {
-            let msg = "vjq: parse error at byte " + uint_s(doc.err_pos) + ": " + doc.err_msg + "\n"
-            sys_write_all(2, msg.data, msg.bytes)
+            let msg = "vjq: parse error at byte " + doc.err_pos.to_string() + ": " + doc.err_msg + "\n"
+            io.write_all(io.stderr(), msg) _
             st.ok = false
             break
         }
         if !eval_and_emit_one(doc, expr, id, opts, out, st) : break
         if out.length >= 65536 {
-            sys_write_all(1, out.data, out.length)
+            io.write_all(io.stdout(), out) _
             out.clear()
         }
         pos = next_p
     }
-    if out.length > 0 : sys_write_all(1, out.data, out.length)
+    if out.length > 0 : io.write_all(io.stdout(), out) _
     doc.free_doc()
 }
 
+fn read_stdin_all() (bool, ByteBuffer) {
+    let buf = ByteBuffer.new(65536)
+    let tmp: [u8 x 65536] = @undefined
+    let view: local mut &[u8] = tmp
+    while true {
+        let n = io.stdin().read(view) ! return (false, buf)
+        if n == 0 : break
+        buf.write(view.view(0, n))
+    }
+    return (true, buf)
+}
+
+fn process_file_path(path: String, expr: Expr, opts: imut CliOptions, st: *RunStats) {
+    let st_info = fs.stat(path) ! {
+        let msg = "vjq: cannot open '" + path + "'\n"
+        io.write_all(io.stderr(), msg) _
+        st.ok = false
+        return
+    }
+    if st_info.kind == fs.FileKind.file && st_info.size >= 131072 {
+        let mapped = fs.mmap(path) ! null
+        if isset(mapped) {
+            mapped.advise(.sequential) _
+            let v = mapped.view()
+            process_buffer(v.data, v.length, expr, opts, st)
+            mapped.close() _
+            return
+        }
+    }
+    let content = fs.read(path) ! {
+        let msg = "vjq: cannot open '" + path + "'\n"
+        io.write_all(io.stderr(), msg) _
+        st.ok = false
+        return
+    }
+    process_buffer(content.data, content.bytes, expr, opts, st)
+}
+
 fn main(args: Array[String]) i32 {
-    sys_ignore_sigpipe_default()
+    signal.restore_pipe()
 
     let opts: imut CliOptions = parse_cli(args)
     if opts.show_help { print_usage(); return 0 }
     if opts.show_version { print_version(); return 0 }
     if opts.parse_error.bytes > 0 {
         let msg = "vjq: " + opts.parse_error + "\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return 2
     }
 
     let expr, ferr = parse_filter(opts.filter)
     if ferr.bytes > 0 {
         let msg = "vjq: compile error: " + ferr + "\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return 3
     }
 
@@ -413,34 +443,24 @@ fn main(args: Array[String]) i32 {
         doc.reset(null.@cast(ptr), 0)
         let out = ByteBuffer.new(4096)
         eval_and_emit_one(doc, expr, doc.make_null(), opts, out, @ref(st))
-        if out.length > 0 : sys_write_all(1, out.data, out.length)
+        if out.length > 0 : io.write_all(io.stdout(), out) _
         doc.free_doc()
     } else if opts.files.length == 0 {
-        let ok, buf, len = sys_read_fd_all(0)
+        let ok, buf = read_stdin_all()
         if !ok {
             let msg = "vjq: failed to read stdin\n"
-            sys_write_all(2, msg.data, msg.bytes)
+            io.write_all(io.stderr(), msg) _
             return 2
         }
-        process_buffer(buf, len, expr, opts, @ref(st))
-        mem.free(buf)
+        process_buffer(buf.data, buf.length, expr, opts, @ref(st))
     } else {
         each opts.files as path {
             if path == "-" {
-                let ok, buf, len = sys_read_fd_all(0)
+                let ok, buf = read_stdin_all()
                 if !ok { st.ok = false; continue }
-                process_buffer(buf, len, expr, opts, @ref(st))
-                mem.free(buf)
+                process_buffer(buf.data, buf.length, expr, opts, @ref(st))
             } else {
-                let ok, buf, len, is_mm = sys_load_file(path.data)
-                if !ok {
-                    let msg = "vjq: cannot open '" + path + "'\n"
-                    sys_write_all(2, msg.data, msg.bytes)
-                    st.ok = false
-                    continue
-                }
-                process_buffer(buf, len, expr, opts, @ref(st))
-                sys_unload_file(buf, len, is_mm)
+                process_file_path(path, expr, opts, @ref(st))
             }
         }
     }
@@ -454,7 +474,7 @@ fn main(args: Array[String]) i32 {
     }
 
     #if OS == "linux"
-    sys_fast_exit(code)
+    core.exit_fast(code)
     #end
     return code
 }

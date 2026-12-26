@@ -1,12 +1,8 @@
+#if OS == "linux"
 @unsafe
+#end
 
 use valk.ext
-use valk.fs
-use valk.io
-use valk.mem
-use valk.core
-use valk.signal
-use valk.thread
 
 // Entry kinds from dirent / stat
 value KIND_UNKNOWN (0)
@@ -27,34 +23,6 @@ struct StatInfo {
     + mtime_sec: i64 (0)
     + dev: uint (0)
     + ino: uint (0)
-}
-
-+ fn sys_cpu_count() uint {
-    let n = core.cpu_thread_count()
-    return n > 0 ? n : 1
-}
-
-+ fn sys_sched_yield() $inline {
-    thread.yield()
-}
-
-+ fn sys_fast_exit(code: i32) $exit {
-    core.exit_fast(code)
-}
-
-+ fn sys_ignore_sigpipe_default() {
-    signal.restore_pipe()
-}
-
-+ fn sys_is_tty(fd: i32) bool {
-    if fd == 0 : return io.stdin().is_terminal()
-    if fd == 1 : return io.stdout().is_terminal()
-    return io.stderr().is_terminal()
-}
-
-+ fn sys_chdir(path: String) bool {
-    fs.chdir(path) ! return false
-    return true
 }
 
 #if OS == "linux"
@@ -86,7 +54,6 @@ extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
 extern fn fstatat(dirfd: i32, pathname: ptr, statbuf: *ext.libc_stat, flags: i32) i32;
 extern fn close(fd: i32) i32;
 extern fn read(fd: i32, buf: ptr, size: uint) int;
-extern fn write(fd: i32, buf: ptr, size: uint) int;
 extern fn syscall(number: int, ...) int;
 
 + fn sys_open_dir(path_cstr: ptr) i32 {
@@ -111,21 +78,6 @@ extern fn syscall(number: int, ...) int;
         if n < 0 && ext.get_errno() == ext.EINTR : continue
         return n
     }
-}
-
-+ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
-    let off: uint = 0
-    while off < len {
-        let n = write(fd, buf.@offset(off), len - off)
-        if n < 0 {
-            let err = ext.get_errno()
-            if err == ext.EINTR : continue
-            return false
-        }
-        if n == 0 : return false
-        off += n.to(uint)
-    }
-    return true
 }
 
 + fn sys_getdents64(fd: i32, buf: ptr, size: uint) int {
@@ -161,10 +113,6 @@ fn mode_to_kind(mode: u32) u8 $inline {
         dev: st.st_dev
         ino: st.st_ino
     }
-}
-
-+ fn sys_stat_path_full(path_cstr: ptr, follow: bool) StatInfo {
-    return sys_fstatat_full(ext.AT_FDCWD, path_cstr, follow)
 }
 
 + fn sys_dir_is_empty(dirfd: i32, name_cstr: ptr, scratch: ptr) bool {
@@ -204,19 +152,6 @@ fn mode_to_kind(mode: u32) u8 $inline {
     if d_type == DT_CHR : return KIND_CHR
     if d_type == DT_BLK : return KIND_BLK
     return KIND_OTHER
-}
-
-#else
-
-+ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
-    if len == 0 : return true
-    let view = mem.view[u8](buf, len)
-    if fd == 1 {
-        io.write_all(io.stdout(), view) ! return false
-        return true
-    }
-    io.write_all(io.stderr(), view) ! return false
-    return true
 }
 
 #end

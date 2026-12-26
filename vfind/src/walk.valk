@@ -2,6 +2,7 @@
 
 use valk.core
 use valk.fs
+use valk.io
 use valk.mem
 use valk.sync
 use valk.thread
@@ -17,6 +18,12 @@ value ANSI_RESET ("\x1b[0m")
 value ANSI_DIR ("\x1b[1;34m")
 value ANSI_LINK ("\x1b[1;36m")
 value ANSI_EXEC ("\x1b[1;32m")
+
+fn write_raw_bytes(out: ByteBuffer, p: ptr, len: uint) $inline {
+    if len == 0 : return
+    let view = mem.view[u8](p, len)
+    out.write(view)
+}
 
 class AtomicFindStats {
     + atomic active_jobs: int (0)
@@ -198,10 +205,10 @@ class FindWorker {
         let m = this.out_mutex
         if isset(m) {
             m.lock()
-            sys_write_all(1, this.out_buf.data, len)
+            io.write_all(io.stdout(), this.out_buf) _
             m.unlock()
         } else {
-            sys_write_all(1, this.out_buf.data, len)
+            io.write_all(io.stdout(), this.out_buf) _
         }
         this.out_buf.clear()
     }
@@ -213,10 +220,10 @@ class FindWorker {
         let m = this.out_mutex
         if isset(m) {
             m.lock()
-            sys_write_all(2, line.data, line.bytes)
+            io.write_all(io.stderr(), line) _
             m.unlock()
         } else {
-            sys_write_all(2, line.data, line.bytes)
+            io.write_all(io.stderr(), line) _
         }
     }
 }
@@ -289,7 +296,7 @@ fn emit_matched_entry(
         if disp_len > 0 : write_raw_bytes(w.disp_buf, disp_p, disp_len)
         write_raw_bytes(w.disp_buf, leaf_p, leaf_len)
         w.fmt_buf.clear()
-        expand_template(opts.format_str, w.disp_buf.to_string(), w.fmt_buf)
+        expand_template(opts.format_str, w.disp_buf, w.fmt_buf)
         write_raw_bytes(w.out_buf, w.fmt_buf.data, w.fmt_buf.length)
         w.out_buf.write_byte(term)
         w.flush_out(false)
@@ -425,9 +432,10 @@ fn check_entry_match(
     }
 
     // Extension filter (applies to files/symlinks, not dirs, matching fd)
+    let leaf_v = mem.view[u8](leaf_p, leaf_len)
     if m.ext_dots.length > 0 {
         if kind == KIND_DIR : return false
-        if !m.ext_matches(leaf_p, leaf_len) : return false
+        if !m.ext_matches(leaf_v) : return false
     }
 
     // Name / full-path pattern match
@@ -436,9 +444,9 @@ fn check_entry_match(
             w.disp_buf.clear()
             if disp_len > 0 : write_raw_bytes(w.disp_buf, disp_p, disp_len)
             write_raw_bytes(w.disp_buf, leaf_p, leaf_len)
-            if !m.name_matches(w.disp_buf.data, w.disp_buf.length) : return false
+            if !m.name_matches(w.disp_buf) : return false
         } else {
-            if !m.name_matches(leaf_p, leaf_len) : return false
+            if !m.name_matches(leaf_v) : return false
         }
     }
 
@@ -685,7 +693,7 @@ fn run_find_worker(
                         k++
                     }
                     if job_addr != 0 || atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) : break
-                    if (pass & 7) == 7 : sys_sched_yield()
+                    if (pass & 7) == 7 : thread.yield()
                     pass++
                 }
             }
@@ -757,9 +765,9 @@ fn run_find_worker(
             let fdi_s = has_fdi ? read_small_file_at(dirfd, ".fdignore".data_cstring.@cast(ptr), w.scratch) : ""
             if gi_s.bytes > 0 || ig_s.bytes > 0 || fdi_s.bytes > 0 {
                 let child_ig = IgnoreNode.child(dir_ig, dj_rel_len)
-                if gi_s.bytes > 0 : child_ig.add_bytes(gi_s.data, gi_s.bytes, TIER_GITIGNORE)
-                if ig_s.bytes > 0 : child_ig.add_bytes(ig_s.data, ig_s.bytes, TIER_IGNORE)
-                if fdi_s.bytes > 0 : child_ig.add_bytes(fdi_s.data, fdi_s.bytes, TIER_FDIGNORE)
+                if gi_s.bytes > 0 : child_ig.add_bytes(gi_s, TIER_GITIGNORE)
+                if ig_s.bytes > 0 : child_ig.add_bytes(ig_s, TIER_IGNORE)
+                if fdi_s.bytes > 0 : child_ig.add_bytes(fdi_s, TIER_FDIGNORE)
                 if child_ig.has_rules {
                     lock ig_keep as kept : kept.append(child_ig)
                     dir_ig = child_ig
@@ -800,13 +808,13 @@ fn run_find_worker(
             }
 
             let is_dir = kind == KIND_DIR
-            let verdict = check_ignore ? dir_ig.check_lazy(dj_rel_p, dj_rel_len, lptr, llen, is_dir, w.rel_buf) : 0.to(u8)
+            let leaf_v = mem.view[u8](lptr, llen)
+            let rel_v = mem.view[u8](dj_rel_p, dj_rel_len)
+            let verdict = check_ignore ? dir_ig.check_lazy(rel_v, leaf_v, is_dir, w.rel_buf) : 0.to(u8)
             if verdict == 1 : continue
             if is_dot && !opts.hidden && verdict != 2 : continue
 
             if has_excl {
-                let rp = lptr
-                let rl = llen
                 if need_excl_rel {
                     w.rel_buf.clear()
                     if dj_rel_len > 0 {
@@ -814,10 +822,10 @@ fn run_find_worker(
                         w.rel_buf.write_byte('/')
                     }
                     write_raw_bytes(w.rel_buf, lptr, llen)
-                    rp = w.rel_buf.data
-                    rl = w.rel_buf.length
+                    if w.matcher.is_excluded(w.rel_buf, leaf_v, is_dir) : continue
+                } else {
+                    if w.matcher.is_excluded(leaf_v, leaf_v, is_dir) : continue
                 }
-                if w.matcher.is_excluded(rp, rl, lptr, llen, is_dir) : continue
             }
 
             let matched = false
@@ -858,8 +866,8 @@ fn run_find_worker(
 
     let root_dev: uint = 0
     if opts.one_file_system {
-        let st = sys_stat_path_full(root_path.data_cstring.@cast(ptr), true)
-        if st.ok : root_dev = st.dev
+        let st = fs.stat(root_path) ! null
+        if isset(st) : root_dev = st.device
     }
 
     let dirfd = sys_open_dir(root_path.data_cstring.@cast(ptr))
@@ -885,9 +893,9 @@ fn run_find_worker(
         let fdi_s = has_fdi ? read_small_file_at(dirfd, ".fdignore".data_cstring.@cast(ptr), stats_out.scratch) : ""
         if gi_s.bytes > 0 || ig_s.bytes > 0 || fdi_s.bytes > 0 {
             let child_ig = IgnoreNode.child(root_ig, 0)
-            if gi_s.bytes > 0 : child_ig.add_bytes(gi_s.data, gi_s.bytes, TIER_GITIGNORE)
-            if ig_s.bytes > 0 : child_ig.add_bytes(ig_s.data, ig_s.bytes, TIER_IGNORE)
-            if fdi_s.bytes > 0 : child_ig.add_bytes(fdi_s.data, fdi_s.bytes, TIER_FDIGNORE)
+            if gi_s.bytes > 0 : child_ig.add_bytes(gi_s, TIER_GITIGNORE)
+            if ig_s.bytes > 0 : child_ig.add_bytes(ig_s, TIER_IGNORE)
+            if fdi_s.bytes > 0 : child_ig.add_bytes(fdi_s, TIER_FDIGNORE)
             if child_ig.has_rules : dir_ig = child_ig
         }
     }
@@ -936,10 +944,12 @@ fn run_find_worker(
         }
 
         let is_dir = kind == KIND_DIR
-        let verdict = check_ignore ? dir_ig.check_lazy(null.@cast(ptr), 0, lptr, llen, is_dir, stats_out.rel_buf) : 0.to(u8)
+        let leaf_v = mem.view[u8](lptr, llen)
+        let empty_v: local &[u8] = ""
+        let verdict = check_ignore ? dir_ig.check_lazy(empty_v, leaf_v, is_dir, stats_out.rel_buf) : 0.to(u8)
         if verdict == 1 : continue
         if is_dot && !opts.hidden && verdict != 2 : continue
-        if has_excl && matcher.is_excluded(lptr, llen, lptr, llen, is_dir) : continue
+        if has_excl && matcher.is_excluded(leaf_v, leaf_v, is_dir) : continue
 
         let matched = false
         if 1 >= opts.min_depth {
@@ -975,7 +985,8 @@ fn run_find_worker(
     // Choose optimal thread count:
     // - Pure metadata walk (no stat/exec): 4 threads hits peak latency (~1.5 ms on repos)
     // - Stat-heavy (-S, --changed-*, -t x/e) or wide trees (>= 24 dirs) or -x exec: scale up to logical cores (cap 12)
-    let logical = sys_cpu_count()
+    let raw_logical = core.cpu_thread_count()
+    let logical: uint = raw_logical > 0 ? raw_logical : 1
     let spawn_threads: uint = opts.threads > 0 ? opts.threads : (logical > 12 ? 12.to(uint) : logical)
     if opts.threads == 0 {
         let heavy = opts.needs_stat() || opts.exec_mode == 1 || root_jobs.length >= 24
@@ -1055,7 +1066,7 @@ fn run_find_worker(
     if fast_exit_ok && workers.length == spawn_threads - 1 {
         let spin: uint = 0
         while atomic_load(stats.finished_workers) < expected_helpers && spin < 64 {
-            if (spin & 7) == 7 : sys_sched_yield()
+            if (spin & 7) == 7 : thread.yield()
             spin++
         }
         while atomic_load(stats.finished_workers) < expected_helpers {
@@ -1144,7 +1155,7 @@ fn run_find_worker(
             let is_dir = entry.kind == .dir ? true : (entry.kind == .file ? false : fs.is_dir(full))
             let kind: u8 = entry.kind == .link ? KIND_LNK : (is_dir ? KIND_DIR : KIND_REG)
             let is_dot = name.bytes > 0 && name.get(0) == '.'
-            let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check_lazy(drel.data, drel.bytes, name.data, name.bytes, is_dir, w.rel_buf)
+            let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check_lazy(drel, name, is_dir, w.rel_buf)
             if verdict == 1 : continue
             if is_dot && !opts.hidden && verdict != 2 : continue
 

@@ -1,6 +1,3 @@
-@unsafe
-use valk.mem
-
 // ============================================================================
 // 64-Lane SIMD Line, Word, Character, Byte, and Max-Line-Length Kernels
 // ============================================================================
@@ -29,9 +26,9 @@ value WANT_MAX_L (16)
 // ============================================================================
 // 1. Ultra-Fast Lines-Only Kernel (4x64B = 256 bytes/iteration!)
 // ============================================================================
-+ fn count_lines_simd(data: ptr, len: uint) uint {
++ fn count_lines_simd(view: local &[u8]) uint {
+    let len = view.length
     if len == 0 : return 0
-    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let total: uint = 0
     let i: uint = 0
@@ -53,7 +50,7 @@ value WANT_MAX_L (16)
         i += 64
     }
     while i < len {
-        if @ptrv(data, u8, i) == '\n' : total++
+        if view[i] == '\n' : total++
         i++
     }
     return total
@@ -63,9 +60,9 @@ value WANT_MAX_L (16)
 // 2. Ultra-Fast UTF-8 Character Count Kernel (4x64B = 256 bytes/iteration!)
 //    UTF-8 continuation bytes satisfy (b & 0xC0) == 0x80.
 // ============================================================================
-+ fn count_chars_and_lines_simd(data: ptr, len: uint, want_lines: bool) (uint, uint) {
++ fn count_chars_and_lines_simd(view: local &[u8], want_lines: bool) (uint, uint) {
+    let len = view.length
     if len == 0 : return (0, 0)
-    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let vc0 = $splat[u8x64](0xC0)
     let v80 = $splat[u8x64](0x80)
@@ -102,7 +99,7 @@ value WANT_MAX_L (16)
         i += 64
     }
     while i < len {
-        let b = @ptrv(data, u8, i)
+        let b = view[i]
         if (b & 0xC0) == 0x80 : conts++
         if want_lines && b == '\n' : lines++
         i++
@@ -118,33 +115,33 @@ value WANT_MAX_L (16)
 //      prev_ws = ws_m >> 63
 //    Handles non-ASCII UTF-8 whitespace (NBSP, U+2000..U+200A, U+3000, etc.) accurately!
 // ============================================================================
-fn is_unicode_ws_at(data: ptr, i: uint, len: uint) (bool, uint) $inline {
-    let b0 = @ptrv(data, u8, i)
++ fn is_unicode_ws_at(view: local &[u8], i: uint, len: uint) (bool, uint) $inline {
+    let b0 = view[i]
     // U+00A0 NO-BREAK SPACE: C2 A0
-    if b0 == 0xC2 && i + 1 < len && @ptrv(data, u8, i + 1) == 0xA0 : return (true, 2)
+    if b0 == 0xC2 && i + 1 < len && view[i + 1] == 0xA0 : return (true, 2)
     // U+1680 OGHAM SPACE MARK: E1 9A 80
-    if b0 == 0xE1 && i + 2 < len && @ptrv(data, u8, i + 1) == 0x9A && @ptrv(data, u8, i + 2) == 0x80 : return (true, 3)
+    if b0 == 0xE1 && i + 2 < len && view[i + 1] == 0x9A && view[i + 2] == 0x80 : return (true, 3)
     // U+2000..U+200A, U+2028, U+2029, U+202F, U+205F
     if b0 == 0xE2 && i + 2 < len {
-        let b1 = @ptrv(data, u8, i + 1)
-        let b2 = @ptrv(data, u8, i + 2)
+        let b1 = view[i + 1]
+        let b2 = view[i + 2]
         if b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) : return (true, 3)
         if b1 == 0x81 && b2 == 0x9F : return (true, 3)
     }
     // U+3000 IDEOGRAPHIC SPACE: E3 80 80
-    if b0 == 0xE3 && i + 2 < len && @ptrv(data, u8, i + 1) == 0x80 && @ptrv(data, u8, i + 2) == 0x80 : return (true, 3)
+    if b0 == 0xE3 && i + 2 < len && view[i + 1] == 0x80 && view[i + 2] == 0x80 : return (true, 3)
     return (false, 1)
 }
 
-fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcCounts) {
-    let lines = c.lines
-    let words = c.words
-    let chars = c.chars
-    let prev_ws = c.prev_ws != 0
+fn count_lwc_scalar(view: local &[u8], start: uint, end: uint, want_chars: bool, c: local mut &WcCounts) {
+    let lines = c.*.lines
+    let words = c.*.words
+    let chars = c.*.chars
+    let prev_ws = c.*.prev_ws != 0
     let i = start
 
     while i < end {
-        let b = @ptrv(data, u8, i)
+        let b = view[i]
         if b < 0x80 {
             if want_chars : chars++
             if b == '\n' : lines++
@@ -155,7 +152,7 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
             continue
         }
         // Check UTF-8 Unicode whitespace
-        let uws, step = is_unicode_ws_at(data, i, end)
+        let uws, step = is_unicode_ws_at(view, i, end)
         if uws {
             if want_chars : chars++
             prev_ws = true
@@ -168,15 +165,15 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
         prev_ws = false
         i++
     }
-    c.lines = lines
-    c.words = words
-    c.chars = chars
-    c.prev_ws = prev_ws ? 1 : 0
+    c.*.lines = lines
+    c.*.words = words
+    c.*.chars = chars
+    c.*.prev_ws = prev_ws ? 1 : 0
 }
 
-+ fn count_lwc_simd(data: ptr, len: uint, want_chars: bool, c: *WcCounts) {
++ fn count_lwc_simd(view: local &[u8], want_chars: bool, c: local mut &WcCounts) {
+    let len = view.length
     if len == 0 : return
-    let view = mem.view[u8](data, len)
     let vsp  = $splat[u8x64](' ')
     let vnl  = $splat[u8x64]('\n')
     let v09  = $splat[u8x64](0x09)
@@ -190,10 +187,10 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
     let ve2  = $splat[u8x64](0xE2)
     let ve3  = $splat[u8x64](0xE3)
 
-    let lines = c.lines
-    let words = c.words
-    let chars = c.chars
-    let prev_ws = c.prev_ws
+    let lines = c.*.lines
+    let words = c.*.words
+    let chars = c.*.chars
+    let prev_ws = c.*.prev_ws
     let carry_ws_mask: u64 = 0 // trailing continuation bytes of a Unicode space spanning a 64B edge
     let i: uint = 0
 
@@ -237,7 +234,7 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
                 let rem = uws_lead
                 while rem != 0 {
                     let bit = rem.trailing_zeros()
-                    let is_uws, step = is_unicode_ws_at(data, pos + bit, len)
+                    let is_uws, step = is_unicode_ws_at(view, pos + bit, len)
                     if is_uws {
                         let bits_m: u64 = step == 2 ? 3 : 7
                         ws = ws | (bits_m << bit)
@@ -270,25 +267,25 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
         i++
     }
 
-    c.lines = lines
-    c.words = words
-    c.chars = chars
-    c.prev_ws = prev_ws
+    c.*.lines = lines
+    c.*.words = words
+    c.*.chars = chars
+    c.*.prev_ws = prev_ws
 
-    if i < len : count_lwc_scalar(data, i, len, want_chars, c)
+    if i < len : count_lwc_scalar(view, i, len, want_chars, c)
 }
 
 // ============================================================================
 // 4. Max-Line-Length (-L) SIMD Bitmask Kernel (handles tabs to 8-col stops + UTF-8)
 // ============================================================================
-+ fn count_max_line_simd(data: ptr, len: uint, c: *WcCounts) {
++ fn count_max_line_simd(view: local &[u8], c: local mut &WcCounts) {
+    let len = view.length
     if len == 0 : return
-    let view = mem.view[u8](data, len)
     let v20 = $splat[u8x64](0x20)
     let v7e = $splat[u8x64](0x7E)
 
-    let max_l = c.max_line
-    let cur_l = c.cur_line
+    let max_l = c.*.max_line
+    let cur_l = c.*.cur_line
     let i: uint = 0
 
     while i + 64 <= len {
@@ -305,7 +302,7 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
         while rem != 0 {
             let bit = rem.trailing_zeros()
             cur_l += bit - prev_bit
-            let b = @ptrv(data, u8, i + bit)
+            let b = view[i + bit]
             if b == '\n' || b == 0x0C || b == 0x0B {
                 if cur_l > max_l : max_l = cur_l
                 cur_l = 0
@@ -322,7 +319,7 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
     }
 
     while i < len {
-        let b = @ptrv(data, u8, i)
+        let b = view[i]
         if b >= 0x20 && b <= 0x7E {
             cur_l++
         } else if b == '\n' || b == 0x0C || b == 0x0B {
@@ -336,31 +333,31 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
         i++
     }
     if cur_l > max_l : max_l = cur_l
-    c.max_line = max_l
-    c.cur_line = cur_l
+    c.*.max_line = max_l
+    c.*.cur_line = cur_l
 }
 
 // ============================================================================
 // Unified Buffer Dispatcher
 // ============================================================================
-+ fn count_buffer_flags(data: ptr, len: uint, flags: u32, c: *WcCounts) {
-    c.bytes += len
++ fn count_buffer_flags(view: local &[u8], flags: u32, c: local mut &WcCounts) {
+    c.*.bytes += view.length
     let want_l = (flags & WANT_LINES) != 0
     let want_w = (flags & WANT_WORDS) != 0
     let want_m = (flags & WANT_CHARS) != 0
     let want_L = (flags & WANT_MAX_L) != 0
 
     if want_w {
-        count_lwc_simd(data, len, want_m, c)
+        count_lwc_simd(view, want_m, c)
     } else if want_m {
-        let ls, ch = count_chars_and_lines_simd(data, len, want_l)
-        c.lines += ls
-        c.chars += ch
+        let ls, ch = count_chars_and_lines_simd(view, want_l)
+        c.*.lines += ls
+        c.*.chars += ch
     } else if want_l {
-        c.lines += count_lines_simd(data, len)
+        c.*.lines += count_lines_simd(view)
     }
 
     if want_L {
-        count_max_line_simd(data, len, c)
+        count_max_line_simd(view, c)
     }
 }

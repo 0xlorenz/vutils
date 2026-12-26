@@ -1,5 +1,3 @@
-@unsafe
-
 use valk.mem
 use valk.regex
 
@@ -41,16 +39,18 @@ fn is_pure_literal_regex(p: String) bool {
     return true
 }
 
-fn contains_bytes(hay: ptr, hlen: uint, needle: ptr, nlen: uint, ic: bool) bool $inline {
++ fn contains_bytes(hay: local &[u8], needle: local &[u8], ic: bool) bool $inline {
+    let nlen = needle.length
+    let hlen = hay.length
     if nlen == 0 : return true
     if hlen < nlen : return false
     let limit = hlen - nlen
-    let b0 = @ptrv(needle, u8, 0)
+    let b0 = needle[0]
     if !ic {
         let i: uint = 0
         while i <= limit {
-            if @ptrv(hay, u8, i) == b0 {
-                if nlen == 1 || mem.equals_bytes(hay.@offset(i + 1), needle.@offset(1), nlen - 1) : return true
+            if hay[i] == b0 {
+                if nlen == 1 || mem.equals(hay.view(i + 1, nlen - 1), needle.view(1, nlen - 1)) : return true
             }
             i++
         }
@@ -58,9 +58,9 @@ fn contains_bytes(hay: ptr, hlen: uint, needle: ptr, nlen: uint, ic: bool) bool 
     }
     let i: uint = 0
     while i <= limit {
-        if ascii_lower_byte(@ptrv(hay, u8, i)) == b0 {
+        if ascii_lower_byte(hay[i]) == b0 {
             let k: uint = 1
-            while k < nlen && ascii_lower_byte(@ptrv(hay, u8, i + k)) == @ptrv(needle, u8, k) : k++
+            while k < nlen && ascii_lower_byte(hay[i + k]) == needle[k] : k++
             if k == nlen : return true
         }
         i++
@@ -68,18 +68,21 @@ fn contains_bytes(hay: ptr, hlen: uint, needle: ptr, nlen: uint, ic: bool) bool 
     return false
 }
 
-fn equals_bytes_ic(a: ptr, b: ptr, len: uint, ic: bool) bool $inline {
-    if !ic : return mem.equals_bytes(a, b, len)
+fn equals_bytes_ic(a: local &[u8], b: local &[u8], ic: bool) bool $inline {
+    if a.length != b.length : return false
+    if !ic : return mem.equals(a, b)
     let i: uint = 0
-    while i < len {
-        if ascii_lower_byte(@ptrv(a, u8, i)) != @ptrv(b, u8, i) : return false
+    while i < a.length {
+        if ascii_lower_byte(a[i]) != b[i] : return false
         i++
     }
     return true
 }
 
 // Linear-time wildcard glob matcher (*, ?, [abc], [a-z], [!abc], \esc)
-+ fn glob_match_bytes(pat: ptr, plen: uint, txt: ptr, tlen: uint, ic: bool) bool {
++ fn glob_match_bytes(pat: local &[u8], txt: local &[u8], ic: bool) bool {
+    let plen = pat.length
+    let tlen = txt.length
     let pi: uint = 0
     let ti: uint = 0
     let star_p: uint = uint.$max
@@ -87,9 +90,9 @@ fn equals_bytes_ic(a: ptr, b: ptr, len: uint, ic: bool) bool $inline {
 
     while ti < tlen {
         if pi < plen {
-            let pc = @ptrv(pat, u8, pi)
+            let pc = pat[pi]
             if pc == '*' {
-                while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+                while pi < plen && pat[pi] == '*' : pi++
                 if pi == plen : return true
                 star_p = pi
                 star_t = ti
@@ -102,24 +105,24 @@ fn equals_bytes_ic(a: ptr, b: ptr, len: uint, ic: bool) bool $inline {
             }
             if pc == '[' {
                 let end_br = pi + 1
-                if end_br < plen && (@ptrv(pat, u8, end_br) == '!' || @ptrv(pat, u8, end_br) == '^') : end_br++
-                if end_br < plen && @ptrv(pat, u8, end_br) == ']' : end_br++
-                while end_br < plen && @ptrv(pat, u8, end_br) != ']' : end_br++
+                if end_br < plen && (pat[end_br] == '!' || pat[end_br] == '^') : end_br++
+                if end_br < plen && pat[end_br] == ']' : end_br++
+                while end_br < plen && pat[end_br] != ']' : end_br++
                 if end_br < plen {
-                    let ch = @ptrv(txt, u8, ti)
+                    let ch = txt[ti]
                     let cmp_ch = ic ? ascii_lower_byte(ch) : ch
                     let k = pi + 1
                     let neg = false
-                    if k < end_br && (@ptrv(pat, u8, k) == '!' || @ptrv(pat, u8, k) == '^') {
+                    if k < end_br && (pat[k] == '!' || pat[k] == '^') {
                         neg = true
                         k++
                     }
                     let matched = false
                     while k < end_br {
-                        let lo = @ptrv(pat, u8, k)
+                        let lo = pat[k]
                         let lo_c = ic ? ascii_lower_byte(lo) : lo
-                        if k + 2 < end_br && @ptrv(pat, u8, k + 1) == '-' {
-                            let hi = @ptrv(pat, u8, k + 2)
+                        if k + 2 < end_br && pat[k + 1] == '-' {
+                            let hi = pat[k + 2]
                             let hi_c = ic ? ascii_lower_byte(hi) : hi
                             if cmp_ch >= lo_c && cmp_ch <= hi_c : matched = true
                             k += 3
@@ -138,10 +141,10 @@ fn equals_bytes_ic(a: ptr, b: ptr, len: uint, ic: bool) bool $inline {
                 let target = pc
                 let next_p = pi + 1
                 if pc == '\\' && pi + 1 < plen {
-                    target = @ptrv(pat, u8, pi + 1)
+                    target = pat[pi + 1]
                     next_p = pi + 2
                 }
-                let tc = @ptrv(txt, u8, ti)
+                let tc = txt[ti]
                 let eq = ic ? (ascii_lower_byte(tc) == ascii_lower_byte(target)) : (tc == target)
                 if eq {
                     pi = next_p
@@ -160,7 +163,7 @@ fn equals_bytes_ic(a: ptr, b: ptr, len: uint, ic: bool) bool $inline {
         return false
     }
 
-    while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+    while pi < plen && pat[pi] == '*' : pi++
     return pi == plen
 }
 
@@ -288,33 +291,33 @@ class SingleMatcher {
         return c
     }
 
-    + fn matches(data: ptr, len: uint) bool $inline {
+    + fn matches(data: local &[u8]) bool $inline {
+        let len = data.length
         let k = this.kind
         if k == MatcherKind.all : return true
         if k == MatcherKind.literal {
-            return contains_bytes(data, len, this.lit.data, this.lit.bytes, this.ignore_case)
+            return contains_bytes(data, this.lit, this.ignore_case)
         }
         if k == MatcherKind.suffix {
             let n = this.lit.bytes
             if len < n : return false
-            return equals_bytes_ic(data.@offset(len - n), this.lit.data, n, this.ignore_case)
+            return equals_bytes_ic(data.view(len - n, n), this.lit, this.ignore_case)
         }
         if k == MatcherKind.prefix {
             let n = this.lit.bytes
             if len < n : return false
-            return equals_bytes_ic(data, this.lit.data, n, this.ignore_case)
+            return equals_bytes_ic(data.view(0, n), this.lit, this.ignore_case)
         }
         if k == MatcherKind.exact {
             if len != this.lit.bytes : return false
-            return equals_bytes_ic(data, this.lit.data, len, this.ignore_case)
+            return equals_bytes_ic(data, this.lit, this.ignore_case)
         }
         if k == MatcherKind.glob {
-            return glob_match_bytes(this.raw_glob.data, this.raw_glob.bytes, data, len, this.ignore_case)
+            return glob_match_bytes(this.raw_glob, data, this.ignore_case)
         }
         let re = this.ensure_regex()
         if !isset(re) : return false
-        let view = mem.view[u8](data, len)
-        return re.is_match(view)
+        return re.is_match(data)
     }
 }
 
@@ -382,7 +385,7 @@ class FindMatcher {
         }
     }
 
-    + fn is_excluded(rel_p: ptr, rel_len: uint, leaf_p: ptr, leaf_len: uint, is_dir: bool) bool $inline {
+    + fn is_excluded(rel: local &[u8], leaf: local &[u8], is_dir: bool) bool $inline {
         if this.excludes.length == 0 : return false
         let i: uint = 0
         while i < this.excludes.length {
@@ -390,34 +393,35 @@ class FindMatcher {
             i++
             if r.dir_only && !is_dir : continue
             if r.has_slash {
-                if glob_match_bytes(r.pat.data, r.pat.bytes, rel_p, rel_len, false) : return true
+                if glob_match_bytes(r.pat, rel, false) : return true
             } else {
-                if glob_match_bytes(r.pat.data, r.pat.bytes, leaf_p, leaf_len, false) : return true
+                if glob_match_bytes(r.pat, leaf, false) : return true
             }
         }
         return false
     }
 
-    + fn ext_matches(leaf_p: ptr, leaf_len: uint) bool $inline {
+    + fn ext_matches(leaf: local &[u8]) bool $inline {
         if this.ext_dots.length == 0 : return true
+        let leaf_len = leaf.length
         let i: uint = 0
         while i < this.ext_dots.length {
             let d = this.ext_dots[i]
             let n = d.bytes
             if leaf_len > n {
-                if equals_bytes_ic(leaf_p.@offset(leaf_len - n), d.data, n, true) : return true
+                if equals_bytes_ic(leaf.view(leaf_len - n, n), d, true) : return true
             }
             i++
         }
         return false
     }
 
-    + fn name_matches(data: ptr, len: uint) bool $inline {
-        if !this.primary.matches(data, len) : return false
+    + fn name_matches(data: local &[u8]) bool $inline {
+        if !this.primary.matches(data) : return false
         if this.and_matchers.length == 0 : return true
         let i: uint = 0
         while i < this.and_matchers.length {
-            if !this.and_matchers[i].matches(data, len) : return false
+            if !this.and_matchers[i].matches(data) : return false
             i++
         }
         return true
@@ -425,41 +429,42 @@ class FindMatcher {
 }
 
 // Expand fd format/exec placeholders: {}, {/}, {//}, {.}, {/.}, {{, }}
-+ fn expand_template(tpl: String, path: String, out: ByteBuffer) {
++ fn expand_template(tpl: String, path: local &[u8], out: ByteBuffer) {
+    let plen = path.length
     let i: uint = 0
     while i < tpl.bytes {
         let ch = tpl.get(i)
         if ch == '{' && i + 1 < tpl.bytes {
             let nxt = tpl.get(i + 1)
             if nxt == '{' { out.write_byte('{'); i += 2; continue }
-            if nxt == '}' { out.write_string(path); i += 2; continue }
+            if nxt == '}' { out.write(path); i += 2; continue }
             if nxt == '/' && i + 2 < tpl.bytes && tpl.get(i + 2) == '}' {
                 // {/} basename
                 let sl = last_slash(path)
-                out.write_string(sl < path.bytes ? path.range(sl + 1, path.bytes - sl - 1) : path)
+                out.write(sl < plen ? path.view(sl + 1, plen - sl - 1) : path)
                 i += 3
                 continue
             }
             if nxt == '/' && i + 3 < tpl.bytes && tpl.get(i + 2) == '/' && tpl.get(i + 3) == '}' {
                 // {//} parent dir
                 let sl = last_slash(path)
-                if sl == path.bytes : out.write_string(".")
-                else if sl == 0 : out.write_string("/")
-                else : out.write_string(path.range(0, sl))
+                if sl == plen : out.write_byte('.')
+                else if sl == 0 : out.write_byte('/')
+                else : out.write(path.view(0, sl))
                 i += 4
                 continue
             }
             if nxt == '.' && i + 2 < tpl.bytes && tpl.get(i + 2) == '}' {
                 // {.} path without extension
-                out.write_string(strip_ext(path))
+                out.write(strip_ext_slice(path))
                 i += 3
                 continue
             }
             if nxt == '/' && i + 3 < tpl.bytes && tpl.get(i + 2) == '.' && tpl.get(i + 3) == '}' {
                 // {/.} basename without extension
                 let sl = last_slash(path)
-                let base = sl < path.bytes ? path.range(sl + 1, path.bytes - sl - 1) : path
-                out.write_string(strip_ext(base))
+                let base = sl < plen ? path.view(sl + 1, plen - sl - 1) : path
+                out.write(strip_ext_slice(base))
                 i += 4
                 continue
             }
@@ -474,24 +479,24 @@ class FindMatcher {
     }
 }
 
-fn last_slash(p: String) uint {
-    let end = p.bytes
-    while end > 1 && p.get(end - 1) == '/' : end--
+fn last_slash(p: local &[u8]) uint {
+    let end = p.length
+    while end > 1 && p[end - 1] == '/' : end--
     let i = end
     while i > 0 {
         i--
-        if p.get(i) == '/' : return i
+        if p[i] == '/' : return i
     }
-    return p.bytes
+    return p.length
 }
 
-fn strip_ext(p: String) String {
+fn strip_ext_slice(p: local &[u8]) local &[u8] {
     let sl = last_slash(p)
-    let start = sl < p.bytes ? sl + 1 : 0
-    let i = p.bytes
+    let start = sl < p.length ? sl + 1 : 0
+    let i = p.length
     while i > start + 1 {
         i--
-        if p.get(i) == '.' : return p.range(0, i)
+        if p[i] == '.' : return p.view(0, i)
     }
     return p
 }

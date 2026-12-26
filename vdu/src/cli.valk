@@ -1,4 +1,5 @@
 use valk.core
+use valk.io
 
 value VDU_VERSION ("0.1.0")
 
@@ -59,55 +60,54 @@ class CliOptions {
     + parse_error: String ("")
 }
 
-+ fn uint_to_str(v: uint) String {
-    if v == 0 : return "0"
-    let buf: [u8 x 24] = @undefined
-    let idx: uint = 24
-    let n = v
-    while n > 0 {
-        idx--
-        buf[idx] = ('0' + (n % 10)).to(u8)
-        n = n / 10
-    }
-    let out = ""
-    @unsafe { out = String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx) }
-    return out
-}
-
-+ fn format_size(bytes: uint, unit: SizeUnit) String {
-    if unit == SizeUnit.bytes : return uint_to_str(bytes)
-    if unit == SizeUnit.kib : return uint_to_str((bytes + 1023) / 1024)
-    if unit == SizeUnit.mib : return uint_to_str((bytes + 1048575) / 1048576)
-    if unit == SizeUnit.gib : return uint_to_str((bytes + 1073741823) / 1073741824)
++ fn format_size_into(out: ByteBuffer, bytes: uint, unit: SizeUnit) {
+    if unit == SizeUnit.bytes { out.write_uint_ascii(bytes); return }
+    if unit == SizeUnit.kib { out.write_uint_ascii((bytes + 1023) / 1024); return }
+    if unit == SizeUnit.mib { out.write_uint_ascii((bytes + 1048575) / 1048576); return }
+    if unit == SizeUnit.gib { out.write_uint_ascii((bytes + 1073741823) / 1073741824); return }
 
     let base: uint = unit == SizeUnit.human_si ? 1000 : 1024
-    if bytes < base : return uint_to_str(bytes) + " B"
+    if bytes < base {
+        out.write_uint_ascii(bytes)
+        out.write_string(" B")
+        return
+    }
 
-    let suffixes = unit == SizeUnit.human_si
-        ? Array[String]{ " B", " KB", " MB", " GB", " TB", " PB" }
-        : Array[String]{ " B", " KiB", " MiB", " GiB", " TiB", " PiB" }
-
+    let is_si = unit == SizeUnit.human_si
     let div: uint = 1
     let idx: uint = 0
-    while idx + 1 < suffixes.length && bytes / div >= base {
+    while idx < 5 && bytes / div >= base {
         div = div * base
         idx++
     }
 
+    let suffix = is_si
+        ? (idx == 1 ? " KB" : (idx == 2 ? " MB" : (idx == 3 ? " GB" : (idx == 4 ? " TB" : " PB"))))
+        : (idx == 1 ? " KiB" : (idx == 2 ? " MiB" : (idx == 3 ? " GiB" : (idx == 4 ? " TiB" : " PiB"))))
+
     let whole = bytes / div
     let rem = bytes % div
     if whole >= 100 {
-        // Round to nearest integer
         let rounded = whole + ((rem * 2 >= div) ? 1 : 0)
-        return uint_to_str(rounded) + suffixes[idx]
+        out.write_uint_ascii(rounded)
+        out.write_string(suffix)
+        return
     }
-    // 1 decimal place (e.g. 12.4 MiB)
     let tenths = (rem * 10 + (div / 2)) / div
     if tenths >= 10 {
         whole++
         tenths = 0
     }
-    return uint_to_str(whole) + "." + uint_to_str(tenths) + suffixes[idx]
+    out.write_uint_ascii(whole)
+    out.write_byte('.')
+    out.write_uint_ascii(tenths)
+    out.write_string(suffix)
+}
+
++ fn format_size(bytes: uint, unit: SizeUnit) String {
+    let b = ByteBuffer.new(24)
+    format_size_into(b, bytes, unit)
+    return b.into_string()
 }
 
 + fn parse_size_arg(raw: String) (bool, uint) {
@@ -169,12 +169,12 @@ class CliOptions {
         + "        --no-color              Disable colored output\n"
         + "    -h, --help                  Print help information\n"
         + "    -V, --version               Print version information\n"
-    @unsafe { sys_write_all(1, h.data, h.bytes) }
+    io.write_all(io.stdout(), h) _
 }
 
 + fn print_version() {
     let v = "vdu " + VDU_VERSION + "\n"
-    @unsafe { sys_write_all(1, v.data, v.bytes) }
+    io.write_all(io.stdout(), v) _
 }
 
 fn parse_output_format(v: String) (bool, OutputFormat) {
@@ -383,7 +383,7 @@ fn parse_block_unit(v: String) (bool, SizeUnit) {
     } else if opts.color == ColorMode.never || no_color_env.bytes > 0 {
         opts.use_color = false
     } else {
-        opts.use_color = (opts.output_format == OutputFormat.table || opts.output_format == OutputFormat.tree) && sys_is_tty(1)
+        opts.use_color = (opts.output_format == OutputFormat.table || opts.output_format == OutputFormat.tree) && io.stdout().is_terminal()
     }
 
     return opts

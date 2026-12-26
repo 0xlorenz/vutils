@@ -1,7 +1,6 @@
-@unsafe
-
 use valk.core
 use valk.fs
+use valk.io
 
 value VGREP_VERSION ("0.1.0")
 
@@ -459,7 +458,7 @@ class CliOptions {
     }
 
     // Resolve TTY & output defaults matching ripgrep
-    opts.is_tty = sys_is_tty(1)
+    opts.is_tty = io.stdout().is_terminal()
 
     if opts.color_choice == ColorChoice.always {
         opts.use_color = true
@@ -598,5 +597,5 @@ fn parse_filesize(s: String) uint !SyntaxError {
         "        --no-messages        Suppress file open/read errors\n" +
         "    -h, --help               Show this help\n" +
         "    -V, --version            Show version\n"
-    sys_write_all(1, text.data, text.bytes)
+    io.write_all(io.stdout(), text) _
 }

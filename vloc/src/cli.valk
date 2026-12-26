@@ -1,4 +1,5 @@
 use valk.core
+use valk.io
 
 value VLOC_VERSION ("0.1.0")
 
@@ -73,41 +74,26 @@ class CliOptions {
         + "        --languages             List all supported languages and exit\n"
         + "    -h, --help                  Print help information\n"
         + "    -V, --version               Print version information\n"
-    @unsafe { sys_write_all(1, h.data, h.bytes) }
+    io.write_all(io.stdout(), h) _
 }
 
 + fn print_version() {
     let v = "vloc " + VLOC_VERSION + "\n"
-    @unsafe { sys_write_all(1, v.data, v.bytes) }
-}
-
-+ fn uint_to_str(v: uint) String {
-    if v == 0 : return "0"
-    let buf: [u8 x 24] = @undefined
-    let idx: uint = 24
-    let n = v
-    while n > 0 {
-        idx--
-        buf[idx] = ('0' + (n % 10)).to(u8)
-        n = n / 10
-    }
-    let out = ""
-    @unsafe { out = String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx) }
-    return out
+    io.write_all(io.stdout(), v) _
 }
 
 + fn print_languages() {
     let langs = lang_table()
     let out = ByteBuffer.new(1024)
     out.write_string("Supported languages (")
-    out.write_string(uint_to_str(langs.length))
+    out.write_uint_ascii(langs.length)
     out.write_string("):\n")
     each langs as l {
         out.write_string("  ")
         out.write_string(l.name)
         out.write_byte('\n')
     }
-    @unsafe { sys_write_all(1, out.data, out.length) }
+    io.write_all(io.stdout(), out) _
 }
 
 fn parse_sort(v: String) (bool, SortBy) {
@@ -298,7 +284,7 @@ fn add_type_list(opts: CliOptions, raw: String) {
     } else if opts.color == ColorMode.never || no_color_env.bytes > 0 {
         opts.use_color = false
     } else {
-        opts.use_color = opts.output_format == OutputFormat.table && sys_is_tty(1)
+        opts.use_color = opts.output_format == OutputFormat.table && io.stdout().is_terminal()
     }
 
     return opts

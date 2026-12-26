@@ -1,110 +1,85 @@
 test "vloc: language detection" {
-    @unsafe {
-        let a = "main.valk"
-        assert(detect_language(a.data, a.bytes) == 0)
-        let b = "foo.rs"
-        assert(detect_language(b.data, b.bytes) == 5)
-        let c = "Makefile"
-        assert(detect_language(c.data, c.bytes) == 37)
-        let d = "Dockerfile"
-        assert(detect_language(d.data, d.bytes) == 38)
-        let e = "CMakeLists.txt"
-        assert(detect_language(e.data, e.bytes) == 39)
-        let f = "index.TSX"
-        assert(detect_language(f.data, f.bytes) == 11)
-        let g = "image.png"
-        assert(detect_language(g.data, g.bytes) == -1)
-        let h = "README.md"
-        assert(detect_language(h.data, h.bytes) == 35)
-    }
+    assert(detect_language("main.valk") == 0)
+    assert(detect_language("foo.rs") == 5)
+    assert(detect_language("Makefile") == 37)
+    assert(detect_language("Dockerfile") == 38)
+    assert(detect_language("CMakeLists.txt") == 39)
+    assert(detect_language("index.TSX") == 11)
+    assert(detect_language("image.png") == -1)
+    assert(detect_language("README.md") == 35)
 }
 
 test "vloc: plain SIMD counting (JSON/Markdown)" {
-    @unsafe {
-        let src = "{\n  \"a\": 1,\n\n  \t \n  \"b\": 2\n}\n"
-        let fc = count_buffer_lines(src.data, src.bytes, SyntaxStyle.plain)
-        assert(!fc.is_binary)
-        assert(fc.blanks == 2)
-        assert(fc.comments == 0)
-        assert(fc.code == 4)
+    let src = "{\n  \"a\": 1,\n\n  \t \n  \"b\": 2\n}\n"
+    let fc = count_buffer_lines(src, SyntaxStyle.plain)
+    assert(!fc.is_binary)
+    assert(fc.blanks == 2)
+    assert(fc.comments == 0)
+    assert(fc.code == 4)
 
-        // Long >64B lines exercising AVX-512 / 64-lane SIMD loop
-        let long_src = "0123456789012345678901234567890123456789012345678901234567890123456789\n"
-            + "                                                                        \n"
-            + "line3"
-        let fc2 = count_buffer_lines(long_src.data, long_src.bytes, SyntaxStyle.plain)
-        assert(fc2.blanks == 1)
-        assert(fc2.code == 2)
-    }
+    // Long >64B lines exercising AVX-512 / 64-lane SIMD loop
+    let long_src = "0123456789012345678901234567890123456789012345678901234567890123456789\n"
+        + "                                                                        \n"
+        + "line3"
+    let fc2 = count_buffer_lines(long_src, SyntaxStyle.plain)
+    assert(fc2.blanks == 1)
+    assert(fc2.code == 2)
 }
 
 test "vloc: C-style comments and string literals" {
-    @unsafe {
-        let src = "// top comment\n\nlet s = \"// not a comment /* also not */\"\n/* block\n   comment\n*/\nlet x = 1 // trailing comment counts as code\n"
-        let fc = count_buffer_lines(src.data, src.bytes, SyntaxStyle.c_style)
-        assert(fc.blanks == 1)
-        assert(fc.comments == 4)
-        assert(fc.code == 2)
-    }
+    let src = "// top comment\n\nlet s = \"// not a comment /* also not */\"\n/* block\n   comment\n*/\nlet x = 1 // trailing comment counts as code\n"
+    let fc = count_buffer_lines(src, SyntaxStyle.c_style)
+    assert(fc.blanks == 1)
+    assert(fc.comments == 4)
+    assert(fc.code == 2)
 }
 
 test "vloc: nested block comments and Rust lifetimes" {
-    @unsafe {
-        let src = "/* outer /* inner */ still comment */\nfn foo<'a>(x: &'a str) -> &'a str {\n    x\n}\n"
-        let fc = count_buffer_lines(src.data, src.bytes, SyntaxStyle.c_nested)
-        assert(fc.blanks == 0)
-        assert(fc.comments == 1)
-        assert(fc.code == 3)
-    }
+    let src = "/* outer /* inner */ still comment */\nfn foo<'a>(x: &'a str) -> &'a str {\n    x\n}\n"
+    let fc = count_buffer_lines(src, SyntaxStyle.c_nested)
+    assert(fc.blanks == 0)
+    assert(fc.comments == 1)
+    assert(fc.code == 3)
 }
 
 test "vloc: Python, HTML, SQL, Lua, Hash styles" {
-    @unsafe {
-        let py = "# comment\n\"\"\"\ndocstring\n\"\"\"\n\ndef f():\n    return 1\n"
-        let pfc = count_buffer_lines(py.data, py.bytes, SyntaxStyle.python_style)
-        assert(pfc.blanks == 1)
-        assert(pfc.comments == 4)
-        assert(pfc.code == 2)
+    let py = "# comment\n\"\"\"\ndocstring\n\"\"\"\n\ndef f():\n    return 1\n"
+    let pfc = count_buffer_lines(py, SyntaxStyle.python_style)
+    assert(pfc.blanks == 1)
+    assert(pfc.comments == 4)
+    assert(pfc.code == 2)
 
-        let html = "<!--\ncomment\n-->\n<div>hello</div>\n\n"
-        let hfc = count_buffer_lines(html.data, html.bytes, SyntaxStyle.html_style)
-        assert(hfc.blanks == 1)
-        assert(hfc.comments == 3)
-        assert(hfc.code == 1)
+    let html = "<!--\ncomment\n-->\n<div>hello</div>\n\n"
+    let hfc = count_buffer_lines(html, SyntaxStyle.html_style)
+    assert(hfc.blanks == 1)
+    assert(hfc.comments == 3)
+    assert(hfc.code == 1)
 
-        let sql = "-- line\n/* block */\nSELECT 1;\n"
-        let sfc = count_buffer_lines(sql.data, sql.bytes, SyntaxStyle.sql_style)
-        assert(sfc.blanks == 0)
-        assert(sfc.comments == 2)
-        assert(sfc.code == 1)
+    let sql = "-- line\n/* block */\nSELECT 1;\n"
+    let sfc = count_buffer_lines(sql, SyntaxStyle.sql_style)
+    assert(sfc.blanks == 0)
+    assert(sfc.comments == 2)
+    assert(sfc.code == 1)
 
-        let lua = "-- line\n--[[\nblock\n]]\nlocal x = 1\n"
-        let lfc = count_buffer_lines(lua.data, lua.bytes, SyntaxStyle.lua_style)
-        assert(lfc.blanks == 0)
-        assert(lfc.comments == 4)
-        assert(lfc.code == 1)
-    }
+    let lua = "-- line\n--[[\nblock\n]]\nlocal x = 1\n"
+    let lfc = count_buffer_lines(lua, SyntaxStyle.lua_style)
+    assert(lfc.blanks == 0)
+    assert(lfc.comments == 4)
+    assert(lfc.code == 1)
 }
 
 test "vloc: binary NUL detection" {
-    @unsafe {
-        let buf = ByteBuffer.new(32)
-        buf.write_string("hello")
-        buf.write_byte(0)
-        buf.write_string("world\n")
-        let fc = count_buffer_lines(buf.data, buf.length, SyntaxStyle.c_style)
-        assert(fc.is_binary)
-    }
+    let buf = ByteBuffer.new(32)
+    buf.write_string("hello")
+    buf.write_byte(0)
+    buf.write_string("world\n")
+    let fc = count_buffer_lines(buf, SyntaxStyle.c_style)
+    assert(fc.is_binary)
 }
 
 test "vloc: gitignore path matching and CLI parsing" {
-    @unsafe {
-        let p = "*.*"
-        let a = "foo.txt"
-        let b = "sub/foo.txt"
-        assert(gitignore_path_match(p.data, p.bytes, a.data, a.bytes))
-        assert(!gitignore_path_match(p.data, p.bytes, b.data, b.bytes))
-    }
+    assert(gitignore_path_match("*.*", "foo.txt"))
+    assert(!gitignore_path_match("*.*", "sub/foo.txt"))
     let opts = parse_cli(Array[String]{ "vloc", "-t", "valk,rs", "-o", "json", "-s", "lines", "-f", "src" })
     assert(opts.parse_error.bytes == 0)
     assert(opts.show_files)

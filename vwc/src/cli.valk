@@ -1,3 +1,5 @@
+use valk.io
+
 value VWC_VERSION ("0.1.0")
 
 enum TotalMode: u8 {
@@ -19,21 +21,6 @@ class CliOptions {
     + parse_error: String ("")
 }
 
-+ fn uint_to_str(v: uint) String {
-    if v == 0 : return "0"
-    let buf: [u8 x 24] = @undefined
-    let idx: uint = 24
-    let n = v
-    while n > 0 {
-        idx--
-        buf[idx] = ('0' + (n % 10)).to(u8)
-        n = n / 10
-    }
-    let out = ""
-    @unsafe { out = String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx) }
-    return out
-}
-
 + fn print_usage() {
     let h = "vwc " + VWC_VERSION + " - fast SIMD line, word, character, and byte counter\n\n"
         + "USAGE:\n"
@@ -49,12 +36,12 @@ class CliOptions {
         + "    -j, --threads <N>           Worker threads for large/multiple files (0 = auto)\n"
         + "    -h, --help                  Print help information\n"
         + "    -V, --version               Print version information\n"
-    @unsafe { sys_write_all(1, h.data, h.bytes) }
+    io.write_all(io.stdout(), h) _
 }
 
 + fn print_version() {
     let v = "vwc " + VWC_VERSION + "\n"
-    @unsafe { sys_write_all(1, v.data, v.bytes) }
+    io.write_all(io.stdout(), v) _
 }
 
 + fn parse_cli(args: Array[String]) CliOptions {

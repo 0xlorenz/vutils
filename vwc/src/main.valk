@@ -1,10 +1,10 @@
-@unsafe
-
-use valk.mem
+use valk.core
 use valk.fs
+use valk.io
+use valk.signal
 use valk.thread
 
-value STREAM_BUF_SIZE (131072)
+value STREAM_BUF_SIZE (65536)
 value PAR_SINGLE_FILE_MIN (2097152) // 2 MiB threshold for multi-threaded single-file mmap
 
 struct FileWcResult {
@@ -13,59 +13,48 @@ struct FileWcResult {
     + is_dir: bool (false)
 }
 
-class ChunkWcShared {
-    + data: ptr
-    + flags: u32
-    + starts: ptr
-    + ends: ptr
-    + out_counts: ptr
+struct IndexedWcResult {
+    + idx: uint
+    + res: FileWcResult
 }
 
-fn was_ws_before(data: ptr, start: uint) bool {
+fn was_ws_before(view: local &[u8], start: uint) bool {
     if start == 0 : return true
-    let pb = @ptrv(data, u8, start - 1)
+    let pb = view[start - 1]
     if pb < 0x80 : return is_ascii_ws(pb)
     // Check if the UTF-8 character ending at `start - 1` is a 2- or 3-byte Unicode whitespace
-    if start >= 2 && @ptrv(data, u8, start - 2) == 0xC2 && pb == 0xA0 : return true
+    if start >= 2 && view[start - 2] == 0xC2 && pb == 0xA0 : return true
     if start >= 3 {
-        let u, step = is_unicode_ws_at(data, start - 3, start)
+        let u, step = is_unicode_ws_at(view, start - 3, start)
         if u && step == 3 : return true
     }
     return false
 }
 
-fn run_file_chunk(sh: imut ChunkWcShared, cid: uint) {
-    let start = @ptrv(sh.starts, uint, cid)
-    let end = @ptrv(sh.ends, uint, cid)
-    let slot = sh.out_counts.@offset(cid * size_of(WcCounts)).@cast(*WcCounts)
-    slot.lines = 0
-    slot.words = 0
-    slot.chars = 0
-    slot.bytes = 0
-    slot.max_line = 0
-    slot.cur_line = 0
-    // Exact boundary state for associative word counting (ASCII + UTF-8)!
-    slot.prev_ws = was_ws_before(sh.data, start) ? 1 : 0
-    count_buffer_flags(sh.data.@offset(start), end - start, sh.flags, slot)
+fn run_file_chunk(mapped: imut fs.MappedFile, start: uint, end: uint, flags: u32) WcCounts {
+    let view = mapped.view()
+    let c = WcCounts { prev_ws: was_ws_before(view, start) ? 1 : 0 }
+    count_buffer_flags(view.view(start, end - start), flags, &c)
+    return c
 }
 
-fn count_mmap_parallel(data: ptr, len: uint, flags: u32, nthreads: uint) WcCounts {
+fn count_mmap_parallel(mapped: imut fs.MappedFile, flags: u32, nthreads: uint) WcCounts {
+    let view = mapped.view()
+    let len = view.length
     let nt = nthreads
     if nt > 12 : nt = 12
-    if nt < 2 : {
+    if nt < 2 {
         let c = WcCounts {}
-        count_buffer_flags(data, len, flags, @ref(c))
+        count_buffer_flags(view, flags, &c)
         return c
     }
 
-    let starts = mem.alloc(nt * size_of(uint))
-    let ends = mem.alloc(nt * size_of(uint))
-    let out_counts = mem.calloc(nt * size_of(WcCounts))
+    let starts = Array[uint]{}
+    let ends = Array[uint]{}
 
     let want_max_l = (flags & WANT_MAX_L) != 0
     let chunk_sz = len / nt
     let cur: uint = 0
-    let actual: uint = 0
     let ci: uint = 0
     while ci < nt && cur < len {
         let e = (ci + 1 == nt) ? len : (cur + chunk_sz)
@@ -73,201 +62,179 @@ fn count_mmap_parallel(data: ptr, len: uint, flags: u32, nthreads: uint) WcCount
         if e < len {
             if want_max_l {
                 // Align to '\n' so every chunk computes exact whole-line display widths
-                while e < len && @ptrv(data, u8, e) != '\n' : e++
+                while e < len && view[e] != '\n' : e++
                 if e < len : e++
             } else {
                 // Never split mid UTF-8 sequence (advance past any 10xxxxxx continuation bytes)
-                while e < len && (@ptrv(data, u8, e) & 0xC0) == 0x80 : e++
+                while e < len && (view[e] & 0xC0) == 0x80 : e++
             }
         }
-        @ptrv(starts, uint, actual) = cur
-        @ptrv(ends, uint, actual) = e
-        actual++
+        starts.append(cur)
+        ends.append(e)
         cur = e
         ci++
     }
 
-    let sh: imut ChunkWcShared = ChunkWcShared { data: data, flags: flags, starts: starts, ends: ends, out_counts: out_counts }
-
-    let workers = Array[thread.Thread[void]]{}
+    let actual = starts.length
+    let workers = Array[thread.Thread[WcCounts]]{}
+    let fallback_results = Array[WcCounts]{}
     let wi: uint = 1
     while wi < actual {
-        let my_cid = wi
-        let t = thread.start(fn() {
-            run_file_chunk(sh, my_cid)
+        let s0 = starts[wi]
+        let e0 = ends[wi]
+        let t = thread.Thread[WcCounts].start(fn() WcCounts {
+            return run_file_chunk(mapped, s0, e0, flags)
         }) ! {
-            run_file_chunk(sh, my_cid)
+            fallback_results.append(run_file_chunk(mapped, s0, e0, flags))
             wi++
             continue
         }
         workers.append(t)
         wi++
     }
-    run_file_chunk(sh, 0)
-    each workers as t : t.await()
 
-    let total = WcCounts {}
-    let i: uint = 0
-    while i < actual {
-        let s = out_counts.@offset(i * size_of(WcCounts)).@cast(*WcCounts)
+    let total = actual > 0 ? run_file_chunk(mapped, starts[0], ends[0], flags) : WcCounts {}
+
+    each workers as t {
+        let s = t.await()
         total.lines += s.lines
         total.words += s.words
         total.chars += s.chars
         total.bytes += s.bytes
         if s.max_line > total.max_line : total.max_line = s.max_line
-        i++
     }
-
-    mem.free(starts)
-    mem.free(ends)
-    mem.free(out_counts)
+    each fallback_results as s {
+        total.lines += s.lines
+        total.words += s.words
+        total.chars += s.chars
+        total.bytes += s.bytes
+        if s.max_line > total.max_line : total.max_line = s.max_line
+    }
     return total
 }
 
-#if OS == "linux"
-
-fn count_fd_stream(fd: i32, flags: u32) (bool, WcCounts) {
-    let buf = mem.alloc(STREAM_BUF_SIZE)
+fn count_reader_with_buf(r: io.Reader, view: local mut &[u8], flags: u32, expected_size: uint, known_regular: bool) (bool, WcCounts) {
     let c = WcCounts {}
     while true {
-        let n = sys_read(fd, buf, STREAM_BUF_SIZE)
-        if n < 0 { mem.free(buf); return (false, c) }
+        let n = r.read(view) ! return (false, c)
         if n == 0 : break
-        count_buffer_flags(buf, n.to(uint), flags, @ref(c))
+        count_buffer_flags(view.view(0, n), flags, &c)
+        if known_regular && c.bytes >= expected_size : break
     }
-    mem.free(buf)
     return (true, c)
 }
 
-fn count_file_path(path: String, flags: u32, nthreads: uint, allow_par_single: bool) FileWcResult {
+fn count_file_path(path: String, flags: u32, nthreads: uint, allow_par_single: bool, view: local mut &[u8]) FileWcResult {
     if path == "-" {
-        let ok, c = count_fd_stream(0, flags)
+        let ok, c = count_reader_with_buf(io.stdin(), view, flags, 0, false)
         return FileWcResult { counts: c, ok: ok }
     }
 
-    let fd = sys_open_ro(path.data)
-    if fd < 0 {
+    // Fast path for multi-file counting (when not bytes-only and not single-file parallel):
+    // open and read directly with 1 path lookup (zero upfront stat syscall!).
+    if !allow_par_single && flags != WANT_BYTES {
+        let f = fs.stream(path) ! {
+            let msg = "vwc: " + path + ": No such file or directory\n"
+            io.write_all(io.stderr(), msg) _
+            return FileWcResult { ok: false }
+        }
+        let ok, c = count_reader_with_buf(f, view, flags, 0, false)
+        f.close() _
+        if !ok {
+            let st = fs.stat(path) ! null
+            if isset(st) && st.kind == fs.FileKind.directory {
+                let msg = "vwc: " + path + ": Is a directory\n"
+                io.write_all(io.stderr(), msg) _
+                return FileWcResult { ok: false, is_dir: true }
+            }
+            return FileWcResult { ok: false }
+        }
+        return FileWcResult { counts: c, ok: true }
+    }
+
+    let st = fs.stat(path) ! {
         let msg = "vwc: " + path + ": No such file or directory\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return FileWcResult { ok: false }
     }
 
-    let ok_st, is_reg, is_dir, sz = sys_fstat_info(fd)
-    if ok_st && is_dir {
-        sys_close(fd)
+    if st.kind == fs.FileKind.directory {
         let msg = "vwc: " + path + ": Is a directory\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return FileWcResult { ok: false, is_dir: true }
     }
 
+    let is_reg = st.kind == fs.FileKind.file
     // O(1) bytes-only fast path on regular files (zero reads!)
-    if ok_st && is_reg && flags == WANT_BYTES {
-        sys_close(fd)
-        return FileWcResult { counts: WcCounts { bytes: sz }, ok: true }
+    if is_reg && flags == WANT_BYTES {
+        return FileWcResult { counts: WcCounts { bytes: st.size }, ok: true }
     }
-
-    if ok_st && is_reg && sz == 0 {
-        sys_close(fd)
+    if is_reg && st.size == 0 {
         return FileWcResult { counts: WcCounts {}, ok: true }
     }
 
-    // Large regular file: mmap + (optional parallel chunking)
-    if ok_st && is_reg && sz >= 131072 {
-        let mp = sys_mmap_ro(fd, sz)
-        sys_close(fd)
-        if mp.@cast(uint) != 0 {
-            let c = (allow_par_single && sz >= PAR_SINGLE_FILE_MIN && nthreads > 1)
-                ? count_mmap_parallel(mp, sz, flags, nthreads)
-                : WcCounts {}
-            if !(allow_par_single && sz >= PAR_SINGLE_FILE_MIN && nthreads > 1) {
-                count_buffer_flags(mp, sz, flags, @ref(c))
+    // Large regular file: cross-platform mmap + sequential advice (+ parallel chunking)
+    if is_reg && st.size >= 131072 {
+        if allow_par_single && st.size >= PAR_SINGLE_FILE_MIN && nthreads > 1 {
+            let im: imut fs.MappedFile = fs.mmap(path) ! {
+                let f2 = fs.stream(path) ! {
+                    let msg = "vwc: " + path + ": cannot open file\n"
+                    io.write_all(io.stderr(), msg) _
+                    return FileWcResult { ok: false }
+                }
+                let ok2, c2 = count_reader_with_buf(f2, view, flags, st.size, is_reg)
+                f2.close() _
+                return FileWcResult { counts: c2, ok: ok2 }
             }
-            sys_munmap(mp, sz)
+            im.advise(.sequential) _
+            let c = count_mmap_parallel(im, flags, nthreads)
             return FileWcResult { counts: c, ok: true }
         }
-        // Fallback to stream read if mmap failed
-        let fd2 = sys_open_ro(path.data)
-        if fd2 < 0 : return FileWcResult { ok: false }
-        let ok2, c2 = count_fd_stream(fd2, flags)
-        sys_close(fd2)
-        return FileWcResult { counts: c2, ok: ok2 }
-    }
-
-    let ok, c = count_fd_stream(fd, flags)
-    sys_close(fd)
-    return FileWcResult { counts: c, ok: ok }
-}
-
-#else
-
-fn count_file_path(path: String, flags: u32, nthreads: uint, allow_par_single: bool) FileWcResult {
-    if path == "-" {
-        let buf = mem.alloc(STREAM_BUF_SIZE)
-        let c = WcCounts {}
-        while true {
-            let n = sys_read_stdin(buf, STREAM_BUF_SIZE)
-            if n < 0 { mem.free(buf); return FileWcResult { ok: false } }
-            if n == 0 : break
-            count_buffer_flags(buf, n.to(uint), flags, @ref(c))
+        let mapped = fs.mmap(path) ! null
+        if isset(mapped) {
+            mapped.advise(.sequential) _
+            let c = WcCounts {}
+            count_buffer_flags(mapped.view(), flags, &c)
+            mapped.close() _
+            return FileWcResult { counts: c, ok: true }
         }
-        mem.free(buf)
-        return FileWcResult { counts: c, ok: true }
     }
-    if fs.is_dir(path) {
-        let msg = "vwc: " + path + ": Is a directory\n"
-        sys_write_all(2, msg.data, msg.bytes)
-        return FileWcResult { ok: false, is_dir: true }
-    }
-    if flags == WANT_BYTES && fs.exists(path) {
-        return FileWcResult { counts: WcCounts { bytes: fs.size(path) ! 0 }, ok: true }
-    }
-    let mapped = fs.mmap(path) ! null
-    if isset(mapped) {
-        mapped.advise(.sequential) _
-        let view = mapped.view()
-        let c = (allow_par_single && view.length >= PAR_SINGLE_FILE_MIN && nthreads > 1)
-            ? count_mmap_parallel(view.data, view.length, flags, nthreads)
-            : WcCounts {}
-        if !(allow_par_single && view.length >= PAR_SINGLE_FILE_MIN && nthreads > 1) {
-            count_buffer_flags(view.data, view.length, flags, @ref(c))
-        }
-        mapped.close() _
-        return FileWcResult { counts: c, ok: true }
-    }
-    let data = fs.read(path) ! {
+
+    let f = fs.stream(path) ! {
         let msg = "vwc: " + path + ": cannot open file\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return FileWcResult { ok: false }
     }
-    let c = (allow_par_single && data.bytes >= PAR_SINGLE_FILE_MIN && nthreads > 1)
-        ? count_mmap_parallel(data.data, data.bytes, flags, nthreads)
-        : WcCounts {}
-    if !(allow_par_single && data.bytes >= PAR_SINGLE_FILE_MIN && nthreads > 1) {
-        count_buffer_flags(data.data, data.bytes, flags, @ref(c))
-    }
-    return FileWcResult { counts: c, ok: true }
+    let ok, c = count_reader_with_buf(f, view, flags, st.size, is_reg)
+    f.close() _
+    return FileWcResult { counts: c, ok: ok }
 }
-
-#end
 
 // Multi-file parallel pool (preserves exact input order!)
 class MultiFileShared {
     + files: imut Array[String]
     + flags: u32
-    + results: ptr
+    + results: Lock[Array[FileWcResult]]
     + atomic next_idx: uint (0)
 }
 
 fn multi_file_worker(sh: imut MultiFileShared) {
     let total = sh.files.length
+    let local_res = Array[IndexedWcResult]{}
+    let buf: [u8 x STREAM_BUF_SIZE] = @undefined
+    let view: local mut &[u8] = buf
     while true {
         let idx = atomic(sh.next_idx + 1)
         if idx >= total : break
-        let r = count_file_path(sh.files[idx], sh.flags, 1, false)
-        let slot = sh.results.@offset(idx * size_of(FileWcResult)).@cast(*FileWcResult)
-        slot.counts = r.counts
-        slot.ok = r.ok
-        slot.is_dir = r.is_dir
+        let r = count_file_path(sh.files[idx], sh.flags, 1, false, view)
+        local_res.append(IndexedWcResult { idx: idx, res: r })
+    }
+    if local_res.length > 0 {
+        lock sh.results as res_arr {
+            each local_res as item {
+                res_arr.set(item.idx, item.res) _
+            }
+        }
     }
 }
 
@@ -276,23 +243,18 @@ fn load_files0(src_path: String) (bool, Array[String]) {
     let raw = ""
     if src_path == "-" {
         let buf = ByteBuffer.new(4096)
-        let tmp = mem.alloc(65536)
+        let tmp: [u8 x 65536] = @undefined
+        let view: local mut &[u8] = tmp
         while true {
-            #if OS == "linux"
-            let n = sys_read(0, tmp, 65536)
-            #else
-            let n = sys_read_stdin(tmp, 65536)
-            #end
-            if n <= 0 : break
-            let view = mem.view[u8](tmp, n.to(uint))
-            buf.write(view)
+            let n = io.stdin().read(view) ! break
+            if n == 0 : break
+            buf.write(view.view(0, n))
         }
-        mem.free(tmp)
         raw = buf.into_string()
     } else {
         raw = fs.read(src_path) ! {
             let msg = "vwc: cannot open '" + src_path + "' for reading\n"
-            sys_write_all(2, msg.data, msg.bytes)
+            io.write_all(io.stderr(), msg) _
             return (false, res)
         }
     }
@@ -319,10 +281,10 @@ fn num_digits(v: uint) uint {
 
 fn write_col(out: ByteBuffer, v: uint, width: uint, first: bool) {
     if !first : out.write_byte(' ')
-    let s = uint_to_str(v)
-    let pad = width > s.bytes ? (width - s.bytes) : 0
+    let d = num_digits(v)
+    let pad = width > d ? (width - d) : 0
     while pad > 0 { out.write_byte(' '); pad-- }
-    out.write_string(s)
+    out.write_uint_ascii(v)
 }
 
 fn format_row(out: ByteBuffer, c: WcCounts, flags: u32, width: uint, label: String, has_label: bool) {
@@ -340,14 +302,14 @@ fn format_row(out: ByteBuffer, c: WcCounts, flags: u32, width: uint, label: Stri
 }
 
 fn main(args: Array[String]) i32 {
-    sys_ignore_sigpipe_default()
+    signal.restore_pipe()
 
     let opts = parse_cli(args)
     if opts.show_help { print_usage(); return 0 }
     if opts.show_version { print_version(); return 0 }
     if opts.parse_error.bytes > 0 {
         let msg = "vwc: " + opts.parse_error + "\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return 1
     }
 
@@ -360,7 +322,8 @@ fn main(args: Array[String]) i32 {
 
     let nthreads = opts.threads
     if nthreads == 0 {
-        nthreads = sys_cpu_count()
+        let n = core.cpu_thread_count()
+        nthreads = n > 0 ? n : 1
         if nthreads > 12 : nthreads = 12
         if nthreads < 1 : nthreads = 1
     }
@@ -370,7 +333,9 @@ fn main(args: Array[String]) i32 {
 
     // Case 1: Stdin (no file operands)
     if files.length == 0 {
-        let r = count_file_path("-", flags, nthreads, true)
+        let buf: [u8 x STREAM_BUF_SIZE] = @undefined
+        let view: local mut &[u8] = buf
+        let r = count_file_path("-", flags, nthreads, true, view)
         let ncols: uint = 0
         if (flags & WANT_LINES) != 0 : ncols++
         if (flags & WANT_WORDS) != 0 : ncols++
@@ -387,10 +352,10 @@ fn main(args: Array[String]) i32 {
         let d = num_digits(mx)
         if d > w : w = d
         format_row(out, r.counts, flags, w, "", false)
-        sys_write_all(1, out.data, out.length)
+        io.write_all(io.stdout(), out) _
         let code: i32 = r.ok ? 0 : 1
         #if OS == "linux"
-        sys_fast_exit(code)
+        core.exit_fast(code)
         #end
         return code
     }
@@ -398,22 +363,23 @@ fn main(args: Array[String]) i32 {
     // Case 2: 1 or more file operands
     let nfiles = files.length
     let files_view: imut Array[String] = files
-    let results = mem.calloc(nfiles * size_of(FileWcResult))
+    let results = Array[FileWcResult]{}
     let had_err = false
 
     if nfiles == 1 || nthreads == 1 || nfiles < 4 {
+        let buf: [u8 x STREAM_BUF_SIZE] = @undefined
+        let view: local mut &[u8] = buf
         let i: uint = 0
         while i < nfiles {
-            let r = count_file_path(files_view[i], flags, nthreads, nfiles == 1)
-            let slot = results.@offset(i * size_of(FileWcResult)).@cast(*FileWcResult)
-            slot.counts = r.counts
-            slot.ok = r.ok
-            slot.is_dir = r.is_dir
+            results.append(count_file_path(files_view[i], flags, nthreads, nfiles == 1, view))
             i++
         }
     } else {
+        let init_res = Array[FileWcResult]{}
+        each 0 .. nfiles : init_res.append(FileWcResult {})
         let use_t = nfiles < nthreads ? nfiles : nthreads
-        let sh: imut MultiFileShared = MultiFileShared { files: files_view, flags: flags, results: results }
+        let res_lock = Lock[Array[FileWcResult]].new(init_res) !!
+        let sh: imut MultiFileShared = MultiFileShared { files: files_view, flags: flags, results: res_lock }
         let workers = Array[thread.Thread[void]]{}
         let wi: uint = 1
         while wi < use_t {
@@ -428,13 +394,16 @@ fn main(args: Array[String]) i32 {
         }
         multi_file_worker(sh)
         each workers as t : t.await()
+        lock sh.results as res_arr {
+            each res_arr as r : results.append(r)
+        }
     }
 
     let tot = WcCounts {}
     let max_val: uint = 0
     let i: uint = 0
     while i < nfiles {
-        let s = results.@offset(i * size_of(FileWcResult)).@cast(*FileWcResult)
+        let s = results[i]
         if !s.ok : had_err = true
         if s.ok || s.is_dir {
             tot.lines += s.counts.lines
@@ -468,7 +437,7 @@ fn main(args: Array[String]) i32 {
     } else {
         i = 0
         while i < nfiles {
-            let s = results.@offset(i * size_of(FileWcResult)).@cast(*FileWcResult)
+            let s = results[i]
             if s.ok || s.is_dir {
                 format_row(out, s.counts, flags, col_w, files_view[i], true)
             }
@@ -480,12 +449,11 @@ fn main(args: Array[String]) i32 {
         }
     }
 
-    sys_write_all(1, out.data, out.length)
-    mem.free(results)
+    io.write_all(io.stdout(), out) _
 
     let code: i32 = had_err ? 1 : 0
     #if OS == "linux"
-    sys_fast_exit(code)
+    core.exit_fast(code)
     #end
     return code
 }

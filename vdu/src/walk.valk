@@ -2,6 +2,7 @@
 
 use valk.core
 use valk.fs
+use valk.io
 use valk.mem
 use valk.thread
 
@@ -857,7 +858,7 @@ fn du_worker_loop(
         if atomic_load(stats.done) || atomic_load(stats.active_jobs) <= 0 : break
         spin++
         if spin > 32 {
-            sys_sched_yield()
+            thread.yield()
             spin = 0
         }
     }
@@ -877,19 +878,19 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
         clean = clean.range(0, clean.bytes - 1)
     }
 
-    let rst = sys_stat_path(clean.data, opts.dereference || true)
-    if !rst.ok {
+    let rst = fs.stat(clean) ! {
         let msg = "vdu: cannot access '" + root_path + "'\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return (false, Array[NodeEntry]{})
     }
 
     let apparent = opts.apparent_size
-    if rst.kind != KIND_DIR {
+    if rst.kind != fs.FileKind.directory {
+        let sz = apparent ? rst.size : rst.allocated_size
         let single = NodeEntry {
             id: 0, parent_id: 0, depth: 0, is_dir: false,
             name: clean, path: clean,
-            bytes: stat_bytes(rst, apparent), files: 1, dirs: 0
+            bytes: sz, files: 1, dirs: 0
         }
         return (true, Array[NodeEntry]{ single })
     }
@@ -904,7 +905,7 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
         root_id = t.add_node(0, 0, true, clean.data, clean.bytes, clean.data, clean.bytes)
     }
     if opts.dereference {
-        lock inode_lock as sets : sets.dir_cycle.insert(rst.dev, rst.ino)
+        lock inode_lock as sets : sets.dir_cycle.insert(rst.device, rst.inode)
     }
 
     let main_w = DuWorker.new(opts, 64)
@@ -913,7 +914,7 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
     let dirfd = sys_open_dir(clean.data)
     if dirfd < 0 {
         let msg = "vdu: cannot open directory '" + root_path + "'\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         lock tree_lock as t : t.free_tree()
         lock inode_lock as sets {
             sets.inodes.free_set()
@@ -924,7 +925,7 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
     }
 
     // Account root directory's own blocks (0 in apparent-size mode, matching GNU du 9.2+)
-    main_w.add_to_bucket(root_id.to(uint), apparent ? 0 : rst.blocks_bytes, 0, 1)
+    main_w.add_to_bucket(root_id.to(uint), apparent ? 0 : rst.allocated_size, 0, 1)
 
     let dent_total: uint = 0
     let dent_cap: uint = DENT_BUF_SIZE
@@ -985,7 +986,7 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
             if max_d >= 1 {
                 lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name_p, nlen, cp, clen)
             }
-            let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.dev)
+            let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.device)
             root_jobs.append(cjob)
             pos += reclen
             continue
@@ -1006,7 +1007,7 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
             if max_d >= 1 {
                 lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name_p, nlen, cp, clen)
             }
-            let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.dev)
+            let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.device)
             root_jobs.append(cjob)
             pos += reclen
             continue
@@ -1094,7 +1095,8 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
     if root_jobs.length > 0 {
         let nthreads = opts.threads
         if nthreads == 0 {
-            let logical = sys_cpu_count()
+            let raw_logical = core.cpu_thread_count()
+        let logical: uint = raw_logical > 0 ? raw_logical : 1
             nthreads = logical > 12 ? 12 : logical
             if root_jobs.length <= 2 && nthreads > root_jobs.length + 1 : nthreads = root_jobs.length + 1
             if nthreads < 1 : nthreads = 1
@@ -1151,7 +1153,7 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
             du_worker_loop(0, nthreads, opts, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
 
             while atomic_load(stats.finished_workers) < spawned {
-                sys_sched_yield()
+                thread.yield()
             }
             if opts.paths.length > 1 {
                 each workers as t : t.await()
@@ -1220,13 +1222,13 @@ fn scan_root_portable(root_path: String, opts: imut CliOptions) (bool, Array[Nod
     if opts.dereference {
         root_info = fs.stat(root_path) ! {
             let msg = "vdu: cannot access '" + root_path + "'\n"
-            sys_write_all(2, msg.data, msg.bytes)
+            io.write_all(io.stderr(), msg) _
             return (false, Array[NodeEntry]{})
         }
     } else {
         root_info = fs.lstat(root_path) ! {
             let msg = "vdu: cannot access '" + root_path + "'\n"
-            sys_write_all(2, msg.data, msg.bytes)
+            io.write_all(io.stderr(), msg) _
             return (false, Array[NodeEntry]{})
         }
     }
@@ -1241,7 +1243,7 @@ fn scan_root_portable(root_path: String, opts: imut CliOptions) (bool, Array[Nod
     }
     let root_dir = fs.open_dir(root_path) ! {
         let msg = "vdu: cannot access '" + root_path + "'\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return (false, Array[NodeEntry]{})
     }
     let tree = DuTree.new(64)
@@ -1295,16 +1297,48 @@ fn sort_nodes(arr: Array[NodeEntry], opts: imut CliOptions) {
     }
 }
 
-fn write_pad_left(out: ByteBuffer, s: String, width: uint) {
-    let pad = width > s.bytes ? (width - s.bytes) : 0
-    while pad > 0 { out.write_byte(' '); pad-- }
-    out.write_string(s)
+fn num_digits(v: uint) uint $inline {
+    if v == 0 : return 1
+    let d: uint = 0
+    let n = v
+    while n > 0 { d++; n = n / 10 }
+    return d
 }
 
-fn write_pad_right(out: ByteBuffer, s: String, width: uint) {
-    out.write_string(s)
-    let pad = width > s.bytes ? (width - s.bytes) : 0
+fn write_pad_left(out: ByteBuffer, s: local &[u8], width: uint) {
+    let pad = width > s.length ? (width - s.length) : 0
     while pad > 0 { out.write_byte(' '); pad-- }
+    out.write(s)
+}
+
+fn write_pad_uint(out: ByteBuffer, v: uint, width: uint) {
+    let d = num_digits(v)
+    let pad = width > d ? (width - d) : 0
+    while pad > 0 { out.write_byte(' '); pad-- }
+    out.write_uint_ascii(v)
+}
+
+fn write_pad_size(out: ByteBuffer, tmp: ByteBuffer, bytes: uint, unit: SizeUnit, width: uint) {
+    tmp.clear()
+    format_size_into(tmp, bytes, unit)
+    write_pad_left(out, tmp, width)
+}
+
+fn write_pad_pct(out: ByteBuffer, bytes: uint, total: uint, width: uint) {
+    if total == 0 {
+        write_pad_left(out, "0.0%", width)
+        return
+    }
+    let permille = (bytes * 1000 + total / 2) / total
+    let whole = permille / 10
+    let dec = permille % 10
+    let len = num_digits(whole) + 3 // ".d%"
+    let pad = width > len ? (width - len) : 0
+    while pad > 0 { out.write_byte(' '); pad-- }
+    out.write_uint_ascii(whole)
+    out.write_byte('.')
+    out.write_uint_ascii(dec)
+    out.write_byte('%')
 }
 
 fn write_bar(out: ByteBuffer, bytes: uint, total: uint, bar_w: uint, color: bool) {
@@ -1321,15 +1355,6 @@ fn write_bar(out: ByteBuffer, bytes: uint, total: uint, bar_w: uint, color: bool
     if color : out.write_string(ANSI_DIM)
     while i < bar_w { out.write_string("░"); i++ }
     if color : out.write_string(ANSI_RESET)
-}
-
-fn format_pct(bytes: uint, total: uint) String {
-    if total == 0 : return "  0.0%"
-    let permille = (bytes * 1000 + total / 2) / total
-    let whole = permille / 10
-    let dec = permille % 10
-    let s = uint_to_str(whole) + "." + uint_to_str(dec) + "%"
-    return s
 }
 
 fn write_json_escaped(out: ByteBuffer, s: String) {
@@ -1368,20 +1393,19 @@ fn render_tree_recursive(
     let lim = kids.length
     if opts.has_limit && opts.limit > 0 && lim > opts.limit : lim = opts.limit
 
+    let tmp = ByteBuffer.new(24)
     let i: uint = 0
     while i < lim {
         if opts.has_limit && opts.limit > 0 && emitted[0] >= opts.limit : break
         let k = kids[i]
         let is_last = (i + 1 == lim)
-        let sz_s = format_size(k.bytes, opts.unit)
-        let pct_s = format_pct(k.bytes, root_total)
 
         if opts.use_color : out.write_string(ANSI_BOLD)
-        write_pad_left(out, sz_s, 10)
+        write_pad_size(out, tmp, k.bytes, opts.unit, 10)
         if opts.use_color : out.write_string(ANSI_RESET)
         out.write_byte(' ')
         if opts.use_color : out.write_string(ANSI_DIM)
-        write_pad_left(out, pct_s, 6)
+        write_pad_pct(out, k.bytes, root_total, 6)
         if opts.use_color : out.write_string(ANSI_RESET)
         out.write_byte(' ')
         write_bar(out, k.bytes, root_total, 16, opts.use_color)
@@ -1397,7 +1421,7 @@ fn render_tree_recursive(
         if opts.show_files_col {
             if opts.use_color : out.write_string(ANSI_DIM)
             out.write_string(" (")
-            out.write_string(uint_to_str(k.files))
+            out.write_uint_ascii(k.files)
             out.write_string(" files)")
             if opts.use_color : out.write_string(ANSI_RESET)
         }
@@ -1435,7 +1459,7 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
             rows.append(root)
         }
         each rows as r {
-            out.write_string(format_size(r.bytes, opts.unit))
+            format_size_into(out, r.bytes, opts.unit)
             out.write_byte('\t')
             out.write_string(r.path)
             out.write_byte('\n')
@@ -1455,13 +1479,13 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
         each rows as r {
             out.write_string(r.path)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.bytes))
+            out.write_uint_ascii(r.bytes)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.files))
+            out.write_uint_ascii(r.files)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.dirs))
+            out.write_uint_ascii(r.dirs)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.depth))
+            out.write_uint_ascii(r.depth)
             out.write_byte('\n')
         }
         return
@@ -1476,9 +1500,9 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
         sort_nodes(rows, opts)
         out.write_string("{\"root\":{\"path\":")
         write_json_escaped(out, root.path)
-        out.write_string(",\"bytes\":"); out.write_string(uint_to_str(root.bytes))
-        out.write_string(",\"files\":"); out.write_string(uint_to_str(root.files))
-        out.write_string(",\"dirs\":"); out.write_string(uint_to_str(root.dirs))
+        out.write_string(",\"bytes\":"); out.write_uint_ascii(root.bytes)
+        out.write_string(",\"files\":"); out.write_uint_ascii(root.files)
+        out.write_string(",\"dirs\":"); out.write_uint_ascii(root.dirs)
         out.write_string("},\"entries\":[")
         let lim = (opts.has_limit && opts.limit > 0 && rows.length > opts.limit) ? opts.limit : rows.length
         let idx: uint = 0
@@ -1487,10 +1511,10 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
             if idx > 0 : out.write_byte(',')
             out.write_string("{\"path\":")
             write_json_escaped(out, r.path)
-            out.write_string(",\"bytes\":"); out.write_string(uint_to_str(r.bytes))
-            out.write_string(",\"files\":"); out.write_string(uint_to_str(r.files))
-            out.write_string(",\"dirs\":"); out.write_string(uint_to_str(r.dirs))
-            out.write_string(",\"depth\":"); out.write_string(uint_to_str(r.depth))
+            out.write_string(",\"bytes\":"); out.write_uint_ascii(r.bytes)
+            out.write_string(",\"files\":"); out.write_uint_ascii(r.files)
+            out.write_string(",\"dirs\":"); out.write_uint_ascii(r.dirs)
+            out.write_string(",\"depth\":"); out.write_uint_ascii(r.depth)
             out.write_string(",\"is_dir\":"); out.write_string(r.is_dir ? "true" : "false")
             out.write_byte('}')
             idx++
@@ -1499,10 +1523,11 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
         return
     }
 
+    let tmp = ByteBuffer.new(24)
+
     if opts.output_format == OutputFormat.tree {
-        let sz_s = format_size(root.bytes, opts.unit)
         if opts.use_color : out.write_string(ANSI_BOLD)
-        write_pad_left(out, sz_s, 10)
+        write_pad_size(out, tmp, root.bytes, opts.unit, 10)
         if opts.use_color : out.write_string(ANSI_RESET)
         out.write_byte(' ')
         if opts.use_color : out.write_string(ANSI_DIM)
@@ -1523,11 +1548,14 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
     // Default table format (dua-inspired)
     if opts.summarize {
         if opts.use_color : out.write_string(ANSI_BOLD)
-        write_pad_left(out, format_size(root.bytes, opts.unit), 10)
+        write_pad_size(out, tmp, root.bytes, opts.unit, 10)
         if opts.use_color : out.write_string(ANSI_RESET)
         if opts.show_files_col {
             out.write_string("  ")
-            write_pad_left(out, uint_to_str(root.files) + " files", 12)
+            tmp.clear()
+            tmp.write_uint_ascii(root.files)
+            tmp.write_string(" files")
+            write_pad_left(out, tmp, 12)
         }
         out.write_string("  ")
         out.write_string(root.path)
@@ -1547,17 +1575,17 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
     while i < lim {
         let r = rows[i]
         if opts.use_color : out.write_string(ANSI_BOLD)
-        write_pad_left(out, format_size(r.bytes, opts.unit), 10)
+        write_pad_size(out, tmp, r.bytes, opts.unit, 10)
         if opts.use_color : out.write_string(ANSI_RESET)
         out.write_byte(' ')
         if opts.use_color : out.write_string(ANSI_DIM)
-        write_pad_left(out, format_pct(r.bytes, root.bytes), 6)
+        write_pad_pct(out, r.bytes, root.bytes, 6)
         if opts.use_color : out.write_string(ANSI_RESET)
         out.write_byte(' ')
         write_bar(out, r.bytes, root.bytes, 16, opts.use_color)
         if opts.show_files_col {
             out.write_byte(' ')
-            write_pad_left(out, uint_to_str(r.files), 8)
+            write_pad_uint(out, r.files, 8)
         }
         out.write_byte(' ')
         if opts.use_color && r.is_dir : out.write_string(ANSI_BLUE)
@@ -1572,11 +1600,11 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
     out.write_string("----------------------------------------------------\n")
     if opts.use_color : out.write_string(ANSI_RESET)
     if opts.use_color : out.write_string(ANSI_BOLD)
-    write_pad_left(out, format_size(root.bytes, opts.unit), 10)
+    write_pad_size(out, tmp, root.bytes, opts.unit, 10)
     out.write_string("  total (")
-    out.write_string(uint_to_str(root.files))
+    out.write_uint_ascii(root.files)
     out.write_string(" files, ")
-    out.write_string(uint_to_str(root.dirs))
+    out.write_uint_ascii(root.dirs)
     out.write_string(" dirs)  ")
     out.write_string(root.path)
     if opts.use_color : out.write_string(ANSI_RESET)
@@ -1606,19 +1634,20 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
     }
 
     if opts.paths.length > 1 && opts.summarize && opts.output_format == OutputFormat.table {
+        let tmp = ByteBuffer.new(24)
         if opts.use_color : out.write_string(ANSI_DIM)
         out.write_string("----------------------------------------------------\n")
         if opts.use_color : out.write_string(ANSI_RESET)
         if opts.use_color : out.write_string(ANSI_BOLD)
-        write_pad_left(out, format_size(grand_bytes, opts.unit), 10)
+        write_pad_size(out, tmp, grand_bytes, opts.unit, 10)
         out.write_string("  total (")
-        out.write_string(uint_to_str(grand_files))
+        out.write_uint_ascii(grand_files)
         out.write_string(" files, ")
-        out.write_string(uint_to_str(grand_dirs))
+        out.write_uint_ascii(grand_dirs)
         out.write_string(" dirs)\n")
         if opts.use_color : out.write_string(ANSI_RESET)
     }
 
-    if out.length > 0 : sys_write_all(1, out.data, out.length)
+    if out.length > 0 : io.write_all(io.stdout(), out) _
     return had_err ? 1 : 0
 }

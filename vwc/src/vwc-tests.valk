@@ -3,9 +3,7 @@ test "vwc: SIMD lines, words, chars, bytes on ASCII & >128B buffers" {
         + "0123456789012345678901234567890123456789012345678901234567890123456789 "
         + "secondword third\nfourth"
     let c = WcCounts {}
-    @unsafe {
-        count_buffer_flags(s.data, s.bytes, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES | WANT_MAX_L, @ref(c))
-    }
+    count_buffer_flags(s, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES | WANT_MAX_L, &c)
     assert(c.lines == 4)
     assert(c.words == 9)
     assert(c.chars == s.bytes)
@@ -17,27 +15,21 @@ test "vwc: UTF-8 multibyte chars & Unicode whitespace" {
     // "héllo\u00A0wörld 😀\n" -> 1 line, 3 words (NBSP splits word), 14 chars (h é l l o NBSP w ö r l d ' ' 😀 \n)
     let s = "héllo\u{00A0}wörld 😀\n"
     let c = WcCounts {}
-    @unsafe {
-        count_buffer_flags(s.data, s.bytes, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, @ref(c))
-    }
+    count_buffer_flags(s, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, &c)
     assert(c.lines == 1)
     assert(c.words == 3)
     assert(c.chars == 14)
     assert(c.bytes == s.bytes)
 
     // Chars-only SIMD fast path
-    @unsafe {
-        let ls, ch = count_chars_and_lines_simd(s.data, s.bytes, true)
-        assert(ls == 1 && ch == 14)
-    }
+    let ls, ch = count_chars_and_lines_simd(s, true)
+    assert(ls == 1 && ch == 14)
 }
 
 test "vwc: tab stops in max-line-length (-L)" {
     let s = "a\tb\n\tx\n12345678\tz\n"
     let c = WcCounts {}
-    @unsafe {
-        count_buffer_flags(s.data, s.bytes, WANT_MAX_L, @ref(c))
-    }
+    count_buffer_flags(s, WANT_MAX_L, &c)
     // "a\tb" -> 8+1=9; "\tx" -> 8+1=9; "12345678\tz" -> 16+1=17
     assert(c.max_line == 17)
 }
@@ -47,19 +39,18 @@ test "vwc: chunk boundary associativity for parallel word counting" {
         + "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen\n"
     let whole = WcCounts {}
     let part = WcCounts {}
-    @unsafe {
-        count_buffer_flags(s.data, s.bytes, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, @ref(whole))
-        // Split right in the middle of a word!
-        let mid: uint = 13
-        let c1 = WcCounts {}
-        let c2 = WcCounts { prev_ws: is_ascii_ws(@ptrv(s.data, u8, mid - 1)) ? 1 : 0 }
-        count_buffer_flags(s.data, mid, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, @ref(c1))
-        count_buffer_flags(s.data.@offset(mid), s.bytes - mid, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, @ref(c2))
-        part.lines = c1.lines + c2.lines
-        part.words = c1.words + c2.words
-        part.chars = c1.chars + c2.chars
-        part.bytes = c1.bytes + c2.bytes
-    }
+    count_buffer_flags(s, WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, &whole)
+    // Split right in the middle of a word!
+    let mid: uint = 13
+    let v: local &[u8] = s
+    let c1 = WcCounts {}
+    let c2 = WcCounts { prev_ws: is_ascii_ws(v[mid - 1]) ? 1 : 0 }
+    count_buffer_flags(v.view(0, mid), WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, &c1)
+    count_buffer_flags(v.view(mid, v.length - mid), WANT_LINES | WANT_WORDS | WANT_CHARS | WANT_BYTES, &c2)
+    part.lines = c1.lines + c2.lines
+    part.words = c1.words + c2.words
+    part.chars = c1.chars + c2.chars
+    part.bytes = c1.bytes + c2.bytes
     assert(part.lines == whole.lines)
     assert(part.words == whole.words)
     assert(part.chars == whole.chars)

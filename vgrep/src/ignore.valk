@@ -1,7 +1,6 @@
-@unsafe
-
 use valk.core
 use valk.fs
+use valk.io
 use valk.mem
 
 // ============================================================================
@@ -164,27 +163,28 @@ class IgnoreNode {
         }
     }
 
-    + fn add_bytes(data: ptr, len: uint, tier: u8) {
-        this.add_bytes_with_prefix(data, len, tier, "")
+    + fn add_bytes(data: local &[u8], tier: u8) {
+        this.add_bytes_with_prefix(data, tier, "")
     }
 
-    + fn add_bytes_with_prefix(data: ptr, len: uint, tier: u8, ancestor_prefix: String) {
+    + fn add_bytes_with_prefix(data: local &[u8], tier: u8, ancestor_prefix: String) {
+        let len = data.length
         let pos: uint = 0
         // Strip UTF-8 BOM if present
-        if len >= 3 && @ptrv(data, u8, 0) == 0xEF && @ptrv(data, u8, 1) == 0xBB && @ptrv(data, u8, 2) == 0xBF {
+        if len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
             pos = 3
         }
         while pos < len {
-            let nl = simd_find_byte(data, pos, len, '\n')
+            let nl = pos + (mem.find_char(data.view(pos, len - pos), '\n') ! (len - pos))
             let end = nl
-            if end > pos && @ptrv(data, u8, end - 1) == '\r' : end--
+            if end > pos && data[end - 1] == '\r' : end--
             // Trim trailing unescaped spaces
-            while end > pos && @ptrv(data, u8, end - 1) == ' ' {
-                if end >= pos + 2 && @ptrv(data, u8, end - 2) == '\\' : break
+            while end > pos && data[end - 1] == ' ' {
+                if end >= pos + 2 && data[end - 2] == '\\' : break
                 end--
             }
-            if end > pos && @ptrv(data, u8, pos) != '#' {
-                let line = String.copy_from_ptr(data.@offset(pos), end - pos)
+            if end > pos && data[pos] != '#' {
+                let line = data.view(pos, end - pos).to_string()
                 this.add_rule_line(line, tier, ancestor_prefix)
             }
             pos = nl < len ? nl + 1 : len
@@ -193,7 +193,7 @@ class IgnoreNode {
 
     + fn add_file(path: String, tier: u8) {
         let content = fs.read(path) ! return
-        if content.bytes > 0 : this.add_bytes(content.data, content.bytes, tier)
+        if content.bytes > 0 : this.add_bytes(content, tier)
     }
 
     fn add_rule_line(raw: String, tier: u8, ancestor_prefix: String) {
@@ -257,7 +257,7 @@ class IgnoreNode {
                 let as_ = ancestor_prefix.index_of_byte('/') ! ancestor_prefix.bytes
                 let pseg = s.range(0, ps)
                 let aseg = ancestor_prefix.range(0, as_)
-                if !glob_match_bytes(pseg.data, pseg.bytes, aseg.data, aseg.bytes, false, false) : return
+                if !glob_match_bytes(pseg, aseg, false, false) : return
                 // If ancestor_prefix has more segments, try stripping matching segments one by one
                 let p_off: uint = ps < s.bytes ? ps + 1 : s.bytes
                 let a_off: uint = as_ < ancestor_prefix.bytes ? as_ + 1 : ancestor_prefix.bytes
@@ -269,7 +269,7 @@ class IgnoreNode {
                     let na = rest_a.index_of_byte('/') ! rest_a.bytes
                     let ps2 = rest_p.range(0, ns)
                     let as2 = rest_a.range(0, na)
-                    if !glob_match_bytes(ps2.data, ps2.bytes, as2.data, as2.bytes, false, false) : return
+                    if !glob_match_bytes(ps2, as2, false, false) : return
                     p_off += ns < rest_p.bytes ? ns + 1 : rest_p.bytes
                     a_off += na < rest_a.bytes ? na + 1 : rest_a.bytes
                 }
@@ -302,12 +302,12 @@ class IgnoreNode {
         if !anchored && !has_slash {
             if !has_wild {
                 kind = RuleKind.exact_leaf
-                h = fnv1a_bytes(pat.data, pat.bytes)
+                h = fnv1a_bytes(pat)
                 this.exact_bloom.insert(h)
             } else if pat.bytes >= 3 && pat.get(0) == '*' && pat.get(1) == '.' && !has_glob_meta_from(pat, 2) {
                 kind = RuleKind.ext_leaf
                 pat = pat.range(1, pat.bytes - 1) // ".ext"
-                h = fnv1a_bytes(pat.data, pat.bytes)
+                h = fnv1a_bytes(pat)
                 this.ext_bloom.insert(h)
             } else if pat.bytes >= 2 && pat.get(0) == '*' && !has_glob_meta_from(pat, 1) {
                 kind = RuleKind.suffix_leaf
@@ -353,12 +353,13 @@ class IgnoreNode {
         // `.kilo/setup-script.sh`, `!examples/bench/json/Cargo.lock`, `/examples/bench/*/target/`)
         // can ONLY match entries with that exact basename -> guard with 256-bit leaf Bloom filter!
         if !single_seg && (kind == RuleKind.path_lit || kind == RuleKind.glob_path) && has_slash {
-            let last_sl = find_last_slash(pat.data, pat.bytes)
+            let pat_v: local &[u8] = pat
+            let last_sl = find_last_slash(pat_v)
             if last_sl + 1 < pat.bytes {
                 let seg_start = last_sl + 1
                 if !has_glob_meta_from(pat, seg_start) {
                     leaf_len = pat.bytes - seg_start
-                    h = fnv1a_bytes(pat.data.@offset(seg_start), leaf_len)
+                    h = fnv1a_bytes(pat_v.view(seg_start, leaf_len))
                     this.path_leaf_bloom.insert(h)
                     is_path_leaf = true
                 }
@@ -397,41 +398,40 @@ class IgnoreNode {
 
     // Evaluate whether `leaf` (at full relative path `rel`) is ignored.
     // Returns: 0 = undecided, 1 = ignored, 2 = explicitly whitelisted (!)
-    + fn check(rel_ptr: ptr, rel_len: uint, leaf_ptr: ptr, leaf_len: uint, is_dir: bool) u8 {
+    + fn check(rel: local &[u8], leaf: local &[u8], is_dir: bool) u8 {
         if !this.has_rules && !isset(this.parent) : return 0
-        let parent_len: uint = rel_len > leaf_len ? (rel_len - leaf_len - 1) : 0
-        return this.check_impl(rel_ptr, parent_len, rel_ptr, rel_len, true, leaf_ptr, leaf_len, is_dir, null)
+        let parent_len: uint = rel.length > leaf.length ? (rel.length - leaf.length - 1) : 0
+        return this.check_impl(rel.view(0, parent_len), rel, true, leaf, is_dir, null)
     }
 
     // Lazy version for directory walkers: only builds `rel_buf` when a path rule actually matches its Bloom filter!
-    + fn check_lazy(parent_rel_ptr: ptr, parent_rel_len: uint, leaf_ptr: ptr, leaf_len: uint, is_dir: bool, rel_buf: ByteBuffer) u8 {
+    + fn check_lazy(parent_rel: local &[u8], leaf: local &[u8], is_dir: bool, rel_buf: ByteBuffer) u8 {
         if !this.has_rules && !isset(this.parent) : return 0
-        return this.check_impl(parent_rel_ptr, parent_rel_len, null.@cast(ptr), 0, false, leaf_ptr, leaf_len, is_dir, rel_buf)
+        let empty: local &[u8] = ""
+        return this.check_impl(parent_rel, empty, false, leaf, is_dir, rel_buf)
     }
 
     fn check_impl(
-        parent_rel_ptr: ptr,
-        parent_rel_len: uint,
-        pre_rel_ptr: ptr,
-        pre_rel_len: uint,
+        parent_rel: local &[u8],
+        pre_rel: local &[u8],
         has_rel_init: bool,
-        leaf_ptr: ptr,
-        leaf_len: uint,
+        leaf: local &[u8],
         is_dir: bool,
         rel_buf: ?ByteBuffer
     ) u8 {
-        let leaf_h = fnv1a_bytes(leaf_ptr, leaf_len)
+        let leaf_len = leaf.length
+        let parent_rel_len = parent_rel.length
+        let leaf_h = fnv1a_bytes(leaf)
         let lb0, lb1, lb2, lb3 = bloom256_masks(leaf_h)
 
-        let ext_off = find_last_dot(leaf_ptr, leaf_len)
+        let ext_off = find_last_dot(leaf)
         let has_ext = ext_off < leaf_len && ext_off > 0
-        let ext_len = has_ext ? leaf_len - ext_off : 0
-        let ext_h: u64 = has_ext ? fnv1a_bytes(leaf_ptr.@offset(ext_off), ext_len) : 0
+        let ext = has_ext ? leaf.view(ext_off, leaf_len - ext_off) : leaf.view(0, 0)
+        let ext_h: u64 = has_ext ? fnv1a_bytes(ext) : 0
         let eb0, eb1, eb2, eb3 = has_ext ? bloom256_masks(ext_h) : (0.to(u64), 0.to(u64), 0.to(u64), 0.to(u64))
 
         let has_rel = has_rel_init
-        let rel_ptr = pre_rel_ptr
-        let rel_len = pre_rel_len
+        let use_buf_rel = false
 
         let best_score: uint = 0
         let best_verdict: u8 = 0
@@ -450,7 +450,7 @@ class IgnoreNode {
                         if r.dir_only && !is_dir : continue
                         let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
                         if score <= best_score : continue
-                        if r.hash == leaf_h && r.pattern.bytes == leaf_len && mem.equals_bytes(r.pattern.data, leaf_ptr, leaf_len) {
+                        if r.hash == leaf_h && mem.equals(r.pattern, leaf) {
                             best_score = score
                             best_verdict = r.negated ? 2 : 1
                         }
@@ -467,15 +467,14 @@ class IgnoreNode {
                         if r.dir_only && !is_dir : continue
                         let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
                         if score <= best_score : continue
-                        if r.hash == ext_h && r.pattern.bytes == ext_len && mem.equals_bytes(r.pattern.data, leaf_ptr.@offset(ext_off), ext_len) {
+                        if r.hash == ext_h && mem.equals(r.pattern, ext) {
                             best_score = score
                             best_verdict = r.negated ? 2 : 1
                         }
                     }
                 }
 
-                // 3. Leaf-anchored path rules (`**/.claude/foo`, `.kilo/bar`, `a/b/Cargo.lock`, `a/*/target/`)
-                // Rejected in 2 instructions for 99.9% of entries via 256-bit leaf Bloom filter!
+                // 3. Leaf-anchored path rules
                 if cur.path_leaf_rules.length > 0 && cur.path_leaf_bloom.test_bits(lb0, lb1, lb2, lb3) {
                     let rules = cur.path_leaf_rules
                     let i = rules.length
@@ -491,25 +490,21 @@ class IgnoreNode {
                             if isset(rb) {
                                 rb.clear()
                                 if parent_rel_len > 0 {
-                                    write_raw_bytes(rb, parent_rel_ptr, parent_rel_len)
+                                    rb.write(parent_rel)
                                     rb.write_byte('/')
                                 }
-                                write_raw_bytes(rb, leaf_ptr, leaf_len)
-                                rel_ptr = rb.data
-                                rel_len = rb.length
-                            } else {
-                                rel_ptr = leaf_ptr
-                                rel_len = leaf_len
+                                rb.write(leaf)
+                                use_buf_rel = true
                             }
                             has_rel = true
                         }
+                        let cur_rel: local &[u8] = use_buf_rel ? (isset(rel_buf) ? rel_buf : leaf) : (has_rel_init ? pre_rel : leaf)
                         let sub_off = cur.base_rel_len
-                        if sub_off > 0 && sub_off < rel_len && @ptrv(rel_ptr, u8, sub_off) == '/' : sub_off++
-                        let sub_ptr = rel_ptr.@offset(sub_off <= rel_len ? sub_off : rel_len)
-                        let sub_len = sub_off <= rel_len ? rel_len - sub_off : 0
+                        if sub_off > 0 && sub_off < cur_rel.length && cur_rel[sub_off] == '/' : sub_off++
+                        let sub = sub_off <= cur_rel.length ? cur_rel.view(sub_off, cur_rel.length - sub_off) : cur_rel.view(cur_rel.length, 0)
                         let hit = r.kind == RuleKind.path_lit
-                            ? (sub_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, sub_ptr, sub_len))
-                            : glob_match_bytes(r.pattern.data, r.pattern.bytes, sub_ptr, sub_len, false, true)
+                            ? mem.equals(r.pattern, sub)
+                            : glob_match_bytes(r.pattern, sub, false, true)
                         if hit {
                             best_score = score
                             best_verdict = r.negated ? 2 : 1
@@ -521,7 +516,7 @@ class IgnoreNode {
                 if cur.has_general {
                     let sub_is_nested = parent_rel_len > cur.base_rel_len
 
-                    // 4a. Root-only single-segment rules (skipped completely for all nested entries!)
+                    // 4a. Root-only single-segment rules
                     if !sub_is_nested && cur.root_rules.length > 0 {
                         let rules = cur.root_rules
                         let i = rules.length
@@ -531,10 +526,9 @@ class IgnoreNode {
                             if r.dir_only && !is_dir : continue
                             let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
                             if score <= best_score : continue
-                            // At !sub_is_nested, sub == leaf directly!
                             let hit = r.kind == RuleKind.path_lit
-                                ? (leaf_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, leaf_ptr, leaf_len))
-                                : glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, false, true)
+                                ? mem.equals(r.pattern, leaf)
+                                : glob_match_bytes(r.pattern, leaf, false, true)
                             if hit {
                                 best_score = score
                                 best_verdict = r.negated ? 2 : 1
@@ -542,7 +536,7 @@ class IgnoreNode {
                         }
                     }
 
-                    // 4b. Dir-only nested general rules (skipped completely for all regular files!)
+                    // 4b. Dir-only nested general rules
                     if is_dir && cur.general_dir_rules.length > 0 {
                         let rules = cur.general_dir_rules
                         let i = rules.length
@@ -559,27 +553,23 @@ class IgnoreNode {
                                     if isset(rb) {
                                         rb.clear()
                                         if parent_rel_len > 0 {
-                                            write_raw_bytes(rb, parent_rel_ptr, parent_rel_len)
+                                            rb.write(parent_rel)
                                             rb.write_byte('/')
                                         }
-                                        write_raw_bytes(rb, leaf_ptr, leaf_len)
-                                        rel_ptr = rb.data
-                                        rel_len = rb.length
-                                    } else {
-                                        rel_ptr = leaf_ptr
-                                        rel_len = leaf_len
+                                        rb.write(leaf)
+                                        use_buf_rel = true
                                     }
                                     has_rel = true
                                 }
+                                let cur_rel: local &[u8] = use_buf_rel ? (isset(rel_buf) ? rel_buf : leaf) : (has_rel_init ? pre_rel : leaf)
                                 let sub_off = cur.base_rel_len
-                                if sub_off > 0 && sub_off < rel_len && @ptrv(rel_ptr, u8, sub_off) == '/' : sub_off++
-                                let sub_ptr = rel_ptr.@offset(sub_off <= rel_len ? sub_off : rel_len)
-                                let sub_len = sub_off <= rel_len ? rel_len - sub_off : 0
+                                if sub_off > 0 && sub_off < cur_rel.length && cur_rel[sub_off] == '/' : sub_off++
+                                let sub = sub_off <= cur_rel.length ? cur_rel.view(sub_off, cur_rel.length - sub_off) : cur_rel.view(cur_rel.length, 0)
                                 hit = k == RuleKind.path_lit
-                                    ? (sub_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, sub_ptr, sub_len))
-                                    : glob_match_bytes(r.pattern.data, r.pattern.bytes, sub_ptr, sub_len, false, true)
+                                    ? mem.equals(r.pattern, sub)
+                                    : glob_match_bytes(r.pattern, sub, false, true)
                             } else {
-                                hit = match_leaf_general_rule(r, leaf_ptr, leaf_len)
+                                hit = match_leaf_general_rule(r, leaf)
                             }
                             if hit {
                                 best_score = score
@@ -605,27 +595,23 @@ class IgnoreNode {
                                     if isset(rb) {
                                         rb.clear()
                                         if parent_rel_len > 0 {
-                                            write_raw_bytes(rb, parent_rel_ptr, parent_rel_len)
+                                            rb.write(parent_rel)
                                             rb.write_byte('/')
                                         }
-                                        write_raw_bytes(rb, leaf_ptr, leaf_len)
-                                        rel_ptr = rb.data
-                                        rel_len = rb.length
-                                    } else {
-                                        rel_ptr = leaf_ptr
-                                        rel_len = leaf_len
+                                        rb.write(leaf)
+                                        use_buf_rel = true
                                     }
                                     has_rel = true
                                 }
+                                let cur_rel: local &[u8] = use_buf_rel ? (isset(rel_buf) ? rel_buf : leaf) : (has_rel_init ? pre_rel : leaf)
                                 let sub_off = cur.base_rel_len
-                                if sub_off > 0 && sub_off < rel_len && @ptrv(rel_ptr, u8, sub_off) == '/' : sub_off++
-                                let sub_ptr = rel_ptr.@offset(sub_off <= rel_len ? sub_off : rel_len)
-                                let sub_len = sub_off <= rel_len ? rel_len - sub_off : 0
+                                if sub_off > 0 && sub_off < cur_rel.length && cur_rel[sub_off] == '/' : sub_off++
+                                let sub = sub_off <= cur_rel.length ? cur_rel.view(sub_off, cur_rel.length - sub_off) : cur_rel.view(cur_rel.length, 0)
                                 hit = k == RuleKind.path_lit
-                                    ? (sub_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, sub_ptr, sub_len))
-                                    : glob_match_bytes(r.pattern.data, r.pattern.bytes, sub_ptr, sub_len, false, true)
+                                    ? mem.equals(r.pattern, sub)
+                                    : glob_match_bytes(r.pattern, sub, false, true)
                             } else {
-                                hit = match_leaf_general_rule(r, leaf_ptr, leaf_len)
+                                hit = match_leaf_general_rule(r, leaf)
                             }
                             if hit {
                                 best_score = score
@@ -643,56 +629,59 @@ class IgnoreNode {
     }
 }
 
-fn match_leaf_general_rule(r: IgnoreRule, leaf_ptr: ptr, leaf_len: uint) bool $inline {
+fn match_leaf_general_rule(r: IgnoreRule, leaf: local &[u8]) bool $inline {
+    let leaf_len = leaf.length
     let k = r.kind
     if k == RuleKind.suffix_leaf {
         let pl = r.pattern.bytes
-        return leaf_len >= pl && @ptrv(leaf_ptr, u8, leaf_len - 1) == @ptrv(r.pattern.data, u8, pl - 1) && mem.equals_bytes(r.pattern.data, leaf_ptr.@offset(leaf_len - pl), pl)
+        return leaf_len >= pl && leaf[leaf_len - 1] == r.pattern.get(pl - 1) && mem.equals(r.pattern, leaf.view(leaf_len - pl, pl))
     }
     if k == RuleKind.prefix_leaf {
         let pl = r.pattern.bytes
-        return leaf_len >= pl && @ptrv(leaf_ptr, u8, 0) == @ptrv(r.pattern.data, u8, 0) && mem.equals_bytes(r.pattern.data, leaf_ptr, pl)
+        return leaf_len >= pl && leaf[0] == r.pattern.get(0) && mem.equals(r.pattern, leaf.view(0, pl))
     }
     if k == RuleKind.contains_leaf {
         let pl = r.pattern.bytes
-        return leaf_len >= pl && find_sub_bytes(leaf_ptr, leaf_len, r.pattern.data, pl)
+        return leaf_len >= pl && find_sub_bytes(leaf, r.pattern)
     }
-    if r.has_req_last && (leaf_len == 0 || @ptrv(leaf_ptr, u8, leaf_len - 1) != r.req_last) : return false
-    if r.has_req_first && (leaf_len == 0 || @ptrv(leaf_ptr, u8, 0) != r.req_first) : return false
-    return glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, false, false)
+    if r.has_req_last && (leaf_len == 0 || leaf[leaf_len - 1] != r.req_last) : return false
+    if r.has_req_first && (leaf_len == 0 || leaf[0] != r.req_first) : return false
+    return glob_match_bytes(r.pattern, leaf, false, false)
 }
 
-fn find_last_dot(p: ptr, len: uint) uint $inline {
-    let i = len
+fn find_last_dot(data: local &[u8]) uint $inline {
+    let i = data.length
     while i > 0 {
         i--
-        if @ptrv(p, u8, i) == '.' : return i
+        if data[i] == '.' : return i
     }
-    return len
+    return data.length
 }
 
-fn find_last_slash(p: ptr, len: uint) uint $inline {
-    let i = len
+fn find_last_slash(data: local &[u8]) uint $inline {
+    let i = data.length
     while i > 0 {
         i--
-        if @ptrv(p, u8, i) == '/' : return i
+        if data[i] == '/' : return i
     }
-    return len
+    return data.length
 }
 
-fn find_sub_bytes(hay: ptr, hlen: uint, needle: ptr, nlen: uint) bool $inline {
+fn find_sub_bytes(hay: local &[u8], needle: local &[u8]) bool $inline {
+    let nlen = needle.length
+    let hlen = hay.length
     if nlen == 0 : return true
     if nlen > hlen : return false
-    let b0 = @ptrv(needle, u8, 0)
+    let b0 = needle[0]
     let limit = hlen - nlen + 1
     if hlen < 64 {
-        let b1: u8 = nlen >= 2 ? @ptrv(needle, u8, 1) : 0
+        let b1: u8 = nlen >= 2 ? needle[1] : 0
         let pos: uint = 0
         while pos < limit {
-            if @ptrv(hay, u8, pos) == b0 {
+            if hay[pos] == b0 {
                 if nlen == 1 : return true
-                if @ptrv(hay, u8, pos + 1) == b1 {
-                    if nlen == 2 || mem.equals_bytes(hay.@offset(pos), needle, nlen) : return true
+                if hay[pos + 1] == b1 {
+                    if nlen == 2 || mem.equals(hay.view(pos, nlen), needle) : return true
                 }
             }
             pos++
@@ -701,19 +690,19 @@ fn find_sub_bytes(hay: ptr, hlen: uint, needle: ptr, nlen: uint) bool $inline {
     }
     let pos: uint = 0
     while pos < limit {
-        let at = simd_find_byte(hay, pos, limit, b0)
-        if at >= limit : return false
-        if mem.equals_bytes(hay.@offset(at), needle, nlen) : return true
+        let off = mem.find_char(hay.view(pos, limit - pos), b0) ! return false
+        let at = pos + off
+        if mem.equals(hay.view(at, nlen), needle) : return true
         pos = at + 1
     }
     return false
 }
 
-fn fnv1a_bytes(p: ptr, len: uint) u64 $inline {
+fn fnv1a_bytes(data: local &[u8]) u64 $inline {
     let h: u64 = 14695981039346656037
     let i: uint = 0
-    while i < len {
-        h = (h ^ @ptrv(p, u8, i).to(u64)) * 1099511628211
+    while i < data.length {
+        h = (h ^ data[i].to(u64)) * 1099511628211
         i++
     }
     return h
@@ -741,7 +730,9 @@ fn has_glob_meta_range(s: String, from: uint, to: uint) bool {
 // Forward-only linear-time glob matcher (no exponential backtracking)
 // Supports `*` (within segment when slash_aware), `**` (cross-segment), `?`, `[...]`
 // ============================================================================
-+ fn glob_match_bytes(pat: ptr, plen: uint, text: ptr, tlen: uint, ic: bool, slash_aware: bool) bool {
++ fn glob_match_bytes(pat: local &[u8], text: local &[u8], ic: bool, slash_aware: bool) bool {
+    let plen = pat.length
+    let tlen = text.length
     let pi: uint = 0
     let ti: uint = 0
     let star_pi: uint = uint.$max
@@ -750,19 +741,18 @@ fn has_glob_meta_range(s: String, from: uint, to: uint) bool {
 
     while ti < tlen {
         if pi < plen {
-            let pc = @ptrv(pat, u8, pi)
+            let pc = pat[pi]
             if pc == '*' {
                 let cross = !slash_aware
-                while pi < plen && @ptrv(pat, u8, pi) == '*' {
+                while pi < plen && pat[pi] == '*' {
                     pi++
-                    if pi < plen && @ptrv(pat, u8, pi) == '*' : cross = true
+                    if pi < plen && pat[pi] == '*' : cross = true
                 }
-                if pi >= 2 && @ptrv(pat, u8, pi - 1) == '*' && @ptrv(pat, u8, pi - 2) == '*' : cross = true
+                if pi >= 2 && pat[pi - 1] == '*' && pat[pi - 2] == '*' : cross = true
                 // Handle `**/` matching zero directories
-                if cross && pi < plen && @ptrv(pat, u8, pi) == '/' {
-                    // Try skipping `**/` at current position (if at start or after `/`)
-                    if ti == 0 || @ptrv(text, u8, ti - 1) == '/' {
-                        if glob_match_bytes(pat.@offset(pi + 1), plen - pi - 1, text.@offset(ti), tlen - ti, ic, slash_aware) {
+                if cross && pi < plen && pat[pi] == '/' {
+                    if ti == 0 || text[ti - 1] == '/' {
+                        if glob_match_bytes(pat.view(pi + 1, plen - pi - 1), text.view(ti, tlen - ti), ic, slash_aware) {
                             return true
                         }
                     }
@@ -772,14 +762,14 @@ fn has_glob_meta_range(s: String, from: uint, to: uint) bool {
                 star_cross = cross
                 continue
             }
-            let tc = @ptrv(text, u8, ti)
+            let tc = text[ti]
             if pc == '?' && (!slash_aware || tc != '/') {
                 pi++
                 ti++
                 continue
             }
             if pc == '[' {
-                let matched, next_pi = match_char_class(pat, plen, pi + 1, tc, ic)
+                let matched, next_pi = match_char_class(pat, pi + 1, tc, ic)
                 if matched && (!slash_aware || tc != '/') {
                     pi = next_pi
                     ti++
@@ -789,7 +779,7 @@ fn has_glob_meta_range(s: String, from: uint, to: uint) bool {
                 let lit_pc = pc
                 let adv_pi = pi + 1
                 if pc == '\\' && pi + 1 < plen {
-                    lit_pc = @ptrv(pat, u8, pi + 1)
+                    lit_pc = pat[pi + 1]
                     adv_pi = pi + 2
                 }
                 let eq = ic ? (ascii_lower_byte(lit_pc) == ascii_lower_byte(tc)) : (lit_pc == tc)
@@ -802,7 +792,7 @@ fn has_glob_meta_range(s: String, from: uint, to: uint) bool {
         }
 
         if star_pi != uint.$max {
-            if !star_cross && @ptrv(text, u8, star_ti) == '/' : return false
+            if !star_cross && text[star_ti] == '/' : return false
             star_ti++
             ti = star_ti
             pi = star_pi
@@ -811,28 +801,29 @@ fn has_glob_meta_range(s: String, from: uint, to: uint) bool {
         return false
     }
 
-    while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+    while pi < plen && pat[pi] == '*' : pi++
     return pi == plen
 }
 
-fn match_char_class(pat: ptr, plen: uint, start: uint, tc: u8, ic: bool) (bool, uint) {
+fn match_char_class(pat: local &[u8], start: uint, tc: u8, ic: bool) (bool, uint) {
+    let plen = pat.length
     let i = start
     if i >= plen : return (false, start)
     let neg = false
-    let c0 = @ptrv(pat, u8, i)
+    let c0 = pat[i]
     if c0 == '!' || c0 == '^' { neg = true; i++ }
     let t = ic ? ascii_lower_byte(tc) : tc
     let matched = false
     let first = true
     while i < plen {
-        let c = @ptrv(pat, u8, i)
+        let c = pat[i]
         if c == ']' && !first {
             return (neg ? !matched : matched, i + 1)
         }
         first = false
-        if i + 2 < plen && @ptrv(pat, u8, i + 1) == '-' && @ptrv(pat, u8, i + 2) != ']' {
+        if i + 2 < plen && pat[i + 1] == '-' && pat[i + 2] != ']' {
             let lo = ic ? ascii_lower_byte(c) : c
-            let hi = ic ? ascii_lower_byte(@ptrv(pat, u8, i + 2)) : @ptrv(pat, u8, i + 2)
+            let hi = ic ? ascii_lower_byte(pat[i + 2]) : pat[i + 2]
             if t >= lo && t <= hi : matched = true
             i += 3
         } else {
@@ -913,19 +904,18 @@ class FileFilter {
     }
 
     // Check if a directory can be skipped (only negative globs prune directories)
-    + fn dir_excluded(rel_ptr: ptr, rel_len: uint, leaf_ptr: ptr, leaf_len: uint) bool {
+    + fn dir_excluded(rel: local &[u8], leaf: local &[u8]) bool {
         if !this.active || this.glob_rules.length == 0 : return false
         let excluded = false
         each this.glob_rules as r {
             let hit = false
             if r.is_literal {
-                let p = r.has_slash ? rel_ptr : leaf_ptr
-                let l = r.has_slash ? rel_len : leaf_len
-                hit = l == r.pattern.bytes && mem.equals_bytes(r.pattern.data, p, l)
+                let target = r.has_slash ? rel : leaf
+                hit = mem.equals(r.pattern, target)
             } else {
                 hit = r.has_slash
-                    ? glob_match_bytes(r.pattern.data, r.pattern.bytes, rel_ptr, rel_len, r.ic, true)
-                    : glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, r.ic, false)
+                    ? glob_match_bytes(r.pattern, rel, r.ic, true)
+                    : glob_match_bytes(r.pattern, leaf, r.ic, false)
             }
             if hit : excluded = r.negated
         }
@@ -933,7 +923,7 @@ class FileFilter {
     }
 
     // Check if a file should be searched
-    + fn file_allowed(rel_ptr: ptr, rel_len: uint, leaf_ptr: ptr, leaf_len: uint) bool {
+    + fn file_allowed(rel: local &[u8], leaf: local &[u8]) bool {
         if !this.active : return true
 
         // Check -g / --iglob (last matching rule wins, matching rg)
@@ -942,13 +932,12 @@ class FileFilter {
             each this.glob_rules as r {
                 let hit = false
                 if r.is_literal {
-                    let p = r.has_slash ? rel_ptr : leaf_ptr
-                    let l = r.has_slash ? rel_len : leaf_len
-                    hit = l == r.pattern.bytes && mem.equals_bytes(r.pattern.data, p, l)
+                    let target = r.has_slash ? rel : leaf
+                    hit = mem.equals(r.pattern, target)
                 } else {
                     hit = r.has_slash
-                        ? glob_match_bytes(r.pattern.data, r.pattern.bytes, rel_ptr, rel_len, r.ic, true)
-                        : glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, r.ic, false)
+                        ? glob_match_bytes(r.pattern, rel, r.ic, true)
+                        : glob_match_bytes(r.pattern, leaf, r.ic, false)
                 }
                 if hit : allowed = !r.negated
             }
@@ -959,7 +948,7 @@ class FileFilter {
         if this.type_inc_globs.length > 0 {
             let matched = false
             each this.type_inc_globs as g {
-                if glob_match_bytes(g.data, g.bytes, leaf_ptr, leaf_len, false, false) {
+                if glob_match_bytes(g, leaf, false, false) {
                     matched = true
                     break
                 }
@@ -970,7 +959,7 @@ class FileFilter {
         // Check -T (must not match any)
         if this.type_exc_globs.length > 0 {
             each this.type_exc_globs as g {
-                if glob_match_bytes(g.data, g.bytes, leaf_ptr, leaf_len, false, false) {
+                if glob_match_bytes(g, leaf, false, false) {
                     return false
                 }
             }
@@ -1032,7 +1021,7 @@ fn type_globs_for(name: String) Array[String] {
         "xml: *.xml, *.xsd, *.xsl\n" +
         "yaml: *.yaml, *.yml\n" +
         "zig: *.zig\n"
-    sys_write_all(1, text.data, text.bytes)
+    io.write_all(io.stdout(), text) _
 }
 
 // Pre-read raw text of root/ancestor ignore files once on main thread so
@@ -1144,14 +1133,8 @@ fn ancestor_rel_prefix(ancestor_dir: String, target_abs: String) String {
     while i < dump.contents.length {
         let c = dump.contents[i]
         let p = i < dump.prefixes.length ? dump.prefixes[i] : ""
-        if c.bytes > 0 : node.add_bytes_with_prefix(c.data, c.bytes, dump.tiers[i], p)
+        if c.bytes > 0 : node.add_bytes_with_prefix(c, dump.tiers[i], p)
         i++
     }
     return node
-}
-
-// Discover git repo root & load ancestor .gitignore / .git/info/exclude / global gitignore
-+ fn load_root_ignore(root_dir: String, opts: imut CliOptions) (IgnoreNode, bool) {
-    let dump = collect_root_ignore_dump(root_dir, opts)
-    return (ignore_node_from_dump(dump), dump.in_repo)
 }

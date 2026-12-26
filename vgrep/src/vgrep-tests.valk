@@ -42,87 +42,60 @@ test "SIMD: carry-propagating line counting for 1-byte target" {
 }
 
 test "Ignore: tiered rules, bloom filter, and negation" {
-    @unsafe {
-        let root = IgnoreNode.empty()
-        let gi = "/*\n!/*/\n!/*.*\n/debug/\n*.o\nCargo.lock\n!examples/Cargo.lock\n**/.claude/settings.local.json\n/examples/bench/*/target/\n*.i*86\n*.mod*\n"
-        root.add_bytes(gi.data, gi.bytes, TIER_GITIGNORE)
-        let rb = ByteBuffer.new(64)
+    let root = IgnoreNode.empty()
+    let gi = "/*\n!/*/\n!/*.*\n/debug/\n*.o\nCargo.lock\n!examples/Cargo.lock\n**/.claude/settings.local.json\n/examples/bench/*/target/\n*.i*86\n*.mod*\n"
+    root.add_bytes(gi, TIER_GITIGNORE)
+    let rb = ByteBuffer.new(64)
 
-        let f1 = "valk"
-        assert(root.check(f1.data, f1.bytes, f1.data, f1.bytes, false) == 1)
-        let d1 = "src"
-        assert(root.check(d1.data, d1.bytes, d1.data, d1.bytes, true) == 2)
-        let f2 = "valk.json"
-        assert(root.check(f2.data, f2.bytes, f2.data, f2.bytes, false) == 2)
-        let d2 = "debug"
-        assert(root.check(d2.data, d2.bytes, d2.data, d2.bytes, true) == 1)
-        let f3 = "src/main.o"
-        let l3 = "main.o"
-        assert(root.check(f3.data, f3.bytes, l3.data, l3.bytes, false) == 1)
-        let f4 = "examples/Cargo.lock"
-        let l4 = "Cargo.lock"
-        assert(root.check(f4.data, f4.bytes, l4.data, l4.bytes, false) == 2)
-        assert(root.check_lazy("examples".data, 8, l4.data, l4.bytes, false, rb) == 2)
-        let cl_leaf = "settings.local.json"
-        assert(root.check_lazy("a/b/.claude".data, 11, cl_leaf.data, cl_leaf.bytes, false, rb) == 1)
-        assert(root.check_lazy("a/b/other".data, 9, cl_leaf.data, cl_leaf.bytes, false, rb) == 0)
-        let tgt = "target"
-        assert(root.check_lazy("examples/bench/json".data, 19, tgt.data, tgt.bytes, true, rb) == 1)
-        assert(root.check_lazy("examples/bench/json".data, 19, tgt.data, tgt.bytes, false, rb) == 0)
-        let i86 = "foo.i386"
-        assert(root.check_lazy("src".data, 3, i86.data, i86.bytes, false, rb) == 1)
-        let modf = "foo.mod.c"
-        assert(root.check_lazy("src".data, 3, modf.data, modf.bytes, false, rb) == 1)
-        let okf = "main.valk"
-        assert(root.check_lazy("src".data, 3, okf.data, okf.bytes, false, rb) == 0)
-    }
+    assert(root.check("valk", "valk", false) == 1)
+    assert(root.check("src", "src", true) == 2)
+    assert(root.check("valk.json", "valk.json", false) == 2)
+    assert(root.check("debug", "debug", true) == 1)
+    assert(root.check("src/main.o", "main.o", false) == 1)
+    assert(root.check("examples/Cargo.lock", "Cargo.lock", false) == 2)
+    assert(root.check_lazy("examples", "Cargo.lock", false, rb) == 2)
+    assert(root.check_lazy("a/b/.claude", "settings.local.json", false, rb) == 1)
+    assert(root.check_lazy("a/b/other", "settings.local.json", false, rb) == 0)
+    assert(root.check_lazy("examples/bench/json", "target", true, rb) == 1)
+    assert(root.check_lazy("examples/bench/json", "target", false, rb) == 0)
+    assert(root.check_lazy("src", "foo.i386", false, rb) == 1)
+    assert(root.check_lazy("src", "foo.mod.c", false, rb) == 1)
+    assert(root.check_lazy("src", "main.valk", false, rb) == 0)
 }
 
 test "Glob: linear-time matching" {
-    @unsafe {
-        let p1 = "*.valk"
-        let t1 = "main.valk"
-        let t2 = "main.rs"
-        assert(glob_match_bytes(p1.data, p1.bytes, t1.data, t1.bytes, false, false))
-        assert(!glob_match_bytes(p1.data, p1.bytes, t2.data, t2.bytes, false, false))
-
-        let p2 = "src/**/test_*.valk"
-        let t3 = "src/test_a.valk"
-        let t4 = "src/a/b/test_b.valk"
-        assert(glob_match_bytes(p2.data, p2.bytes, t3.data, t3.bytes, false, true))
-        assert(glob_match_bytes(p2.data, p2.bytes, t4.data, t4.bytes, false, true))
-    }
+    assert(glob_match_bytes("*.valk", "main.valk", false, false))
+    assert(!glob_match_bytes("*.valk", "main.rs", false, false))
+    assert(glob_match_bytes("src/**/test_*.valk", "src/test_a.valk", false, true))
+    assert(glob_match_bytes("src/**/test_*.valk", "src/a/b/test_b.valk", false, true))
 }
 
 test "JSON & Replace: escaping, UTF-8 detection, and literal expansion" {
+    let out = ByteBuffer.new(128)
+    let s = "a\"b\\c\nd"
+    json_write_escaped_string(out, s)
+    assert(out.to_string() == "\"a\\\"b\\\\c\\nd\"")
+
+    let bad: [u8 x 3] = .{ 'x', 0xFF, 'y' }
+    let out2 = ByteBuffer.new(64)
+    json_write_arbitrary(out2, bad)
+    assert(out2.to_string() == "{\"bytes\":\"eP95\"}")
+
     @unsafe {
-        let out = ByteBuffer.new(128)
-        let s = "a\"b\\c\nd"
-        json_write_escaped_string(out, s.data, s.bytes)
-        assert(out.to_string() == "\"a\\\"b\\\\c\\nd\"")
-
-        let bad: [u8 x 3] = .{ 'x', 0xFF, 'y' }
-        let out2 = ByteBuffer.new(64)
-        json_write_arbitrary(out2, @ref(bad).@cast(ptr), 3)
-        assert(out2.to_string() == "{\"bytes\":\"eP95\"}")
-
         let m = "foo"
         assert(expand_literal_replace("[$$0=$0]", m.data, m.bytes) == "[$0=foo]")
     }
 }
 
 test "Compress: magic byte detection for gzip and zstd" {
-    @unsafe {
-        let gz: [u8 x 4] = .{ 0x1F, 0x8B, 0x08, 0x00 }
-        let zst: [u8 x 4] = .{ 0x28, 0xB5, 0x2F, 0xFD }
-        let txt = "hello"
-        let f1 = detect_compressed_format(@ref(gz).@cast(ptr), 4)
-        let f2 = detect_compressed_format(@ref(zst).@cast(ptr), 4)
-        let f3 = detect_compressed_format(txt.data, txt.bytes)
-        assert(isset(f1) && f1 == compress.Format.gzip)
-        assert(isset(f2) && f2 == compress.Format.zstd)
-        assert(!isset(f3))
-    }
+    let gz: [u8 x 4] = .{ 0x1F, 0x8B, 0x08, 0x00 }
+    let zst: [u8 x 4] = .{ 0x28, 0xB5, 0x2F, 0xFD }
+    let f1 = detect_compressed_format(gz)
+    let f2 = detect_compressed_format(zst)
+    let f3 = detect_compressed_format("hello")
+    assert(isset(f1) && f1 == compress.Format.gzip)
+    assert(isset(f2) && f2 == compress.Format.zstd)
+    assert(!isset(f3))
 }
 
 test "SIMD & Regex: byte-range scan and 1-byte/range regex prefilters" {
@@ -168,10 +141,8 @@ test "SIMD & Regex: byte-range scan and 1-byte/range regex prefilters" {
         // Ancestor gitignore anchoring: `/*` in repo root must not ignore direct children of `debug/`
         let anc = IgnoreNode.empty()
         let agi = "/*\n!/*/\n/debug/\n!examples/bench/json/Cargo.lock\n*.o\n"
-        anc.add_bytes_with_prefix(agi.data, agi.bytes, TIER_GITIGNORE, "debug")
-        let tmp_f = "api-check"
-        let obj_f = "foo.o"
-        assert(anc.check(tmp_f.data, tmp_f.bytes, tmp_f.data, tmp_f.bytes, false) == 0)
-        assert(anc.check(obj_f.data, obj_f.bytes, obj_f.data, obj_f.bytes, false) == 1)
+        anc.add_bytes_with_prefix(agi, TIER_GITIGNORE, "debug")
+        assert(anc.check("api-check", "api-check", false) == 0)
+        assert(anc.check("foo.o", "foo.o", false) == 1)
     }
 }

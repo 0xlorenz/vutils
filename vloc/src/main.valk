@@ -1,5 +1,9 @@
+use valk.core
+use valk.io
+use valk.signal
+
 fn main(args: Array[String]) i32 {
-    sys_ignore_sigpipe_default()
+    signal.restore_pipe()
 
     let opts: imut CliOptions = parse_cli(args)
     if opts.show_help {
@@ -16,13 +20,13 @@ fn main(args: Array[String]) i32 {
     }
     if opts.parse_error.bytes > 0 {
         let msg = "vloc: " + opts.parse_error + "\n"
-        @unsafe { sys_write_all(2, msg.data, msg.bytes) }
+        io.write_all(io.stderr(), msg) _
         return 2
     }
 
     let code = run_vloc(opts)
     #if OS == "linux"
-    sys_fast_exit(code)
+    core.exit_fast(code)
     #end
     return code
 }

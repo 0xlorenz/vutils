@@ -2,6 +2,7 @@
 
 use valk.core
 use valk.fs
+use valk.io
 use valk.mem
 use valk.thread
 
@@ -376,9 +377,9 @@ fn make_display_prefix(root_path: String) String {
 
 fn count_single_file_path(w: LocWorker, path: String) {
     let sl = last_slash_idx(path)
-    let leaf_p = sl < path.bytes ? path.data.@offset(sl + 1) : path.data
-    let leaf_len = sl < path.bytes ? (path.bytes - sl - 1) : path.bytes
-    let lid = detect_language(leaf_p, leaf_len)
+    let leaf_v: local &[u8] = path
+    let leaf = sl < leaf_v.length ? leaf_v.view(sl + 1, leaf_v.length - sl - 1) : leaf_v
+    let lid = detect_language(leaf)
     if lid < 0 : return
     if w.opts.lang_mask != 0 && (w.opts.lang_mask & ((1).to(u64) << lid.to(u64))) == 0 : return
 
@@ -394,11 +395,11 @@ fn count_single_file_path(w: LocWorker, path: String) {
         total += n.to(uint)
     }
     sys_close(fd)
-    let fc = count_buffer_lines(w.read_buf, total, w.langs[lid.to(uint)].style)
+    let fc = count_buffer_lines(mem.view[u8](w.read_buf, total), w.langs[lid.to(uint)].style)
     w.record_counts(lid.to(uint), fc, path.data, 0, path.data, path.bytes)
     #else
     let data = fs.read(path) ! { w.had_error = true; return }
-    let fc = count_buffer_lines(data.data, data.bytes, w.langs[lid.to(uint)].style)
+    let fc = count_buffer_lines(data, w.langs[lid.to(uint)].style)
     w.record_counts(lid.to(uint), fc, path.data, 0, path.data, path.bytes)
     #end
 }
@@ -418,7 +419,7 @@ fn read_and_count_at(w: LocWorker, dirfd: i32, leaf_p: ptr, leaf_len: uint, lang
         // Still loop once more to be 100% POSIX-compliant (costs ~150ns in L1)
     }
     sys_close(fd)
-    let fc = count_buffer_lines(w.read_buf, total, w.langs[lang_id].style)
+    let fc = count_buffer_lines(mem.view[u8](w.read_buf, total), w.langs[lang_id].style)
     w.record_counts(lang_id, fc, disp_p, disp_len, leaf_p, leaf_len)
 }
 
@@ -433,7 +434,7 @@ fn load_dir_ignore_linux(dirfd: i32, parent_ig: IgnoreNode, base_rel_len: uint, 
             sys_close(fd)
             if n > 0 {
                 let c = IgnoreNode.child(parent_ig, base_rel_len)
-                c.add_bytes(read_buf, n.to(uint), TIER_GITIGNORE)
+                c.add_bytes(mem.view[u8](read_buf, n.to(uint)), TIER_GITIGNORE)
                 node = c
             }
         }
@@ -445,7 +446,7 @@ fn load_dir_ignore_linux(dirfd: i32, parent_ig: IgnoreNode, base_rel_len: uint, 
         sys_close(fd2)
         if n > 0 {
             let c = node ?? IgnoreNode.child(parent_ig, base_rel_len)
-            c.add_bytes(read_buf, n.to(uint), TIER_IGNORE)
+            c.add_bytes(mem.view[u8](read_buf, n.to(uint)), TIER_IGNORE)
             node = c
         }
     }
@@ -456,7 +457,7 @@ fn load_dir_ignore_linux(dirfd: i32, parent_ig: IgnoreNode, base_rel_len: uint, 
         sys_close(fd3)
         if n > 0 {
             let c = node ?? IgnoreNode.child(parent_ig, base_rel_len)
-            c.add_bytes(read_buf, n.to(uint), TIER_VLOCIGNORE)
+            c.add_bytes(mem.view[u8](read_buf, n.to(uint)), TIER_VLOCIGNORE)
             node = c
         }
     }
@@ -629,9 +630,11 @@ fn process_dir_job_linux(
 
         let is_dir = kind == KIND_DIR
 
+        let name_v = mem.view[u8](name_p, nlen)
+        let rel_v = mem.view[u8](rel_p, rel_len)
         let lid: i32 = -1
         if !is_dir {
-            lid = detect_language(name_p, nlen)
+            lid = detect_language(name_v)
             if lid < 0 { pos += reclen; continue }
             if lang_mask != 0 && (lang_mask & ((1).to(u64) << lid.to(u64))) == 0 {
                 pos += reclen
@@ -639,12 +642,12 @@ fn process_dir_job_linux(
             }
         }
 
-        if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_p, rel_len, name_p, nlen, w.rel_buf) {
+        if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_v, name_v, w.rel_buf) {
             pos += reclen
             continue
         }
 
-        if !opts.no_ignore && cur_ig.check_lazy(rel_p, rel_len, name_p, nlen, is_dir, w.rel_buf) == 1 {
+        if !opts.no_ignore && cur_ig.check_lazy(rel_v, name_v, is_dir, w.rel_buf) == 1 {
             pos += reclen
             continue
         }
@@ -797,7 +800,7 @@ fn loc_worker_loop(
         }
         spin++
         if spin > 32 {
-            sys_sched_yield()
+            thread.yield()
             spin = 0
         }
     }
@@ -816,14 +819,13 @@ fn loc_worker_loop(
 }
 
 fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[LangInfo], results_lock: Lock[LocResults]) {
-    let ok, kind, _ = sys_stat_path_kind(root_path.data, true)
-    if !ok {
+    let st = fs.stat(root_path) ! {
         let msg = "vloc: cannot access '" + root_path + "'\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         lock results_lock as res : res.had_error = true
         return
     }
-    if kind == KIND_REG {
+    if st.kind == fs.FileKind.file {
         let w = LocWorker.new(opts, langs)
         count_single_file_path(w, root_path)
         let rf_p, rf_len = w.detach_raw_files()
@@ -835,7 +837,7 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
         w.free_buffers()
         return
     }
-    if kind != KIND_DIR : return
+    if st.kind != fs.FileKind.directory : return
 
     let root_ig, in_repo = build_root_ignore(root_path, opts)
     let clean_path = root_path
@@ -938,17 +940,19 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
         if kind != KIND_REG && kind != KIND_DIR { pos += reclen; continue }
         let is_dir = kind == KIND_DIR
 
+        let name_v = mem.view[u8](name_p, nlen)
+        let empty_v: local &[u8] = ""
         let lid: i32 = -1
         if !is_dir {
-            lid = detect_language(name_p, nlen)
+            lid = detect_language(name_v)
             if lid < 0 { pos += reclen; continue }
             if lang_mask != 0 && (lang_mask & ((1).to(u64) << lid.to(u64))) == 0 { pos += reclen; continue }
         }
 
-        if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, null.@cast(ptr), 0, name_p, nlen, main_w.rel_buf) {
+        if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, empty_v, name_v, main_w.rel_buf) {
             pos += reclen; continue
         }
-        if !opts.no_ignore && cur_ig.check_lazy(null.@cast(ptr), 0, name_p, nlen, is_dir, main_w.rel_buf) == 1 {
+        if !opts.no_ignore && cur_ig.check_lazy(empty_v, name_v, is_dir, main_w.rel_buf) == 1 {
             pos += reclen; continue
         }
 
@@ -1031,7 +1035,8 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
 
     let nthreads = opts.threads
     if nthreads == 0 {
-        let logical = sys_cpu_count()
+        let raw_logical = core.cpu_thread_count()
+        let logical: uint = raw_logical > 0 ? raw_logical : 1
         let cap: uint = root_jobs.length >= 16 ? (logical > 12 ? 12 : logical) : (logical > 8 ? 8 : logical)
         nthreads = cap
         if nthreads < 1 : nthreads = 1
@@ -1084,7 +1089,7 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
         loc_worker_loop(0, nthreads, opts, langs, deques, overflow_lock, stats, ig_keep_lock, results_lock)
 
         while atomic_load(stats.finished_workers) < spawned {
-            sys_sched_yield()
+            thread.yield()
         }
         if opts.paths.length > 1 {
             each workers as t : t.await()
@@ -1125,20 +1130,20 @@ fn walk_dir_portable(
             let s = fs.read(fs.add(dir_path, ".gitignore")) ! ""
             if s.bytes > 0 {
                 let c = IgnoreNode.child(parent_ig, rel_prefix.bytes)
-                c.add_bytes(s.data, s.bytes, TIER_GITIGNORE)
+                c.add_bytes(s, TIER_GITIGNORE)
                 child = c
             }
         }
         let s2 = fs.read(fs.add(dir_path, ".ignore")) ! ""
         if s2.bytes > 0 {
             let c = child ?? IgnoreNode.child(parent_ig, rel_prefix.bytes)
-            c.add_bytes(s2.data, s2.bytes, TIER_IGNORE)
+            c.add_bytes(s2, TIER_IGNORE)
             child = c
         }
         let s3 = fs.read(fs.add(dir_path, ".vlocignore")) ! ""
         if s3.bytes > 0 {
             let c = child ?? IgnoreNode.child(parent_ig, rel_prefix.bytes)
-            c.add_bytes(s3.data, s3.bytes, TIER_VLOCIGNORE)
+            c.add_bytes(s3, TIER_VLOCIGNORE)
             child = c
         }
         if isset(child) : cur_ig = child
@@ -1152,17 +1157,17 @@ fn walk_dir_portable(
         let full = fs.add(dir_path, name)
         let is_dir = entry.kind == .dir ? true : (entry.kind == .file ? false : fs.is_dir(full))
         if !is_dir {
-            let lid = detect_language(name.data, name.bytes)
+            let lid = detect_language(name)
             if lid < 0 : continue
             if opts.lang_mask != 0 && (opts.lang_mask & ((1).to(u64) << lid.to(u64))) == 0 : continue
-            if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_prefix.data, rel_prefix.bytes, name.data, name.bytes, w.rel_buf) : continue
-            if !opts.no_ignore && cur_ig.check_lazy(rel_prefix.data, rel_prefix.bytes, name.data, name.bytes, false, w.rel_buf) == 1 : continue
+            if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_prefix, name, w.rel_buf) : continue
+            if !opts.no_ignore && cur_ig.check_lazy(rel_prefix, name, false, w.rel_buf) == 1 : continue
             let data = fs.read(full) ! continue
-            let fc = count_buffer_lines(data.data, data.bytes, w.langs[lid.to(uint)].style)
+            let fc = count_buffer_lines(data, w.langs[lid.to(uint)].style)
             w.record_counts(lid.to(uint), fc, disp_prefix.data, disp_prefix.bytes, name.data, name.bytes)
         } else {
-            if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_prefix.data, rel_prefix.bytes, name.data, name.bytes, w.rel_buf) : continue
-            if !opts.no_ignore && cur_ig.check_lazy(rel_prefix.data, rel_prefix.bytes, name.data, name.bytes, true, w.rel_buf) == 1 : continue
+            if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_prefix, name, w.rel_buf) : continue
+            if !opts.no_ignore && cur_ig.check_lazy(rel_prefix, name, true, w.rel_buf) == 1 : continue
             if can_descend {
                 let next_disp = disp_prefix + name + "/"
                 let next_rel = rel_prefix.bytes > 0 ? (rel_prefix + "/" + name) : name
@@ -1175,7 +1180,7 @@ fn walk_dir_portable(
 fn walk_root_portable(root_path: String, opts: imut CliOptions, langs: imut Array[LangInfo], results_lock: Lock[LocResults]) {
     if !fs.exists(root_path) {
         let msg = "vloc: cannot access '" + root_path + "'\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         lock results_lock as res : res.had_error = true
         return
     }
@@ -1269,6 +1274,21 @@ fn sort_files(files: Array[FileRecord], sb: SortBy) {
     }
 }
 
+fn num_digits(v: uint) uint $inline {
+    if v == 0 : return 1
+    let d: uint = 0
+    let n = v
+    while n > 0 { d++; n = n / 10 }
+    return d
+}
+
+fn write_pad_uint(out: ByteBuffer, v: uint, width: uint) {
+    let d = num_digits(v)
+    let pad = width > d ? (width - d) : 0
+    while pad > 0 { out.write_byte(' '); pad-- }
+    out.write_uint_ascii(v)
+}
+
 fn write_pad_left(out: ByteBuffer, s: String, width: uint) {
     let pad = width > s.bytes ? (width - s.bytes) : 0
     while pad > 0 { out.write_byte(' '); pad-- }
@@ -1310,33 +1330,33 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
         each rows as r {
             out.write_string(r.name)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.files))
+            out.write_uint_ascii(r.files)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.lines))
+            out.write_uint_ascii(r.lines)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.blanks))
+            out.write_uint_ascii(r.blanks)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.comments))
+            out.write_uint_ascii(r.comments)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.code))
+            out.write_uint_ascii(r.code)
             out.write_byte(',')
-            out.write_string(uint_to_str(r.bytes))
+            out.write_uint_ascii(r.bytes)
             out.write_byte('\n')
         }
         out.write_string("Total,")
-        out.write_string(uint_to_str(tot.files))
+        out.write_uint_ascii(tot.files)
         out.write_byte(',')
-        out.write_string(uint_to_str(tot.lines))
+        out.write_uint_ascii(tot.lines)
         out.write_byte(',')
-        out.write_string(uint_to_str(tot.blanks))
+        out.write_uint_ascii(tot.blanks)
         out.write_byte(',')
-        out.write_string(uint_to_str(tot.comments))
+        out.write_uint_ascii(tot.comments)
         out.write_byte(',')
-        out.write_string(uint_to_str(tot.code))
+        out.write_uint_ascii(tot.code)
         out.write_byte(',')
-        out.write_string(uint_to_str(tot.bytes))
+        out.write_uint_ascii(tot.bytes)
         out.write_byte('\n')
-        sys_write_all(1, out.data, out.length)
+        io.write_all(io.stdout(), out) _
         return
     }
 
@@ -1349,12 +1369,12 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
             if idx > 0 : out.write_byte(',')
             out.write_string("{\"name\":")
             write_json_escaped(out, r.name)
-            out.write_string(",\"files\":"); out.write_string(uint_to_str(r.files))
-            out.write_string(",\"lines\":"); out.write_string(uint_to_str(r.lines))
-            out.write_string(",\"blanks\":"); out.write_string(uint_to_str(r.blanks))
-            out.write_string(",\"comments\":"); out.write_string(uint_to_str(r.comments))
-            out.write_string(",\"code\":"); out.write_string(uint_to_str(r.code))
-            out.write_string(",\"bytes\":"); out.write_string(uint_to_str(r.bytes))
+            out.write_string(",\"files\":"); out.write_uint_ascii(r.files)
+            out.write_string(",\"lines\":"); out.write_uint_ascii(r.lines)
+            out.write_string(",\"blanks\":"); out.write_uint_ascii(r.blanks)
+            out.write_string(",\"comments\":"); out.write_uint_ascii(r.comments)
+            out.write_string(",\"code\":"); out.write_uint_ascii(r.code)
+            out.write_string(",\"bytes\":"); out.write_uint_ascii(r.bytes)
             if opts.show_files {
                 out.write_string(",\"reports\":[")
                 let first_f = true
@@ -1364,11 +1384,11 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
                     first_f = false
                     out.write_string("{\"path\":")
                     write_json_escaped(out, f.path)
-                    out.write_string(",\"lines\":"); out.write_string(uint_to_str(f.blanks + f.comments + f.code))
-                    out.write_string(",\"blanks\":"); out.write_string(uint_to_str(f.blanks))
-                    out.write_string(",\"comments\":"); out.write_string(uint_to_str(f.comments))
-                    out.write_string(",\"code\":"); out.write_string(uint_to_str(f.code))
-                    out.write_string(",\"bytes\":"); out.write_string(uint_to_str(f.bytes))
+                    out.write_string(",\"lines\":"); out.write_uint_ascii(f.blanks + f.comments + f.code)
+                    out.write_string(",\"blanks\":"); out.write_uint_ascii(f.blanks)
+                    out.write_string(",\"comments\":"); out.write_uint_ascii(f.comments)
+                    out.write_string(",\"code\":"); out.write_uint_ascii(f.code)
+                    out.write_string(",\"bytes\":"); out.write_uint_ascii(f.bytes)
                     out.write_byte('}')
                 }
                 out.write_byte(']')
@@ -1376,14 +1396,14 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
             out.write_byte('}')
             idx++
         }
-        out.write_string("],\"total\":{\"files\":"); out.write_string(uint_to_str(tot.files))
-        out.write_string(",\"lines\":"); out.write_string(uint_to_str(tot.lines))
-        out.write_string(",\"blanks\":"); out.write_string(uint_to_str(tot.blanks))
-        out.write_string(",\"comments\":"); out.write_string(uint_to_str(tot.comments))
-        out.write_string(",\"code\":"); out.write_string(uint_to_str(tot.code))
-        out.write_string(",\"bytes\":"); out.write_string(uint_to_str(tot.bytes))
+        out.write_string("],\"total\":{\"files\":"); out.write_uint_ascii(tot.files)
+        out.write_string(",\"lines\":"); out.write_uint_ascii(tot.lines)
+        out.write_string(",\"blanks\":"); out.write_uint_ascii(tot.blanks)
+        out.write_string(",\"comments\":"); out.write_uint_ascii(tot.comments)
+        out.write_string(",\"code\":"); out.write_uint_ascii(tot.code)
+        out.write_string(",\"bytes\":"); out.write_uint_ascii(tot.bytes)
         out.write_string("}}\n")
-        sys_write_all(1, out.data, out.length)
+        io.write_all(io.stdout(), out) _
         return
     }
 
@@ -1439,37 +1459,43 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
         write_pad_right(out, r.name, name_w)
         if color : out.write_string(ANSI_RESET)
         out.write_byte(' ')
-        write_pad_left(out, uint_to_str(r.files), col_w)
+        write_pad_uint(out, r.files, col_w)
         out.write_byte(' ')
-        write_pad_left(out, uint_to_str(r.lines), col_w)
+        write_pad_uint(out, r.lines, col_w)
         out.write_byte(' ')
-        write_pad_left(out, uint_to_str(r.code), col_w)
+        write_pad_uint(out, r.code, col_w)
         out.write_byte(' ')
-        write_pad_left(out, uint_to_str(r.comments), col_w)
+        write_pad_uint(out, r.comments, col_w)
         out.write_byte(' ')
-        write_pad_left(out, uint_to_str(r.blanks), col_w)
+        write_pad_uint(out, r.blanks, col_w)
         out.write_byte('\n')
 
         if opts.show_files {
             each files as f {
                 if f.lang_id != r.id : continue
                 let flines = f.blanks + f.comments + f.code
-                let label = "  " + f.path
-                if label.bytes > name_w && name_w > 5 {
-                    label = "  ..." + f.path.range(f.path.bytes - (name_w - 5), name_w - 5)
-                }
                 if color : out.write_string(ANSI_DIM)
-                write_pad_right(out, label, name_w)
+                if f.path.bytes + 2 > name_w && name_w > 5 {
+                    let pv: local &[u8] = f.path
+                    let keep = name_w - 5
+                    out.write_string("  ...")
+                    out.write(pv.view(pv.length - keep, keep))
+                } else {
+                    out.write_string("  ")
+                    out.write_string(f.path)
+                    let pad = name_w > f.path.bytes + 2 ? (name_w - f.path.bytes - 2) : 0
+                    while pad > 0 { out.write_byte(' '); pad-- }
+                }
                 out.write_byte(' ')
                 write_pad_left(out, "", col_w)
                 out.write_byte(' ')
-                write_pad_left(out, uint_to_str(flines), col_w)
+                write_pad_uint(out, flines, col_w)
                 out.write_byte(' ')
-                write_pad_left(out, uint_to_str(f.code), col_w)
+                write_pad_uint(out, f.code, col_w)
                 out.write_byte(' ')
-                write_pad_left(out, uint_to_str(f.comments), col_w)
+                write_pad_uint(out, f.comments, col_w)
                 out.write_byte(' ')
-                write_pad_left(out, uint_to_str(f.blanks), col_w)
+                write_pad_uint(out, f.blanks, col_w)
                 if color : out.write_string(ANSI_RESET)
                 out.write_byte('\n')
             }
@@ -1486,15 +1512,15 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
     if color : out.write_string(ANSI_BOLD)
     write_pad_right(out, "Total", name_w)
     out.write_byte(' ')
-    write_pad_left(out, uint_to_str(tot.files), col_w)
+    write_pad_uint(out, tot.files, col_w)
     out.write_byte(' ')
-    write_pad_left(out, uint_to_str(tot.lines), col_w)
+    write_pad_uint(out, tot.lines, col_w)
     out.write_byte(' ')
-    write_pad_left(out, uint_to_str(tot.code), col_w)
+    write_pad_uint(out, tot.code, col_w)
     out.write_byte(' ')
-    write_pad_left(out, uint_to_str(tot.comments), col_w)
+    write_pad_uint(out, tot.comments, col_w)
     out.write_byte(' ')
-    write_pad_left(out, uint_to_str(tot.blanks), col_w)
+    write_pad_uint(out, tot.blanks, col_w)
     if color : out.write_string(ANSI_RESET)
     out.write_byte('\n')
 
@@ -1505,7 +1531,7 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
         out.write_byte('\n')
     }
 
-    sys_write_all(1, out.data, out.length)
+    io.write_all(io.stdout(), out) _
 }
 
 + fn run_vloc(opts: imut CliOptions) i32 {

@@ -1,40 +1,14 @@
+#if OS == "linux"
 @unsafe
+#end
 
 use valk.ext
-use valk.io
-use valk.core
-use valk.mem
-use valk.signal
-use valk.thread
 
 value KIND_UNKNOWN (0)
 value KIND_REG (1)
 value KIND_DIR (2)
 value KIND_LNK (3)
 value KIND_OTHER (4)
-
-+ fn sys_cpu_count() uint {
-    let n = core.cpu_thread_count()
-    return n > 0 ? n : 1
-}
-
-+ fn sys_sched_yield() $inline {
-    thread.yield()
-}
-
-+ fn sys_fast_exit(code: i32) $exit {
-    core.exit_fast(code)
-}
-
-+ fn sys_ignore_sigpipe_default() {
-    signal.restore_pipe()
-}
-
-+ fn sys_is_tty(fd: i32) bool {
-    if fd == 0 : return io.stdin().is_terminal()
-    if fd == 1 : return io.stdout().is_terminal()
-    return io.stderr().is_terminal()
-}
 
 #if OS == "linux"
 
@@ -56,7 +30,6 @@ extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
 extern fn fstatat(dirfd: i32, pathname: ptr, statbuf: *ext.libc_stat, flags: i32) i32;
 extern fn close(fd: i32) i32;
 extern fn read(fd: i32, buf: ptr, size: uint) int;
-extern fn write(fd: i32, buf: ptr, size: uint) int;
 extern fn syscall(number: int, ...) int;
 
 + fn sys_open_dir(path_cstr: ptr) i32 {
@@ -83,21 +56,6 @@ extern fn syscall(number: int, ...) int;
     }
 }
 
-+ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
-    let off: uint = 0
-    while off < len {
-        let n = write(fd, buf.@offset(off), len - off)
-        if n < 0 {
-            let err = ext.get_errno()
-            if err == ext.EINTR : continue
-            return false
-        }
-        if n == 0 : return false
-        off += n.to(uint)
-    }
-    return true
-}
-
 + fn sys_getdents64(fd: i32, buf: ptr, size: uint) int {
     while true {
         let n = syscall(SYS_GETDENTS64, fd.to(int), buf.@cast(int), size.to(int))
@@ -118,29 +76,12 @@ extern fn syscall(number: int, ...) int;
     return (true, kind, st.st_dev)
 }
 
-+ fn sys_stat_path_kind(path_cstr: ptr, follow: bool) (bool, u8, uint) {
-    return sys_fstatat_kind(ext.AT_FDCWD, path_cstr, follow)
-}
-
 + fn sys_dt_to_kind(d_type: u8) u8 $inline {
     if d_type == DT_REG : return KIND_REG
     if d_type == DT_DIR : return KIND_DIR
     if d_type == DT_LNK : return KIND_LNK
     if d_type == DT_UNKNOWN : return KIND_UNKNOWN
     return KIND_OTHER
-}
-
-#else
-
-+ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
-    if len == 0 : return true
-    let view = mem.view[u8](buf, len)
-    if fd == 1 {
-        io.write_all(io.stdout(), view) ! return false
-        return true
-    }
-    io.write_all(io.stderr(), view) ! return false
-    return true
 }
 
 #end

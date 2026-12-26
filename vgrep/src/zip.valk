@@ -13,11 +13,12 @@ use valk.time
 // O(1) streaming memory in 256 KiB line-aligned chunks!
 // ============================================================================
 
-+ fn detect_compressed_format(data: ptr, len: uint) ?compress.Format {
-    if len >= 2 && @ptrv(data, u8, 0) == 0x1F && @ptrv(data, u8, 1) == 0x8B {
++ fn detect_compressed_format(data: local &[u8]) ?compress.Format {
+    let len = data.length
+    if len >= 2 && data[0] == 0x1F && data[1] == 0x8B {
         return compress.Format.gzip
     }
-    if len >= 4 && @ptrv(data, u8, 0) == 0x28 && @ptrv(data, u8, 1) == 0xB5 && @ptrv(data, u8, 2) == 0x2F && @ptrv(data, u8, 3) == 0xFD {
+    if len >= 4 && data[0] == 0x28 && data[1] == 0xB5 && data[2] == 0x2F && data[3] == 0xFD {
         return compress.Format.zstd
     }
     return null
@@ -187,7 +188,7 @@ class PrefixFdReader is io.Reader {
         if started_file {
             let printed_so_far = w.out_buf.length - json_start_off
             let elapsed = time.mono_ns() - t0
-            json_emit_end(w.out_buf, path_ptr, path_len, elapsed, total_bytes, printed_so_far, total_matched_lines, total_submatches, false, 0)
+            json_emit_end(w.out_buf, mem.view[u8](path_ptr, path_len), elapsed, total_bytes, printed_so_far, total_matched_lines, total_submatches, false, 0)
             w.bytes_printed += w.out_buf.length - json_start_off
         }
         if matched_any {

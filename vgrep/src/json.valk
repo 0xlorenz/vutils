@@ -1,7 +1,4 @@
-@unsafe
-
 use valk.crypto
-use valk.mem
 
 // ============================================================================
 // Ripgrep-compatible JSON Lines (`--json`) emitter
@@ -16,32 +13,33 @@ use valk.mem
 // Valid UTF-8 is serialized as {"text":"..."}, invalid UTF-8 as {"bytes":"<base64>"}.
 // ============================================================================
 
-fn is_valid_utf8(p: ptr, len: uint) bool {
+fn is_valid_utf8(data: local &[u8]) bool {
+    let len = data.length
     let i: uint = 0
     while i < len {
-        let b = @ptrv(p, u8, i)
+        let b = data[i]
         if b < 0x80 {
             i++
             continue
         }
         if (b & 0xE0) == 0xC0 {
             if i + 1 >= len || b < 0xC2 : return false
-            let b1 = @ptrv(p, u8, i + 1)
+            let b1 = data[i + 1]
             if (b1 & 0xC0) != 0x80 : return false
             i += 2
         } else if (b & 0xF0) == 0xE0 {
             if i + 2 >= len : return false
-            let b1 = @ptrv(p, u8, i + 1)
-            let b2 = @ptrv(p, u8, i + 2)
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
             if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 : return false
             if b == 0xE0 && b1 < 0xA0 : return false
             if b == 0xED && b1 >= 0xA0 : return false
             i += 3
         } else if (b & 0xF8) == 0xF0 {
             if i + 3 >= len || b > 0xF4 : return false
-            let b1 = @ptrv(p, u8, i + 1)
-            let b2 = @ptrv(p, u8, i + 2)
-            let b3 = @ptrv(p, u8, i + 3)
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
             if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 : return false
             if b == 0xF0 && b1 < 0x90 : return false
             if b == 0xF4 && b1 >= 0x90 : return false
@@ -57,14 +55,15 @@ fn hex_digit_lower(v: u8) u8 $inline {
     return v < 10 ? ('0' + v) : ('a' + v - 10)
 }
 
-+ fn json_write_escaped_string(out: ByteBuffer, p: ptr, len: uint) {
++ fn json_write_escaped_string(out: ByteBuffer, data: local &[u8]) {
+    let len = data.length
     out.write_byte('"')
     let i: uint = 0
     let run_start: uint = 0
     while i < len {
-        let b = @ptrv(p, u8, i)
+        let b = data[i]
         if b == '"' || b == '\\' || b < 0x20 {
-            if i > run_start : write_raw_bytes(out, p.@offset(run_start), i - run_start)
+            if i > run_start : out.write(data.view(run_start, i - run_start))
             if b == '"' : out.write_string("\\\"")
             else if b == '\\' : out.write_string("\\\\")
             else if b == '\n' : out.write_string("\\n")
@@ -81,19 +80,18 @@ fn hex_digit_lower(v: u8) u8 $inline {
         }
         i++
     }
-    if len > run_start : write_raw_bytes(out, p.@offset(run_start), len - run_start)
+    if len > run_start : out.write(data.view(run_start, len - run_start))
     out.write_byte('"')
 }
 
-+ fn json_write_arbitrary(out: ByteBuffer, p: ptr, len: uint) {
-    if is_valid_utf8(p, len) {
++ fn json_write_arbitrary(out: ByteBuffer, data: local &[u8]) {
+    if is_valid_utf8(data) {
         out.write_string("{\"text\":")
-        json_write_escaped_string(out, p, len)
+        json_write_escaped_string(out, data)
         out.write_byte('}')
     } else {
         out.write_string("{\"bytes\":\"")
-        let view = mem.view[u8](p, len)
-        crypto.base64_encode_into(view, out) _
+        crypto.base64_encode_into(data, out) _
         out.write_string("\"}")
     }
 }
@@ -124,17 +122,17 @@ fn hex_digit_lower(v: u8) u8 $inline {
     out.write_string("s\"}")
 }
 
-+ fn json_emit_begin(out: ByteBuffer, path_ptr: ptr, path_len: uint) {
++ fn json_emit_begin(out: ByteBuffer, path: local &[u8]) {
     out.write_string("{\"type\":\"begin\",\"data\":{\"path\":")
-    json_write_arbitrary(out, path_ptr, path_len)
+    json_write_arbitrary(out, path)
     out.write_string("}}\n")
 }
 
-+ fn json_emit_context(out: ByteBuffer, opts: imut CliOptions, path_ptr: ptr, path_len: uint, line_ptr: ptr, line_len: uint, line_num: uint, byte_off: uint) {
++ fn json_emit_context(out: ByteBuffer, opts: imut CliOptions, path: local &[u8], line: local &[u8], line_num: uint, byte_off: uint) {
     out.write_string("{\"type\":\"context\",\"data\":{\"path\":")
-    json_write_arbitrary(out, path_ptr, path_len)
+    json_write_arbitrary(out, path)
     out.write_string(",\"lines\":")
-    json_write_arbitrary(out, line_ptr, line_len)
+    json_write_arbitrary(out, line)
     out.write_string(",\"line_number\":")
     if opts.show_line_number : out.write_uint_ascii(line_num)
     else : out.write_string("null")
@@ -146,9 +144,8 @@ fn hex_digit_lower(v: u8) u8 $inline {
 + fn json_emit_match(
     out: ByteBuffer,
     opts: imut CliOptions,
-    path_ptr: ptr,
-    path_len: uint,
-    data: ptr,
+    path: local &[u8],
+    data: local &[u8],
     ls: uint,
     full_line_end: uint,
     line_num: uint,
@@ -158,9 +155,9 @@ fn hex_digit_lower(v: u8) u8 $inline {
     repls: Array[String]
 ) {
     out.write_string("{\"type\":\"match\",\"data\":{\"path\":")
-    json_write_arbitrary(out, path_ptr, path_len)
+    json_write_arbitrary(out, path)
     out.write_string(",\"lines\":")
-    json_write_arbitrary(out, data.@offset(ls), full_line_end - ls)
+    json_write_arbitrary(out, data.view(ls, full_line_end - ls))
     out.write_string(",\"line_number\":")
     if opts.show_line_number : out.write_uint_ascii(line_num)
     else : out.write_string("null")
@@ -173,11 +170,11 @@ fn hex_digit_lower(v: u8) u8 $inline {
         let ms = starts[k]
         let me = ends[k]
         out.write_string("{\"match\":")
-        json_write_arbitrary(out, data.@offset(ms), me - ms)
+        json_write_arbitrary(out, data.view(ms, me - ms))
         if opts.has_replace && k < repls.length {
             let rp = repls[k]
             out.write_string(",\"replacement\":")
-            json_write_arbitrary(out, rp.data, rp.bytes)
+            json_write_arbitrary(out, rp)
         }
         out.write_string(",\"start\":")
         out.write_uint_ascii(ms - ls)
@@ -191,8 +188,7 @@ fn hex_digit_lower(v: u8) u8 $inline {
 
 + fn json_emit_end(
     out: ByteBuffer,
-    path_ptr: ptr,
-    path_len: uint,
+    path: local &[u8],
     elapsed_ns: uint,
     bytes_searched: uint,
     bytes_printed: uint,
@@ -202,7 +198,7 @@ fn hex_digit_lower(v: u8) u8 $inline {
     binary_offset: uint
 ) {
     out.write_string("{\"type\":\"end\",\"data\":{\"path\":")
-    json_write_arbitrary(out, path_ptr, path_len)
+    json_write_arbitrary(out, path)
     out.write_string(",\"binary_offset\":")
     if has_binary : out.write_uint_ascii(binary_offset)
     else : out.write_string("null")

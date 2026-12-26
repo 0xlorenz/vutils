@@ -1,5 +1,6 @@
 @unsafe
 
+use valk.io
 use valk.mem
 
 // ============================================================================
@@ -761,7 +762,7 @@ fn locate_target_array(data: ptr, len: uint, has_prefix: bool, prefix: String) (
         write_i64_buf(out, cnt)
         if opts.use_color : out.write_string(ANSI_RESET)
         if !opts.join_output : out.write_byte('\n')
-        sys_write_all(1, out.data, out.length)
+        io.write_all(io.stdout(), out) _
         st.emitted = 1
         st.last_truthy = true
         return true
@@ -820,8 +821,8 @@ fn locate_target_array(data: ptr, len: uint, has_prefix: bool, prefix: String) (
                 elem_doc.reset(data, len)
                 let eid, np = json_parse_next(elem_doc, p)
                 if eid == J_INVALID {
-                    let msg = "vjq: parse error at byte " + uint_s(elem_doc.err_pos) + ": " + elem_doc.err_msg + "\n"
-                    sys_write_all(2, msg.data, msg.bytes)
+                    let msg = "vjq: parse error at byte " + elem_doc.err_pos.to_string() + ": " + elem_doc.err_msg + "\n"
+                    io.write_all(io.stderr(), msg) _
                     st.ok = false
                     elem_doc.free_doc()
                     return true
@@ -834,14 +835,14 @@ fn locate_target_array(data: ptr, len: uint, has_prefix: bool, prefix: String) (
             }
 
             if out.length >= 65536 {
-                sys_write_all(1, out.data, out.length)
+                io.write_all(io.stdout(), out) _
                 out.clear()
             }
 
             p = simd_skip_ws(data, next_p, len)
             if p >= len {
                 let msg = "vjq: parse error: unterminated array\n"
-                sys_write_all(2, msg.data, msg.bytes)
+                io.write_all(io.stderr(), msg) _
                 st.ok = false
                 elem_doc.free_doc()
                 return true
@@ -853,14 +854,14 @@ fn locate_target_array(data: ptr, len: uint, has_prefix: bool, prefix: String) (
             }
             if sep == ']' : break
             let msg = "vjq: parse error: expected ',' or ']' in array\n"
-            sys_write_all(2, msg.data, msg.bytes)
+            io.write_all(io.stderr(), msg) _
             st.ok = false
             elem_doc.free_doc()
             return true
         }
     }
 
-    if out.length > 0 : sys_write_all(1, out.data, out.length)
+    if out.length > 0 : io.write_all(io.stdout(), out) _
     elem_doc.free_doc()
     return true
 }

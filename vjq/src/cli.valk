@@ -1,5 +1,6 @@
 use valk.core
 use valk.fs
+use valk.io
 
 value VJQ_VERSION ("0.1.0")
 
@@ -61,12 +62,12 @@ class CliOptions {
         + "        --threads <N>           Worker threads for large NDJSON files (0 = auto)\n"
         + "    -h, --help                  Print help information\n"
         + "    -V, --version               Print version information\n"
-    @unsafe { sys_write_all(1, h.data, h.bytes) }
+    io.write_all(io.stdout(), h) _
 }
 
 + fn print_version() {
     let v = "vjq " + VJQ_VERSION + "\n"
-    @unsafe { sys_write_all(1, v.data, v.bytes) }
+    io.write_all(io.stdout(), v) _
 }
 
 + fn parse_cli(args: Array[String]) CliOptions {
@@ -194,7 +195,7 @@ class CliOptions {
     } else if opts.color == ColorMode.never || no_color_env.bytes > 0 {
         opts.use_color = false
     } else {
-        opts.use_color = sys_is_tty(1)
+        opts.use_color = io.stdout().is_terminal()
     }
 
     return opts

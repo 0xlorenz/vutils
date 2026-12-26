@@ -1,19 +1,17 @@
-@unsafe
-
 use valk.core
 use valk.fs
 use valk.io
+use valk.signal
 use valk.time
-use valk.mem
 
 fn main(args: Array[String]) i32 {
-    sys_ignore_sigpipe_default()
+    signal.restore_pipe()
 
     let t0 = time.mono_ns()
     let raw_opts, cli_err = parse_cli(args)
     if isset(cli_err) {
         let msg = cli_err + "\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return 2
     }
 
@@ -23,7 +21,7 @@ fn main(args: Array[String]) i32 {
     }
     if raw_opts.show_version {
         let v = "vgrep " + VGREP_VERSION + "\n"
-        sys_write_all(1, v.data, v.bytes)
+        io.write_all(io.stdout(), v) _
         return 0
     }
     if raw_opts.show_type_list {
@@ -73,14 +71,14 @@ fn main(args: Array[String]) i32 {
     let filter, filt_err = FileFilter.build(opts)
     if isset(filt_err) {
         let msg = filt_err + "\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return 2
     }
 
     let eng, eng_err = SearchEngine.build(opts)
     if isset(eng_err) {
         let msg = eng_err + "\n"
-        sys_write_all(2, msg.data, msg.bytes)
+        io.write_all(io.stderr(), msg) _
         return 2
     }
 
@@ -95,18 +93,17 @@ fn main(args: Array[String]) i32 {
                 search_stdin(w)
                 continue
             }
-            #if OS == "linux"
-            let ok, kind, _, _, _ = sys_stat_path_info(p.data_cstring.@cast(ptr), true)
-            if !ok {
+            let st = fs.stat(p) ! {
                 w.emit_error(p + ": No such file or directory")
                 continue
             }
+            #if OS == "linux"
             let fast_exit_ok = opts.paths.length == 1
-            if kind == KIND_DIR {
+            if st.kind == fs.FileKind.directory {
                 walk_and_search_dir(p, opts, eng, filter, args, w, fast_exit_ok)
             } else {
                 if opts.mode == OutputMode.files_only {
-                    write_path_line(w.out_buf, p.data, p.bytes, opts)
+                    @unsafe(write_path_line(w.out_buf, p.data, p.bytes, opts))
                     w.matched_any = true
                     w.files_searched++
                 } else {
@@ -114,15 +111,11 @@ fn main(args: Array[String]) i32 {
                 }
             }
             #else
-            if !fs.exists(p) {
-                w.emit_error(p + ": No such file or directory")
-                continue
-            }
-            if fs.is_dir(p) {
+            if st.kind == fs.FileKind.directory {
                 walk_and_search_dir(p, opts, eng, filter, args, w)
             } else {
                 if opts.mode == OutputMode.files_only {
-                    write_path_line(w.out_buf, p.data, p.bytes, opts)
+                    @unsafe(write_path_line(w.out_buf, p.data, p.bytes, opts))
                     w.matched_any = true
                     w.files_searched++
                 } else {
@@ -139,17 +132,23 @@ fn main(args: Array[String]) i32 {
         let elapsed_ns = time.mono_ns() - t0
         let sum_buf = ByteBuffer.new(512)
         json_emit_summary(sum_buf, elapsed_ns, w.files_searched, w.files_matched, w.bytes_searched, w.bytes_printed, w.lines_matched, w.submatches_matched)
-        sys_write_all(1, sum_buf.data, sum_buf.length)
+        io.write_all(io.stdout(), sum_buf) _
     } else if opts.stats {
         let elapsed_ns = time.mono_ns() - t0
         let ms = elapsed_ns.to(f64) / 1000000.0
-        let s = "\n" +
-            w.lines_matched.to_string() + " matched lines\n" +
-            w.files_matched.to_string() + " files contained matches\n" +
-            w.files_searched.to_string() + " files searched\n" +
-            w.bytes_searched.to_string() + " bytes searched\n" +
-            ms.to_string() + " ms elapsed\n"
-        sys_write_all(1, s.data, s.bytes)
+        let sb = ByteBuffer.new(256)
+        sb.write_byte('\n')
+        sb.write_uint_ascii(w.lines_matched)
+        sb.write_string(" matched lines\n")
+        sb.write_uint_ascii(w.files_matched)
+        sb.write_string(" files contained matches\n")
+        sb.write_uint_ascii(w.files_searched)
+        sb.write_string(" files searched\n")
+        sb.write_uint_ascii(w.bytes_searched)
+        sb.write_string(" bytes searched\n")
+        sb.write_f64_ascii_shortest(ms)
+        sb.write_string(" ms elapsed\n")
+        io.write_all(io.stdout(), sb) _
     }
 
     let had_error = w.had_error
@@ -157,7 +156,7 @@ fn main(args: Array[String]) i32 {
     let code: i32 = (opts.quiet && matched_any) ? 0 : (had_error ? 2 : (matched_any ? 0 : 1))
     #if OS == "linux"
     // Fast exit skips tearing down arenas/GC after stdout/stderr are flushed
-    sys_fast_exit(code)
+    core.exit_fast(code)
     #else
     w.free_buffers()
     return code
@@ -167,19 +166,19 @@ fn main(args: Array[String]) i32 {
 fn search_stdin(w: WorkerState) {
     let label = "<stdin>"
     #if OS == "linux"
-    search_open_fd(w, 0, label.data, label.bytes, true, null)
+    @unsafe(search_open_fd(w, 0, label.data, label.bytes, true, null))
     #else
     let buf = ByteBuffer.new(65536)
     let tmp: [u8 x 16384] = @undefined
+    let tmp_view: local mut &[u8] = tmp
     while true {
-        let view = mem.view_mut[u8](@ref(tmp), 16384)
-        let n = io.stdin().read(view) ! break
+        let n = io.stdin().read(tmp_view) ! break
         if n == 0 : break
-        buf.write(view.view(0, n))
+        buf.write(tmp_view.view(0, n))
     }
     w.files_searched++
     w.bytes_searched += buf.length
-    let matched, mlines = search_whole_buffer(w, label.data, label.bytes, buf.data, buf.length, true)
+    let matched, mlines = @unsafe(search_whole_buffer(w, label.data, label.bytes, buf.data, buf.length, true))
     if matched {
         w.matched_any = true
         w.files_matched++

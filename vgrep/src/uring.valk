@@ -40,9 +40,12 @@ value OP_READ (22)
 value SQE_FIXED_FILE (1)
 value SQE_IO_LINK (4)
 
+value MAP_PRIVATE (2)
 value MAP_ANONYMOUS (0x20)
 value PROT_RW (3)
 
+extern fn mmap(address: ?ptr, length: uint, prot: i32, flags: i32, fd: i32, offset: int) ptr;
+extern fn munmap(address: ptr, length: uint) i32;
 extern fn io_uring_queue_init(entries: u32, ring: *ext.io_uring, flags: u32) i32;
 extern fn io_uring_queue_init_params(entries: u32, ring: *ext.io_uring, params: ptr) i32;
 extern fn io_uring_queue_exit(ring: *ext.io_uring);
