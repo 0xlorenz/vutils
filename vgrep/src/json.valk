@@ -1,6 +1,7 @@
 @unsafe
 
 use valk.crypto
+use valk.mem
 
 // ============================================================================
 // Ripgrep-compatible JSON Lines (`--json`) emitter
@@ -91,7 +92,7 @@ fn hex_digit_lower(v: u8) u8 $inline {
         out.write_byte('}')
     } else {
         out.write_string("{\"bytes\":\"")
-        let view: local &[u8] = [u8]{ owner: null, data: p.@cast(*[u8]), length: len }
+        let view = mem.view[u8](p, len)
         crypto.base64_encode_into(view, out) _
         out.write_string("\"}")
     }

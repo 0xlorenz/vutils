@@ -1115,11 +1115,16 @@ fn walk_dir_portable(
     in_repo: bool
 ) {
     let opts = w.opts
-    let entries = fs.files_in(dir_path, false, true, true, false)
+    let iter = fs.read_dir(dir_path) ! return
+    let entries = Array[fs.DirEntryInfo]{}
     let has_git = false
-    each entries as e {
-        if e == ".git" : has_git = true
+    while true {
+        let e = iter.next_with_kind() ! break
+        if !isset(e) : break
+        if e.name == ".git" : has_git = true
+        entries.append(e)
     }
+    iter.close() _
     let child_in_repo = in_repo || has_git
     let cur_ig = parent_ig
     if !opts.no_ignore {
@@ -1148,11 +1153,12 @@ fn walk_dir_portable(
     }
 
     let can_descend = depth + 1 < MAX_WALK_DEPTH && (!opts.has_max_depth || depth + 1 < opts.max_depth)
-    each entries as name {
+    each entries as entry {
+        let name = entry.name
         if name == ".git" : continue
         if !opts.hidden && name.bytes > 0 && name.get(0) == '.' : continue
         let full = fs.add(dir_path, name)
-        let is_dir = fs.is_dir(full)
+        let is_dir = entry.kind == .dir ? true : (entry.kind == .file ? false : fs.is_dir(full))
         if !is_dir {
             let lid = detect_language(name.data, name.bytes)
             if lid < 0 : continue

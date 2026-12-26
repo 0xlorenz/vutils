@@ -1,4 +1,5 @@
 @unsafe
+use valk.mem
 
 struct FileCounts {
     + blanks: uint (0)
@@ -16,7 +17,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_has_nul(data: ptr, len: uint) bool {
     let chk = len < 8192 ? len : 8192
     if chk == 0 : return false
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: chk }
+    let view = mem.view[u8](data, chk)
     let zero64 = $splat[u8x64](0)
     let i: uint = 0
     if chk >= 512 {
@@ -45,7 +46,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // Fast 64-lane SIMD forward scan for 1 byte (e.g. '\n')
 fn simd_find1(data: ptr, from: uint, to: uint, c0: u8) uint $inline {
     if from >= to : return to
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let view = mem.view[u8](data, to)
     let v0 = $splat[u8x64](c0)
     let i = from
     while i + 64 <= to {
@@ -63,7 +64,7 @@ fn simd_find1(data: ptr, from: uint, to: uint, c0: u8) uint $inline {
 // Fast 64-lane SIMD forward scan for any of 2 bytes (e.g. '\n' or '*' inside block comments)
 fn simd_find2(data: ptr, from: uint, to: uint, c0: u8, c1: u8) uint $inline {
     if from >= to : return to
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let view = mem.view[u8](data, to)
     let v0 = $splat[u8x64](c0)
     let v1 = $splat[u8x64](c1)
     let i = from
@@ -84,7 +85,7 @@ fn simd_find2(data: ptr, from: uint, to: uint, c0: u8, c1: u8) uint $inline {
 // Fast 64-lane SIMD forward scan for any of 3 bytes (e.g. '\n', '"', '\\' inside strings)
 fn simd_find3(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8) uint $inline {
     if from >= to : return to
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let view = mem.view[u8](data, to)
     let v0 = $splat[u8x64](c0)
     let v1 = $splat[u8x64](c1)
     let v2 = $splat[u8x64](c2)
@@ -106,7 +107,7 @@ fn simd_find3(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8) uint $inl
 // Fast 64-lane SIMD forward scan for any of 4 bytes (e.g. '\n', '/', '"', '\'' in C-style code)
 fn simd_find4(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8, c3: u8) uint $inline {
     if from >= to : return to
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let view = mem.view[u8](data, to)
     let v0 = $splat[u8x64](c0)
     let v1 = $splat[u8x64](c1)
     let v2 = $splat[u8x64](c2)
@@ -133,7 +134,7 @@ fn simd_find4(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8, c3: u8) u
 // ============================================================================
 fn count_plain_simd(data: ptr, len: uint) (uint, uint) {
     if len == 0 : return (0, 0)
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let vsp = $splat[u8x64](' ')
     let vtb = $splat[u8x64]('\t')
@@ -203,7 +204,7 @@ fn count_plain_simd(data: ptr, len: uint) (uint, uint) {
 // ============================================================================
 fn count_single_line_comment(data: ptr, len: uint, cch: u8) (uint, uint, uint) {
     if len == 0 : return (0, 0, 0)
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let vsp = $splat[u8x64](' ')
     let vtb = $splat[u8x64]('\t')
@@ -296,7 +297,7 @@ fn count_single_line_comment(data: ptr, len: uint, cch: u8) (uint, uint, uint) {
 // ============================================================================
 fn count_c_style(data: ptr, len: uint, allow_line: bool, nested: bool) (uint, uint, uint) {
     if len == 0 : return (0, 0, 0)
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let vsp = $splat[u8x64](' ')
     let vtb = $splat[u8x64]('\t')

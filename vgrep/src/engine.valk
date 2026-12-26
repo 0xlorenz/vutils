@@ -1043,7 +1043,7 @@ fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) 
 fn regex_match_line_direct(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool $inline {
     let re = eng.ensure_regex()
     if !isset(re) : return false
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(ls).@cast(*[u8]), length: le - ls }
+    let view = mem.view[u8](data.@offset(ls), le - ls)
     return re.is_match(view)
 }
 // Check if a single line [ls..le) matches the engine (handles -w, -x, regex, etc.)
@@ -1099,7 +1099,7 @@ fn line_has_match(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool {
     if isset(pref) {
         if find_needle_in(pref, eng.ignore_case, data, ls, le) >= le : return false
     }
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(ls).@cast(*[u8]), length: le - ls }
+    let view = mem.view[u8](data.@offset(ls), le - ls)
     return re.is_match(view)
 }
 
@@ -1879,7 +1879,7 @@ fn write_heading(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: CliOption
 
 fn write_raw_bytes(out: ByteBuffer, p: ptr, len: uint) $inline {
     if len == 0 : return
-    let view: local &[u8] = [u8]{ owner: null, data: p.@cast(*[u8]), length: len }
+    let view = mem.view[u8](p, len)
     out.write(view)
 }
 

@@ -1118,16 +1118,16 @@ fn run_find_worker(
         let cur_ig = sig[idx]; sig.remove(idx)
 
         let iter = fs.read_dir(dpath) ! { w.emit_error(dpath + ": failed to open directory"); continue }
-        let names = Array[String]{}
+        let entries = Array[fs.DirEntryInfo]{}
         let has_git = false; let has_gi = false; let has_ig = false; let has_fdi = false
         while true {
-            let entry = iter.next() ! break
+            let entry = iter.next_with_kind() ! break
             if !isset(entry) : break
-            if entry == ".git" : has_git = true
-            else if entry == ".gitignore" : has_gi = true
-            else if entry == ".ignore" : has_ig = true
-            else if entry == ".fdignore" : has_fdi = true
-            names.append(entry)
+            if entry.name == ".git" : has_git = true
+            else if entry.name == ".gitignore" : has_gi = true
+            else if entry.name == ".ignore" : has_ig = true
+            else if entry.name == ".fdignore" : has_fdi = true
+            entries.append(entry)
         }
         iter.close() _
         if has_git : in_repo = true
@@ -1141,11 +1141,12 @@ fn run_find_worker(
             if child_ig.has_rules : dir_ig = child_ig
         }
 
-        each names as name {
+        each entries as entry {
+            let name = entry.name
             if name == ".git" && !opts.no_ignore : continue
             let full = fs.add(dpath, name)
-            let is_dir = fs.is_dir(full)
-            let kind: u8 = is_dir ? KIND_DIR : KIND_REG
+            let is_dir = entry.kind == .dir ? true : (entry.kind == .file ? false : fs.is_dir(full))
+            let kind: u8 = entry.kind == .link ? KIND_LNK : (is_dir ? KIND_DIR : KIND_REG)
             let is_dot = name.bytes > 0 && name.get(0) == '.'
             let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check_lazy(drel.data, drel.bytes, name.data, name.bytes, is_dir, w.rel_buf)
             if verdict == 1 : continue

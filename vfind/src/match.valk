@@ -313,7 +313,7 @@ class SingleMatcher {
         }
         let re = this.ensure_regex()
         if !isset(re) : return false
-        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        let view = mem.view[u8](data, len)
         return re.is_match(view)
     }
 }

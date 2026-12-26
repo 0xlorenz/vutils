@@ -90,7 +90,7 @@ class PrefixFdReader is io.Reader {
     while !eof || buf_len > 0 {
         if !eof {
             while buf_len < cap {
-                let slice: local mut &[u8] = [u8]{ owner: null, data: buf.@offset(buf_len).@cast(*[u8]), length: cap - buf_len }
+                let slice = mem.view_mut[u8](buf.@offset(buf_len), cap - buf_len)
                 let nr = dec.read(slice) ! {
                     w.emit_error(String.copy_from_ptr(path_ptr, path_len) + ": decompression error")
                     mem.free(buf)

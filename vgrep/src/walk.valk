@@ -294,6 +294,7 @@ fn raw_get_u32(p: ptr) uint $inline {
         | (@ptrv(p, u8, 3).to(uint) << 24)
 }
 
+#if OS == "linux"
 fn alloc_raw_file_batch(
     dir_path_p: ptr,
     dir_path_len: uint,
@@ -344,6 +345,7 @@ fn alloc_raw_file_batch(
     }
     return p.@cast(uint)
 }
+#end
 
 // ============================================================================
 // Search a buffer already in memory (single-read fast path or whole file)
@@ -492,6 +494,12 @@ fn write_count_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, cnt: uint, o
 // 2. If n == 65536: check NUL immediately; if binary skip without reading rest!
 // 3. Read up to 256 KiB; if still not EOF, stream in 256 KiB L2-resident chunks!
 // ============================================================================
+class MatchChunk {
+    + start: uint
+    + end: uint
+    + rel_line: uint
+}
+
 #if OS == "linux"
 
 fn search_open_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, is_explicit: bool, stop_stats: ?imut AtomicWalkStats) {
@@ -759,12 +767,6 @@ fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initi
 // Ripgrep is single-threaded on a single large file; we split the mapped (or
 // pread) file along line boundaries across all CPU cores!
 // ============================================================================
-class MatchChunk {
-    + start: uint
-    + end: uint
-    + rel_line: uint
-}
-
 class SingleFileSliceResult {
     + slice_idx: uint
     + matched: bool (false)

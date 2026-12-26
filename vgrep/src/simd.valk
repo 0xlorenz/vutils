@@ -44,7 +44,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_find_nul(data: ptr, from: uint, to: uint) uint {
     if from >= to : return to
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let i: uint = 0
     let zero64 = $splat[u8x64](0)
 
@@ -114,7 +114,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_find_byte(data: ptr, from: uint, to: uint, ch: u8) uint {
     if from >= to : return to
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let i: uint = 0
     let needle64 = $splat[u8x64](ch)
 
@@ -171,7 +171,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_rfind_byte(data: ptr, from: uint, to: uint, ch: u8) uint {
     if from >= to : return to
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let end = len
 
     let needle64 = $splat[u8x64](ch)
@@ -202,7 +202,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_count_byte(data: ptr, from: uint, to: uint, ch: u8) uint {
     if from >= to : return 0
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let i: uint = 0
     let total: uint = 0
     let needle64 = $splat[u8x64](ch)
@@ -254,7 +254,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if target == '\n' {
         return simd_count_byte(data, 0, len, '\n')
     }
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let vtg = $splat[u8x64](target)
     let i: uint = 0
@@ -298,7 +298,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if nlen == 1 : return simd_find_byte(data, from, to, b1)
 
     let last_start = to - nlen
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let view = mem.view[u8](data, to)
     let v1 = $splat[u8x64](b1)
     let v2 = $splat[u8x64](b2)
     let i = from
@@ -406,7 +406,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if mask == 0 : return simd_find_byte(data, from, to, lo)
     if from >= to : return to
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let vlo = $splat[u8x64](lo)
     let vmask = $splat[u8x64](mask)
     let i: uint = 0
@@ -439,7 +439,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if nlen == 1 : return simd_find_byte_fold(data, from, to, b1, m1)
 
     let last_start = to - nlen
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let view = mem.view[u8](data, to)
     let v1 = $splat[u8x64](b1)
     let vm1 = $splat[u8x64](m1)
     let v2 = $splat[u8x64](b2)
@@ -533,7 +533,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_find_any2(data: ptr, from: uint, to: uint, c0: u8, c1: u8) uint {
     if from >= to : return to
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let v0 = $splat[u8x64](c0)
     let v1 = $splat[u8x64](c1)
     let i: uint = 0
@@ -555,7 +555,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_find_any3(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8) uint {
     if from >= to : return to
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let v0 = $splat[u8x64](c0)
     let v1 = $splat[u8x64](c1)
     let v2 = $splat[u8x64](c2)
@@ -583,7 +583,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if from >= to : return to
     let len = to - from
     let span: u8 = hi - lo
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
+    let view = mem.view[u8](data.@offset(from), len)
     let vlo = $splat[u8x64](lo)
     let vspan = $splat[u8x64](span)
     let i: uint = 0
@@ -622,7 +622,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     let end = has_next ? (to > 0 ? to - 1 : 0) : to
     if start >= end : return to
 
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: to }
+    let view = mem.view[u8](data, to)
     let vch = $splat[u8x64](ch)
     let vplo = $splat[u8x64](plo)
     let vpspan = $splat[u8x64](phi - plo)
@@ -716,9 +716,9 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_teddy1_avx2(data: ptr, from: uint, to: uint, lo_tbl: ptr, hi_tbl: ptr) uint $target_avx2 {
     if from >= to : return to
     let len = to - from
-    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(from).@cast(*[u8]), length: len }
-    let lo_view: local &[u8] = [u8]{ owner: null, data: lo_tbl.@cast(*[u8]), length: 32 }
-    let hi_view: local &[u8] = [u8]{ owner: null, data: hi_tbl.@cast(*[u8]), length: 32 }
+    let view = mem.view[u8](data.@offset(from), len)
+    let lo_view = mem.view[u8](lo_tbl, 32)
+    let hi_view = mem.view[u8](hi_tbl, 32)
     let t_lo = $load[u8x32](lo_view, 0)
     let t_hi = $load[u8x32](hi_view, 0)
     let mask_0f = $splat[u8x32](0x0f)
@@ -755,11 +755,11 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 
 + fn simd_teddy2_avx2(data: ptr, from: uint, limit: uint, total_end: uint, lo0_tbl: ptr, hi0_tbl: ptr, lo1_tbl: ptr, hi1_tbl: ptr) uint $target_avx2 {
     if from >= limit : return limit
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: total_end }
-    let lo0_v: local &[u8] = [u8]{ owner: null, data: lo0_tbl.@cast(*[u8]), length: 32 }
-    let hi0_v: local &[u8] = [u8]{ owner: null, data: hi0_tbl.@cast(*[u8]), length: 32 }
-    let lo1_v: local &[u8] = [u8]{ owner: null, data: lo1_tbl.@cast(*[u8]), length: 32 }
-    let hi1_v: local &[u8] = [u8]{ owner: null, data: hi1_tbl.@cast(*[u8]), length: 32 }
+    let view = mem.view[u8](data, total_end)
+    let lo0_v = mem.view[u8](lo0_tbl, 32)
+    let hi0_v = mem.view[u8](hi0_tbl, 32)
+    let lo1_v = mem.view[u8](lo1_tbl, 32)
+    let hi1_v = mem.view[u8](hi1_tbl, 32)
     let t_lo0 = $load[u8x32](lo0_v, 0)
     let t_hi0 = $load[u8x32](hi0_v, 0)
     let t_lo1 = $load[u8x32](lo1_v, 0)
@@ -832,13 +832,13 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     hi2_tbl: ptr
 ) uint $target_avx2 {
     if from >= limit : return limit
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: total_end }
-    let lo0_v: local &[u8] = [u8]{ owner: null, data: lo0_tbl.@cast(*[u8]), length: 32 }
-    let hi0_v: local &[u8] = [u8]{ owner: null, data: hi0_tbl.@cast(*[u8]), length: 32 }
-    let lo1_v: local &[u8] = [u8]{ owner: null, data: lo1_tbl.@cast(*[u8]), length: 32 }
-    let hi1_v: local &[u8] = [u8]{ owner: null, data: hi1_tbl.@cast(*[u8]), length: 32 }
-    let lo2_v: local &[u8] = [u8]{ owner: null, data: lo2_tbl.@cast(*[u8]), length: 32 }
-    let hi2_v: local &[u8] = [u8]{ owner: null, data: hi2_tbl.@cast(*[u8]), length: 32 }
+    let view = mem.view[u8](data, total_end)
+    let lo0_v = mem.view[u8](lo0_tbl, 32)
+    let hi0_v = mem.view[u8](hi0_tbl, 32)
+    let lo1_v = mem.view[u8](lo1_tbl, 32)
+    let hi1_v = mem.view[u8](hi1_tbl, 32)
+    let lo2_v = mem.view[u8](lo2_tbl, 32)
+    let hi2_v = mem.view[u8](hi2_tbl, 32)
     let t_lo0 = $load[u8x32](lo0_v, 0)
     let t_hi0 = $load[u8x32](hi0_v, 0)
     let t_lo1 = $load[u8x32](lo1_v, 0)
@@ -927,13 +927,13 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     hi2_tbl: ptr
 ) uint $target_avx512bw {
     if from >= limit : return limit
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: total_end }
-    let lo0_v: local &[u8] = [u8]{ owner: null, data: lo0_tbl.@cast(*[u8]), length: 64 }
-    let hi0_v: local &[u8] = [u8]{ owner: null, data: hi0_tbl.@cast(*[u8]), length: 64 }
-    let lo1_v: local &[u8] = [u8]{ owner: null, data: lo1_tbl.@cast(*[u8]), length: 64 }
-    let hi1_v: local &[u8] = [u8]{ owner: null, data: hi1_tbl.@cast(*[u8]), length: 64 }
-    let lo2_v: local &[u8] = [u8]{ owner: null, data: lo2_tbl.@cast(*[u8]), length: 64 }
-    let hi2_v: local &[u8] = [u8]{ owner: null, data: hi2_tbl.@cast(*[u8]), length: 64 }
+    let view = mem.view[u8](data, total_end)
+    let lo0_v = mem.view[u8](lo0_tbl, 64)
+    let hi0_v = mem.view[u8](hi0_tbl, 64)
+    let lo1_v = mem.view[u8](lo1_tbl, 64)
+    let hi1_v = mem.view[u8](hi1_tbl, 64)
+    let lo2_v = mem.view[u8](lo2_tbl, 64)
+    let hi2_v = mem.view[u8](hi2_tbl, 64)
     let t_lo0 = $load[u8x64](lo0_v, 0)
     let t_hi0 = $load[u8x64](hi0_v, 0)
     let t_lo1 = $load[u8x64](lo1_v, 0)

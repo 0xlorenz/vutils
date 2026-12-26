@@ -1,4 +1,6 @@
+#if OS == "linux"
 @unsafe
+#end
 
 use valk.core
 use valk.ext

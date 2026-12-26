@@ -1094,7 +1094,7 @@ fn eval_builtin(ctx: EvalCtx, name: String, args: Array[Expr], val: u32, out: Ar
         let sp, sl = doc.str_slice(val)
         let pat = doc.node_to_string(pats[0])
         let rx = regex.Regex.new(pat, flags) ! { ctx.fail("invalid regex in test(): " + pat); return }
-        let view: local &[u8] = [u8]{ owner: null, data: sp.@cast(*[u8]), length: sl }
+        let view = mem.view[u8](sp, sl)
         let m = rx.is_match(view)
         out.append(doc.make_bool(m))
         return

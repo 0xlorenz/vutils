@@ -104,18 +104,18 @@ extern fn _exit(code: i32) void $exit;
 
 + fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
     if len == 0 : return true
-    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: len }
+    let view = mem.view[u8](buf, len)
     if fd == 1 {
-        io.write_all(io.stdout, view) ! return false
+        io.write_all(io.stdout(), view) ! return false
         return true
     }
-    io.write_all(io.stderr, view) ! return false
+    io.write_all(io.stderr(), view) ! return false
     return true
 }
 
 + fn sys_read_stdin(buf: ptr, size: uint) int {
-    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: size }
-    let n = io.read(io.stdin, view) ! return -1
+    let view = mem.view_mut[u8](buf, size)
+    let n = io.stdin().read(view) ! return -1
     return n.to(int)
 }
 

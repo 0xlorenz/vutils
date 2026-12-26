@@ -503,7 +503,7 @@ fn last_slash_idx(s: String) uint {
 
 + fn write_raw_bytes(out: ByteBuffer, p: ptr, len: uint) $inline {
     if len == 0 : return
-    let view: local &[u8] = [u8]{ owner: null, data: p.@cast(*[u8]), length: len }
+    let view = mem.view[u8](p, len)
     out.write(view)
 }
 

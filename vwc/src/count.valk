@@ -1,4 +1,5 @@
 @unsafe
+use valk.mem
 
 // ============================================================================
 // 64-Lane SIMD Line, Word, Character, Byte, and Max-Line-Length Kernels
@@ -30,7 +31,7 @@ value WANT_MAX_L (16)
 // ============================================================================
 + fn count_lines_simd(data: ptr, len: uint) uint {
     if len == 0 : return 0
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let total: uint = 0
     let i: uint = 0
@@ -64,7 +65,7 @@ value WANT_MAX_L (16)
 // ============================================================================
 + fn count_chars_and_lines_simd(data: ptr, len: uint, want_lines: bool) (uint, uint) {
     if len == 0 : return (0, 0)
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let vc0 = $splat[u8x64](0xC0)
     let v80 = $splat[u8x64](0x80)
@@ -175,7 +176,7 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
 
 + fn count_lwc_simd(data: ptr, len: uint, want_chars: bool, c: *WcCounts) {
     if len == 0 : return
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let vsp  = $splat[u8x64](' ')
     let vnl  = $splat[u8x64]('\n')
     let v09  = $splat[u8x64](0x09)
@@ -282,7 +283,7 @@ fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcC
 // ============================================================================
 + fn count_max_line_simd(data: ptr, len: uint, c: *WcCounts) {
     if len == 0 : return
-    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let view = mem.view[u8](data, len)
     let v20 = $splat[u8x64](0x20)
     let v7e = $splat[u8x64](0x7E)
 

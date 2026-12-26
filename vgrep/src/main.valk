@@ -4,6 +4,7 @@ use valk.core
 use valk.fs
 use valk.io
 use valk.time
+use valk.mem
 
 fn main(args: Array[String]) i32 {
     sys_ignore_sigpipe_default()
@@ -169,8 +170,8 @@ fn search_stdin(w: WorkerState) {
     let buf = ByteBuffer.new(65536)
     let tmp: [u8 x 16384] = @undefined
     while true {
-        let view: local mut &[u8] = [u8]{ owner: null, data: @ref(tmp).@cast(*[u8]), length: 16384 }
-        let n = io.stdin.read(view) ! break
+        let view = mem.view_mut[u8](@ref(tmp), 16384)
+        let n = io.stdin().read(view) ! break
         if n == 0 : break
         buf.write(view.view(0, n))
     }

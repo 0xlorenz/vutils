@@ -218,11 +218,7 @@ class DuTree {
             let old_sz = this.totals_cap * size_of(BucketTotals)
             let new_sz = ncap * size_of(BucketTotals)
             this.totals = mem.resize(this.totals, old_sz, new_sz)
-            // Zero newly added region
-            let z = this.totals.@offset(old_sz)
-            let zi: uint = 0
-            let zlen = new_sz - old_sz
-            while zi < zlen { @ptrv(z, u8, zi) = 0; zi++ }
+            mem.clear_bytes(this.totals.@offset(old_sz), new_sz - old_sz)
             this.totals_cap = ncap
         }
         let nbuf = mem.alloc(name_len + 1)
@@ -443,10 +439,7 @@ class DuWorker {
         let old_sz = this.buckets_cap * size_of(BucketTotals)
         let new_sz = ncap * size_of(BucketTotals)
         this.buckets = mem.resize(this.buckets, old_sz, new_sz)
-        let z = this.buckets.@offset(old_sz)
-        let zi: uint = 0
-        let zlen = new_sz - old_sz
-        while zi < zlen { @ptrv(z, u8, zi) = 0; zi++ }
+        mem.clear_bytes(this.buckets.@offset(old_sz), new_sz - old_sz)
         this.buckets_cap = ncap
     }
 
@@ -1200,18 +1193,22 @@ fn walk_dir_portable(
     bid: u32,
     opts: CliOptions
 ) {
-    let entries = fs.files_in(dir_path, false, true, true, false)
+    let iter = fs.read_dir(dir_path) ! return
     let max_d = opts.max_depth
-    each entries as name {
+    while true {
+        let entry = iter.next_with_kind() ! break
+        if !isset(entry) : break
+        let name = entry.name
         let full = fs.add(dir_path, name)
         if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, full.data, full.bytes, name.data, name.bytes) : continue
-        if fs.is_dir(full) {
+        let is_dir = entry.kind == .dir ? true : (entry.kind == .file ? false : fs.is_dir(full))
+        if is_dir {
             let cbid = bid
             if depth + 1 <= max_d : cbid = tree.add_node(bid, (depth + 1).to(u16), true, name.data, name.bytes, full.data, full.bytes)
             w.add_to_bucket(cbid.to(uint), 0, 0, 1)
             if depth + 1 < MAX_WALK_DEPTH : walk_dir_portable(tree, w, full, depth + 1, cbid, opts)
         } else {
-            let sz = fs.size(full)
+            let sz = fs.size(full) ! 0
             if (opts.show_all || (depth == 0 && (opts.output_format == OutputFormat.table || opts.output_format == OutputFormat.tree))) && depth + 1 <= max_d {
                 let fbid = tree.add_node(bid, (depth + 1).to(u16), false, name.data, name.bytes, full.data, full.bytes)
                 w.add_to_bucket(fbid.to(uint), sz, 1, 0)
@@ -1220,6 +1217,7 @@ fn walk_dir_portable(
             }
         }
     }
+    iter.close() _
 }
 
 fn scan_root_portable(root_path: String, opts: CliOptions) (bool, Array[NodeEntry]) {
@@ -1232,7 +1230,7 @@ fn scan_root_portable(root_path: String, opts: CliOptions) (bool, Array[NodeEntr
         let single = NodeEntry {
             id: 0, parent_id: 0, depth: 0, is_dir: false,
             name: root_path, path: root_path,
-            bytes: fs.size(root_path), files: 1, dirs: 0
+            bytes: fs.size(root_path) ! 0, files: 1, dirs: 0
         }
         return (true, Array[NodeEntry]{ single })
     }

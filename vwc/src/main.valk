@@ -219,7 +219,19 @@ fn count_file_path(path: String, flags: u32, nthreads: uint, allow_par_single: b
         return FileWcResult { ok: false, is_dir: true }
     }
     if flags == WANT_BYTES && fs.exists(path) {
-        return FileWcResult { counts: WcCounts { bytes: fs.size(path) }, ok: true }
+        return FileWcResult { counts: WcCounts { bytes: fs.size(path) ! 0 }, ok: true }
+    }
+    let mapped = fs.mmap(path) ! null
+    if isset(mapped) {
+        let view = mapped.view()
+        let c = (allow_par_single && view.length >= PAR_SINGLE_FILE_MIN && nthreads > 1)
+            ? count_mmap_parallel(view.data, view.length, flags, nthreads)
+            : WcCounts {}
+        if !(allow_par_single && view.length >= PAR_SINGLE_FILE_MIN && nthreads > 1) {
+            count_buffer_flags(view.data, view.length, flags, @ref(c))
+        }
+        mapped.close() _
+        return FileWcResult { counts: c, ok: true }
     }
     let data = fs.read(path) ! {
         let msg = "vwc: " + path + ": cannot open file\n"
@@ -271,7 +283,7 @@ fn load_files0(src_path: String) (bool, Array[String]) {
             let n = sys_read_stdin(tmp, 65536)
             #end
             if n <= 0 : break
-            let view: local &[u8] = [u8]{ owner: null, data: tmp.@cast(*[u8]), length: n.to(uint) }
+            let view = mem.view[u8](tmp, n.to(uint))
             buf.write(view)
         }
         mem.free(tmp)

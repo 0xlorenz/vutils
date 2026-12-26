@@ -2,6 +2,7 @@
 
 use valk.ext
 use valk.io
+use valk.fs
 use valk.core
 use valk.mem
 
@@ -170,22 +171,26 @@ extern fn snprintf(buf: ptr, size: uint, fmt: ptr, ...) i32;
 + fn sys_sched_yield() {}
 + fn sys_ignore_sigpipe_default() {}
 
+#if OS != "win"
+extern fn isatty(fd: i32) i32;
+#end
+
 + fn sys_is_tty(fd: i32) bool {
     #if OS == "win"
     return false
     #else
-    return ext.isatty(fd) != 0
+    return isatty(fd) != 0
     #end
 }
 
 + fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
     if len == 0 : return true
-    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: len }
+    let view = mem.view[u8](buf, len)
     if fd == 1 {
-        io.write_all(io.stdout, view) ! return false
+        io.write_all(io.stdout(), view) ! return false
         return true
     }
-    io.write_all(io.stderr, view) ! return false
+    io.write_all(io.stderr(), view) ! return false
     return true
 }
 
@@ -199,8 +204,8 @@ extern fn snprintf(buf: ptr, size: uint, fmt: ptr, ...) i32;
             buf = mem.resize(buf, cap, ncap)
             cap = ncap
         }
-        let view: local &[u8] = [u8]{ owner: null, data: buf.@offset(len).@cast(*[u8]), length: cap - len }
-        let n = io.read(io.stdin, view) ! {
+        let view = mem.view_mut[u8](buf.@offset(len), cap - len)
+        let n = io.stdin().read(view) ! {
             mem.free(buf)
             return (false, null.@cast(ptr), 0)
         }
@@ -212,7 +217,7 @@ extern fn snprintf(buf: ptr, size: uint, fmt: ptr, ...) i32;
 
 + fn sys_load_file(path_cstr: ptr) (bool, ptr, uint, bool) {
     let p = String.copy_from_ptr(path_cstr, path_cstr.@cast(cstring).length())
-    let s = valk.fs.read(p) ! return (false, null.@cast(ptr), 0, false)
+    let s = fs.read(p) ! return (false, null.@cast(ptr), 0, false)
     let buf = mem.alloc(s.bytes + 1)
     if s.bytes > 0 : mem.copy_bytes(s.data, buf, s.bytes)
     @ptrv(buf, u8, s.bytes) = 0

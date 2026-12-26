@@ -15,7 +15,7 @@ use valk.mem
 fn simd_find_struct(data: ptr, start: uint, len: uint) uint $inline {
     let i = start
     if i + 64 <= len {
-        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        let view = mem.view[u8](data, len)
         let vq  = $splat[u8x64]('"')
         let vlb = $splat[u8x64]('{')
         let vrb = $splat[u8x64]('}')
@@ -643,7 +643,7 @@ fn simd_contains_quoted_key(data: ptr, start: uint, len: uint, key: String) bool
     let i = start
     let first_b: u8 = klen > 0 ? key.get(0) : '"'
     if i + 64 <= len {
-        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        let view = mem.view[u8](data, len)
         let vq = $splat[u8x64]('"')
         while i + 64 <= lim {
             let m = $mask_bits($eq($load[u8x64](view, i), vq))

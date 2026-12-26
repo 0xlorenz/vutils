@@ -256,7 +256,7 @@ struct JNode {
         if i - start >= 8 : break
     }
     if i + 64 <= len {
-        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        let view = mem.view[u8](data, len)
         let vsp = $splat[u8x64](' ')
         let vnl = $splat[u8x64]('\n')
         let vtb = $splat[u8x64]('\t')
@@ -282,7 +282,7 @@ struct JNode {
 fn simd_find_str_special(data: ptr, start: uint, len: uint) uint $inline {
     let i = start
     if i + 64 <= len {
-        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        let view = mem.view[u8](data, len)
         let vq = $splat[u8x64]('"')
         let vbs = $splat[u8x64]('\\')
         let vctl = $splat[u8x64](0x20)
@@ -837,7 +837,7 @@ fn tag_rank(t: u8) i32 $inline {
 // ============================================================================
 + fn write_raw(out: ByteBuffer, p: ptr, len: uint) $inline {
     if len == 0 : return
-    let view: local &[u8] = [u8]{ owner: null, data: p.@cast(*[u8]), length: len }
+    let view = mem.view[u8](p, len)
     out.write(view)
 }
 

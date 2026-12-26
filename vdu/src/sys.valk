@@ -3,6 +3,7 @@
 use valk.ext
 use valk.io
 use valk.core
+use valk.mem
 
 value KIND_UNKNOWN (0)
 value KIND_REG (1)
@@ -155,22 +156,26 @@ fn fill_du_stat(st: *ext.libc_stat) DuStat $inline {
 + fn sys_sched_yield() {}
 + fn sys_ignore_sigpipe_default() {}
 
+#if OS != "win"
+extern fn isatty(fd: i32) i32;
+#end
+
 + fn sys_is_tty(fd: i32) bool {
     #if OS == "win"
     return false
     #else
-    return ext.isatty(fd) != 0
+    return isatty(fd) != 0
     #end
 }
 
 + fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
     if len == 0 : return true
-    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: len }
+    let view = mem.view[u8](buf, len)
     if fd == 1 {
-        io.write_all(io.stdout, view) ! return false
+        io.write_all(io.stdout(), view) ! return false
         return true
     }
-    io.write_all(io.stderr, view) ! return false
+    io.write_all(io.stderr(), view) ! return false
     return true
 }
 
