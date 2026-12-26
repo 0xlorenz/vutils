@@ -57,7 +57,7 @@ valk make test
 | 15 MiB `.gz` (`-z -c`) | 5.39 ms | 7.24 ms | **2.54 ms** | 2.12x | 2.85x |
 | 15 MiB `.zst` (`-z -c`) | 6.89 ms | 3.56 ms | **3.48 ms** | 1.98x | 1.02x |
 
-**Binary size (Linux x64, stripped release):** `vgrep` **780 KiB** (portable: **747 KiB**) vs `rg 16.0.0` **3.47 MiB** vs `bgrep 0.1.9` **4.25 MiB**.
+**Binary size (Linux x64):** `vgrep` **780 KiB** (portable: **747 KiB**) vs `rg 16.0.0` **3.47 MiB** vs `bgrep 0.1.9` **4.25 MiB**.
 
 See [vgrep/README.md](./vgrep/README.md) for the full 21-case benchmark suite, architecture notes, and supported CLI flags.
 
@@ -73,7 +73,7 @@ See [vgrep/README.md](./vgrep/README.md) for the full 21-case benchmark suite, a
 | 20k tree all entries | 7.60 ms | 7.44 ms | **2.50 ms** | 3.04x | 2.98x |
 | 20k tree `-S +50k` | 22.49 ms | 11.33 ms | **4.72 ms** | 4.76x | 2.40x |
 
-**Binary size (Linux x64, stripped release):** `vfind` **503 KiB** vs `fd 10.5.2` **3.59 MiB** vs GNU `find` **267 KiB**.
+**Binary size (Linux x64):** `vfind` **503 KiB** vs `fd 10.5.2` **3.59 MiB** vs GNU `find` **267 KiB**.
 
 See [vfind/README.md](./vfind/README.md) for the full benchmark table, architecture notes, and supported CLI flags.
 
@@ -88,7 +88,7 @@ See [vfind/README.md](./vfind/README.md) for the full benchmark table, architect
 | 12k multi-lang (56 MiB) | 54.70 ms | 40.98 ms | **10.16 ms** | 5.38x | 4.03x |
 | 64×500 KiB C files (32 MiB) | 15.06 ms | 17.56 ms | **4.19 ms** | 3.60x | 4.19x |
 
-**Binary size (Linux x64, stripped release):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
+**Binary size (Linux x64):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
 
 See [vloc/README.md](./vloc/README.md) for the full benchmark table, supported languages, and CLI flags.
 
@@ -103,7 +103,7 @@ See [vloc/README.md](./vloc/README.md) for the full benchmark table, supported l
 | 75k repo (`-s -A` apparent) | 149.01 ms | 85.39 ms | 42.67 ms | **17.70 ms** | 8.42x | 4.82x | 2.41x |
 | 30k tree (`-s` summary) | 31.84 ms | 24.25 ms | 10.22 ms | **5.28 ms** | 6.03x | 4.59x | 1.94x |
 
-**Binary size (Linux x64, stripped release):** `vdu` **307 KiB** (portable: **262 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.3 MiB** vs GNU `du 9.12` **143 KiB**.
+**Binary size (Linux x64):** `vdu` **307 KiB** (portable: **262 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.3 MiB** vs GNU `du 9.12` **143 KiB**.
 
 See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture notes, and supported CLI flags.
 
@@ -118,7 +118,7 @@ See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture 
 | 9.2M JSON: compact identity (`-c .`) | 237.45 ms | 331.78 ms | **40.79 ms** | 5.82x | 8.13x |
 | 10.1M NDJSON: `select(.status == 500) \| {...}` (`-c`) | 122.11 ms | 193.16 ms | **3.95 ms** | 30.89x | 48.87x |
 
-**Binary size (Linux x64, stripped release):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.3 MiB**.
+**Binary size (Linux x64):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.3 MiB**.
 
 See [vjq/README.md](./vjq/README.md) for the full 9-case benchmark table, supported filter syntax/builtins, and CLI flags.
 
@@ -134,6 +134,10 @@ See [vjq/README.md](./vjq/README.md) for the full 9-case benchmark table, suppor
 | 161M UTF-8 (`-m` chars) | 373.78 ms | 17.42 ms | **7.98 ms** | 21.46x | 46.83x |
 | 2,194 files (`--files0-from`) | 32.64 ms | 10.24 ms | **2.70 ms** | 3.19x | 12.08x |
 
-**Binary size (Linux x64, stripped release):** `vwc` **236 KiB** (portable: **205 KiB**) vs GNU `wc 9.12` **87 KiB**.
+**Binary size (Linux x64):** `vwc` **236 KiB** (portable: **205 KiB**) vs GNU `wc 9.12` **87 KiB**.
 
 See [vwc/README.md](./vwc/README.md) for the full 9-case benchmark table, SIMD architecture notes, and supported CLI flags.
+
+## Notes
+
+- **Binary sizes:** `valk --release` strips debug symbols out of the box without any extra flags or post-processing. Along with a small runtime and minimal dependencies, this is partially why the binaries are smaller than typical Rust or Go CLI releases (all compared binaries are their standard published/system release builds).

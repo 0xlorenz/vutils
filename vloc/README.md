@@ -59,7 +59,7 @@ vloc [OPTIONS] [PATHS...]
 
 *\*On the `valk` repo, `vloc` reads and parses all 2,204 `.valk` source files (359,118 total lines), whereas `tokei` and `scc` do not recognize `.valk` and skip them.*
 
-**Binary size (Linux x64, stripped release):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
+**Binary size (Linux x64):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
 
 ## Building & Testing
 

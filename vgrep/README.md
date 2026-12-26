@@ -85,7 +85,7 @@ valk make test
 | 20. 15M `.gz -z -c` | 5.39 ms | 7.24 ms | **2.54 ms** | 2.12x | 2.85x |
 | 21. 15M `.zst -z -c` | 6.89 ms | 3.56 ms | **3.48 ms** | 1.98x | 1.02x |
 
-**Binary size (Linux x64, stripped release):** `vgrep` **780 KiB** (`vgrep-portable`: **747 KiB**) vs `rg 16.0.0` **3.47 MiB** vs `bgrep 0.1.9` **4.25 MiB**.
+**Binary size (Linux x64):** `vgrep` **780 KiB** (`vgrep-portable`: **747 KiB**) vs `rg 16.0.0` **3.47 MiB** vs `bgrep 0.1.9` **4.25 MiB**.
 
 ## Project Layout
 

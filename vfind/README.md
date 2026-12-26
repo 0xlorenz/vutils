@@ -65,7 +65,7 @@ valk make test
 | 9. 20k tree literal | 10.13 ms | 6.85 ms | **2.09 ms** | 4.84x | **3.27x** |
 | 10. 20k tree `-S +50k` | 22.49 ms | 11.33 ms | **4.72 ms** | 4.76x | **2.40x** |
 
-**Binary size (Linux x64, stripped release):** `vfind` **503 KiB** vs `fd 10.5.2` **3.59 MiB** vs GNU `find` **267 KiB**.
+**Binary size (Linux x64):** `vfind` **503 KiB** vs `fd 10.5.2` **3.59 MiB** vs GNU `find` **267 KiB**.
 
 ## Project Layout
 

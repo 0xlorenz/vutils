@@ -67,7 +67,7 @@ vdu [OPTIONS] [PATHS...]
 | 30k tree (`-t -d 3` tree) | 32.28 ms | 24.57 ms | 12.90 ms | **5.65 ms** | 5.71x | 4.34x | 2.28x |
 | 30k tree (`-s -A` apparent) | 32.19 ms | 24.44 ms | 10.30 ms | **5.15 ms** | 6.25x | 4.74x | 2.00x |
 
-**Binary size (Linux x64, stripped release):** `vdu` **307 KiB** (portable: **262 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.3 MiB** vs GNU `du 9.12` **143 KiB**.
+**Binary size (Linux x64):** `vdu` **307 KiB** (portable: **262 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.3 MiB** vs GNU `du 9.12` **143 KiB**.
 
 ## Building & Testing
 

@@ -55,7 +55,7 @@ vwc [OPTIONS] [FILES...]
 | 161M UTF-8: chars (`-m`) | 373.78 ms | 17.42 ms | **7.98 ms** | 21.46x | 46.83x |
 | 2,194 files: `--files0-from` (`-lwc`) | 32.64 ms | 10.24 ms | **2.70 ms** | 3.19x | 12.08x |
 
-**Binary size (Linux x64, stripped release):** `vwc` **236 KiB** (portable: **205 KiB**) vs GNU `wc 9.12` **87 KiB**.
+**Binary size (Linux x64):** `vwc` **236 KiB** (portable: **205 KiB**) vs GNU `wc 9.12` **87 KiB**.
 
 ## Building & Testing
 

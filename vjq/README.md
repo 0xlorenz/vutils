@@ -69,7 +69,7 @@ vjq [OPTIONS] [FILTER] [FILES...]
 
 **Peak RSS on 14.9 MiB array:** `vjq` **19.4 MiB** vs `jq 1.8.2` **133.8 MiB** vs `jaq 3.2.0` **195.2 MiB**.
 
-**Binary size (Linux x64, stripped release):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`31 KiB` + `libjq` `423 KiB` + `libonig` `681 KiB`) vs `jaq 3.2.0` **4.3 MiB**.
+**Binary size (Linux x64):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`31 KiB` + `libjq` `423 KiB` + `libonig` `681 KiB`) vs `jaq 3.2.0` **4.3 MiB**.
 
 ## Building & Testing
 
