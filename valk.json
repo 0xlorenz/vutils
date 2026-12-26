@@ -65,12 +65,26 @@
             "dir": "vjq",
             "args": "--debug"
         },
+        "vwc": {
+            "dir": "vwc",
+            "args": "--release --cpu native",
+            "global": true
+        },
+        "vwc-portable": {
+            "dir": "vwc",
+            "args": "--release"
+        },
+        "vwc-debug": {
+            "dir": "vwc",
+            "args": "--debug"
+        },
         "test": [
             "valk build ./vgrep --test --run",
             "valk build ./vfind --test --run",
             "valk build ./vloc --test --run",
             "valk build ./vdu --test --run",
-            "valk build ./vjq --test --run"
+            "valk build ./vjq --test --run",
+            "valk build ./vwc --test --run"
         ]
     }
 }

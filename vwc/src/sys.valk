@@ -1,0 +1,122 @@
+@unsafe
+
+use valk.ext
+use valk.io
+use valk.core
+use valk.mem
+
+#if OS == "linux"
+
+value O_NOCTTY (0c400)
+value PROT_READ (1)
+value MAP_PRIVATE (2)
+value MADV_SEQUENTIAL (2)
+value MADV_HUGEPAGE (14)
+value SC_NPROCESSORS_ONLN (84)
+value SIGPIPE_NUM (13)
+
+extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
+extern fn fstat(fd: i32, statbuf: *ext.libc_stat) i32;
+extern fn close(fd: i32) i32;
+extern fn read(fd: i32, buf: ptr, size: uint) int;
+extern fn write(fd: i32, buf: ptr, size: uint) int;
+extern fn mmap(addr: ptr, len: uint, prot: i32, flags: i32, fd: i32, offset: int) ptr;
+extern fn munmap(addr: ptr, len: uint) i32;
+extern fn madvise(addr: ptr, len: uint, advice: i32) i32;
+extern fn signal(signum: i32, handler: ptr) ptr;
+extern fn sysconf(name: i32) int;
+extern fn _exit(code: i32) void $exit;
+
++ fn sys_cpu_count() uint {
+    let n = sysconf(SC_NPROCESSORS_ONLN)
+    return n > 0 ? n.to(uint) : 1
+}
+
++ fn sys_fast_exit(code: i32) $exit {
+    _exit(code)
+}
+
++ fn sys_ignore_sigpipe_default() {
+    signal(SIGPIPE_NUM, (0).@cast(ptr))
+}
+
++ fn sys_open_ro(path_cstr: ptr) i32 {
+    return openat(ext.AT_FDCWD, path_cstr, ext.O_RDONLY | ext.O_CLOEXEC | O_NOCTTY)
+}
+
++ fn sys_close(fd: i32) {
+    if fd >= 0 : close(fd)
+}
+
++ fn sys_read(fd: i32, buf: ptr, size: uint) int {
+    while true {
+        let n = read(fd, buf, size)
+        if n < 0 && ext.get_errno() == ext.EINTR : continue
+        return n
+    }
+}
+
++ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
+    let off: uint = 0
+    while off < len {
+        let n = write(fd, buf.@offset(off), len - off)
+        if n < 0 {
+            if ext.get_errno() == ext.EINTR : continue
+            return false
+        }
+        if n == 0 : return false
+        off += n.to(uint)
+    }
+    return true
+}
+
+// Returns (ok, is_reg, is_dir, size)
++ fn sys_fstat_info(fd: i32) (bool, bool, bool, uint) {
+    let st: ext.libc_stat = @undefined
+    if fstat(fd, @ref(st)) != 0 : return (false, false, false, 0)
+    let fmt = st.st_mode & ext.S_IFMT
+    let is_reg = fmt == ext.S_IFREG
+    let is_dir = fmt == ext.S_IFDIR
+    let sz: uint = st.st_size > 0 ? st.st_size.to(uint) : 0
+    return (true, is_reg, is_dir, sz)
+}
+
++ fn sys_mmap_ro(fd: i32, sz: uint) ptr {
+    let mp = mmap(null.@cast(ptr), sz, PROT_READ, MAP_PRIVATE, fd, 0)
+    if mp.@cast(int) == -1 : return null.@cast(ptr)
+    madvise(mp, sz, MADV_SEQUENTIAL)
+    if sz >= 2097152 : madvise(mp, sz, MADV_HUGEPAGE)
+    return mp
+}
+
++ fn sys_munmap(p: ptr, sz: uint) {
+    if p.@cast(uint) != 0 && sz > 0 : munmap(p, sz)
+}
+
+#else
+
++ fn sys_cpu_count() uint {
+    let n = core.cpu_thread_count()
+    return n > 0 ? n : 1
+}
+
++ fn sys_ignore_sigpipe_default() {}
+
++ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
+    if len == 0 : return true
+    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: len }
+    if fd == 1 {
+        io.write_all(io.stdout, view) ! return false
+        return true
+    }
+    io.write_all(io.stderr, view) ! return false
+    return true
+}
+
++ fn sys_read_stdin(buf: ptr, size: uint) int {
+    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: size }
+    let n = io.read(io.stdin, view) ! return -1
+    return n.to(int)
+}
+
+#end

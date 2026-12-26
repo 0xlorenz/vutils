@@ -12,6 +12,7 @@
 | [`vloc`](./vloc) | Cross-platform, `tokei`/`scc`-inspired SIMD lines-of-code counter | [vloc/README.md](./vloc/README.md) |
 | [`vdu`](./vdu) | Cross-platform, `dua`/`dust`-inspired parallel disk usage analyzer | [vdu/README.md](./vdu/README.md) |
 | [`vjq`](./vjq) | Cross-platform, `jq`-inspired SIMD JSON processor | [vjq/README.md](./vjq/README.md) |
+| [`vwc`](./vwc) | Cross-platform, GNU `wc`-compatible SIMD line/word/char/byte counter | [vwc/README.md](./vwc/README.md) |
 
 ## Requirements
 
@@ -26,6 +27,7 @@ valk make vfind
 valk make vloc
 valk make vdu
 valk make vjq
+valk make vwc
 
 # Build portable release binaries
 valk make vgrep-portable
@@ -33,6 +35,7 @@ valk make vfind-portable
 valk make vloc-portable
 valk make vdu-portable
 valk make vjq-portable
+valk make vwc-portable
 
 # Run unit tests
 valk make test
@@ -118,3 +121,19 @@ See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture 
 **Binary size (Linux x64, stripped release):** `vjq` **558 KiB** (portable: **533 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.3 MiB**.
 
 See [vjq/README.md](./vjq/README.md) for the full 9-case benchmark table, supported filter syntax/builtins, and CLI flags.
+
+### `vwc`
+
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Output verified byte-for-byte identical to GNU `wc 9.12` across all 9 tested workloads.
+
+| Workload | GNU `wc 9.12` | `vwc` (1T) | `vwc` | 1T vs `wc` | vs `wc` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 126M ASCII (`-lwc`) | 185.10 ms | 10.90 ms | **6.29 ms** | 16.98x | 29.45x |
+| 126M ASCII (`-L` max line) | 183.78 ms | 16.40 ms | **6.90 ms** | 11.21x | 26.62x |
+| 161M UTF-8 (`-lwc`) | 375.26 ms | 34.78 ms | **9.81 ms** | 10.79x | 38.24x |
+| 161M UTF-8 (`-m` chars) | 373.78 ms | 17.42 ms | **7.98 ms** | 21.46x | 46.83x |
+| 2,194 files (`--files0-from`) | 32.64 ms | 10.24 ms | **2.70 ms** | 3.19x | 12.08x |
+
+**Binary size (Linux x64, stripped release):** `vwc` **236 KiB** (portable: **205 KiB**) vs GNU `wc 9.12` **87 KiB**.
+
+See [vwc/README.md](./vwc/README.md) for the full 9-case benchmark table, SIMD architecture notes, and supported CLI flags.

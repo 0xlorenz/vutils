@@ -1,0 +1,159 @@
+value VWC_VERSION ("0.1.0")
+
+enum TotalMode: u8 {
+    auto
+    always
+    only
+    never
+}
+
+class CliOptions {
+    + files: Array[String] (.{})
+    + files0_from: String ("")
+    + has_files0_from: bool (false)
+    + flags: u32 (0)
+    + total_mode: TotalMode (TotalMode.auto)
+    + threads: uint (0)
+    + show_help: bool (false)
+    + show_version: bool (false)
+    + parse_error: String ("")
+}
+
++ fn uint_to_str(v: uint) String {
+    if v == 0 : return "0"
+    let buf: [u8 x 24] = @undefined
+    let idx: uint = 24
+    let n = v
+    while n > 0 {
+        idx--
+        buf[idx] = ('0' + (n % 10)).to(u8)
+        n = n / 10
+    }
+    let out = ""
+    @unsafe { out = String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx) }
+    return out
+}
+
++ fn print_usage() {
+    let h = "vwc " + VWC_VERSION + " - fast SIMD line, word, character, and byte counter\n\n"
+        + "USAGE:\n"
+        + "    vwc [OPTIONS] [FILES...]\n\n"
+        + "OPTIONS:\n"
+        + "    -l, --lines                 Print newline counts\n"
+        + "    -w, --words                 Print word counts\n"
+        + "    -m, --chars                 Print character (UTF-8 codepoint) counts\n"
+        + "    -c, --bytes                 Print byte counts\n"
+        + "    -L, --max-line-length       Print maximum display width of any line\n"
+        + "        --files0-from=FILE      Read NUL-terminated file paths from FILE (- for stdin)\n"
+        + "        --total=WHEN            When to print total line: auto, always, only, never\n"
+        + "    -j, --threads <N>           Worker threads for large/multiple files (0 = auto)\n"
+        + "    -h, --help                  Print help information\n"
+        + "    -V, --version               Print version information\n"
+    @unsafe { sys_write_all(1, h.data, h.bytes) }
+}
+
++ fn print_version() {
+    let v = "vwc " + VWC_VERSION + "\n"
+    @unsafe { sys_write_all(1, v.data, v.bytes) }
+}
+
++ fn parse_cli(args: Array[String]) CliOptions {
+    let opts = CliOptions {}
+    let end_of_flags = false
+    let i: uint = 1
+
+    while i < args.length {
+        let a = args[i]
+        if end_of_flags || a.bytes == 0 || a.get(0) != '-' || a == "-" {
+            opts.files.append(a)
+            i++
+            continue
+        }
+        if a == "--" {
+            end_of_flags = true
+            i++
+            continue
+        }
+
+        if a.starts_with("--") {
+            let key = a
+            let val = ""
+            let has_eq = false
+            let eq_idx = a.index_of("=") ! uint.$max
+            if eq_idx != uint.$max {
+                key = a.range(0, eq_idx)
+                val = a.range(eq_idx + 1, a.bytes - eq_idx - 1)
+                has_eq = true
+            }
+
+            if key == "--help" { opts.show_help = true; return opts }
+            if key == "--version" { opts.show_version = true; return opts }
+            if key == "--lines" { opts.flags = opts.flags | WANT_LINES; i++; continue }
+            if key == "--words" { opts.flags = opts.flags | WANT_WORDS; i++; continue }
+            if key == "--chars" { opts.flags = opts.flags | WANT_CHARS; i++; continue }
+            if key == "--bytes" { opts.flags = opts.flags | WANT_BYTES; i++; continue }
+            if key == "--max-line-length" { opts.flags = opts.flags | WANT_MAX_L; i++; continue }
+
+            if key == "--files0-from" || key == "--total" || key == "--threads" {
+                if !has_eq {
+                    if i + 1 >= args.length { opts.parse_error = "missing value for " + key; return opts }
+                    i++
+                    val = args[i]
+                }
+                if key == "--files0-from" {
+                    opts.files0_from = val
+                    opts.has_files0_from = true
+                } else if key == "--total" {
+                    let q = val.lower()
+                    if q == "auto" : opts.total_mode = TotalMode.auto
+                    else if q == "always" : opts.total_mode = TotalMode.always
+                    else if q == "only" : opts.total_mode = TotalMode.only
+                    else if q == "never" : opts.total_mode = TotalMode.never
+                    else { opts.parse_error = "invalid --total value: " + val; return opts }
+                } else if key == "--threads" {
+                    let t = val.to_uint() ! { opts.parse_error = "invalid --threads: " + val; return opts }
+                    opts.threads = t
+                }
+                i++
+                continue
+            }
+
+            opts.parse_error = "unknown option: " + key
+            return opts
+        }
+
+        // Short flags (bundleable, e.g. -lwc, -lm)
+        let j: uint = 1
+        while j < a.bytes {
+            let ch = a.get(j)
+            if ch == 'h' { opts.show_help = true; return opts }
+            if ch == 'V' { opts.show_version = true; return opts }
+            if ch == 'l' { opts.flags = opts.flags | WANT_LINES; j++; continue }
+            if ch == 'w' { opts.flags = opts.flags | WANT_WORDS; j++; continue }
+            if ch == 'm' { opts.flags = opts.flags | WANT_CHARS; j++; continue }
+            if ch == 'c' { opts.flags = opts.flags | WANT_BYTES; j++; continue }
+            if ch == 'L' { opts.flags = opts.flags | WANT_MAX_L; j++; continue }
+            if ch == 'j' {
+                let val = ""
+                if j + 1 < a.bytes {
+                    val = a.range(j + 1, a.bytes - j - 1)
+                } else {
+                    if i + 1 >= args.length { opts.parse_error = "missing value for -j"; return opts }
+                    i++
+                    val = args[i]
+                }
+                let t = val.to_uint() ! { opts.parse_error = "invalid -j value: " + val; return opts }
+                opts.threads = t
+                break
+            }
+            opts.parse_error = "unknown flag: -" + a.range(j, 1)
+            return opts
+        }
+        i++
+    }
+
+    if opts.flags == 0 {
+        opts.flags = WANT_LINES | WANT_WORDS | WANT_BYTES
+    }
+    return opts
+}

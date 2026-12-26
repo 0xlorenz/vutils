@@ -1,0 +1,365 @@
+@unsafe
+
+// ============================================================================
+// 64-Lane SIMD Line, Word, Character, Byte, and Max-Line-Length Kernels
+// ============================================================================
+
+struct WcCounts {
+    + lines: uint (0)
+    + words: uint (0)
+    + chars: uint (0)
+    + bytes: uint (0)
+    + max_line: uint (0)
+    + cur_line: uint (0)
+    + prev_ws: u64 (1) // 1 if preceding byte was whitespace (for streaming/chunking!)
+}
+
+// Bit flags indicating which counters are requested
+value WANT_LINES (1)
+value WANT_WORDS (2)
+value WANT_CHARS (4)
+value WANT_BYTES (8)
+value WANT_MAX_L (16)
+
++ fn is_ascii_ws(b: u8) bool $inline {
+    return b == ' ' || (b >= 0x09 && b <= 0x0D)
+}
+
+// ============================================================================
+// 1. Ultra-Fast Lines-Only Kernel (4x64B = 256 bytes/iteration!)
+// ============================================================================
++ fn count_lines_simd(data: ptr, len: uint) uint {
+    if len == 0 : return 0
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let vnl = $splat[u8x64]('\n')
+    let total: uint = 0
+    let i: uint = 0
+
+    if len >= 256 {
+        let lim = len - 256
+        while i <= lim {
+            let m0 = $mask_bits($eq($load[u8x64](view, i), vnl))
+            let m1 = $mask_bits($eq($load[u8x64](view, i + 64), vnl))
+            let m2 = $mask_bits($eq($load[u8x64](view, i + 128), vnl))
+            let m3 = $mask_bits($eq($load[u8x64](view, i + 192), vnl))
+            total += m0.count_ones() + m1.count_ones() + m2.count_ones() + m3.count_ones()
+            i += 256
+        }
+    }
+    while i + 64 <= len {
+        let m = $mask_bits($eq($load[u8x64](view, i), vnl))
+        total += m.count_ones()
+        i += 64
+    }
+    while i < len {
+        if @ptrv(data, u8, i) == '\n' : total++
+        i++
+    }
+    return total
+}
+
+// ============================================================================
+// 2. Ultra-Fast UTF-8 Character Count Kernel (4x64B = 256 bytes/iteration!)
+//    UTF-8 continuation bytes satisfy (b & 0xC0) == 0x80.
+// ============================================================================
++ fn count_chars_and_lines_simd(data: ptr, len: uint, want_lines: bool) (uint, uint) {
+    if len == 0 : return (0, 0)
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let vnl = $splat[u8x64]('\n')
+    let vc0 = $splat[u8x64](0xC0)
+    let v80 = $splat[u8x64](0x80)
+    let lines: uint = 0
+    let conts: uint = 0
+    let i: uint = 0
+
+    if len >= 256 {
+        let lim = len - 256
+        while i <= lim {
+            let a0 = $load[u8x64](view, i)
+            let a1 = $load[u8x64](view, i + 64)
+            let a2 = $load[u8x64](view, i + 128)
+            let a3 = $load[u8x64](view, i + 192)
+            let c0 = $mask_bits($eq(a0 & vc0, v80))
+            let c1 = $mask_bits($eq(a1 & vc0, v80))
+            let c2 = $mask_bits($eq(a2 & vc0, v80))
+            let c3 = $mask_bits($eq(a3 & vc0, v80))
+            conts += c0.count_ones() + c1.count_ones() + c2.count_ones() + c3.count_ones()
+            if want_lines {
+                let n0 = $mask_bits($eq(a0, vnl))
+                let n1 = $mask_bits($eq(a1, vnl))
+                let n2 = $mask_bits($eq(a2, vnl))
+                let n3 = $mask_bits($eq(a3, vnl))
+                lines += n0.count_ones() + n1.count_ones() + n2.count_ones() + n3.count_ones()
+            }
+            i += 256
+        }
+    }
+    while i + 64 <= len {
+        let a = $load[u8x64](view, i)
+        conts += $mask_bits($eq(a & vc0, v80)).count_ones()
+        if want_lines : lines += $mask_bits($eq(a, vnl)).count_ones()
+        i += 64
+    }
+    while i < len {
+        let b = @ptrv(data, u8, i)
+        if (b & 0xC0) == 0x80 : conts++
+        if want_lines && b == '\n' : lines++
+        i++
+    }
+    return (lines, len - conts)
+}
+
+// ============================================================================
+// 3. Branchless 64-Lane SIMD Lines + Words (+ optional Chars) Kernel!
+//    Uses exact bitmask word-start transition:
+//      ws_m = mask(v == ' ' | (v - 9) < 5)
+//      words += (~ws_m & ((ws_m << 1) | prev_ws)).count_ones()
+//      prev_ws = ws_m >> 63
+//    Handles non-ASCII UTF-8 whitespace (NBSP, U+2000..U+200A, U+3000, etc.) accurately!
+// ============================================================================
+fn is_unicode_ws_at(data: ptr, i: uint, len: uint) (bool, uint) $inline {
+    let b0 = @ptrv(data, u8, i)
+    // U+00A0 NO-BREAK SPACE: C2 A0
+    if b0 == 0xC2 && i + 1 < len && @ptrv(data, u8, i + 1) == 0xA0 : return (true, 2)
+    // U+1680 OGHAM SPACE MARK: E1 9A 80
+    if b0 == 0xE1 && i + 2 < len && @ptrv(data, u8, i + 1) == 0x9A && @ptrv(data, u8, i + 2) == 0x80 : return (true, 3)
+    // U+2000..U+200A, U+2028, U+2029, U+202F, U+205F
+    if b0 == 0xE2 && i + 2 < len {
+        let b1 = @ptrv(data, u8, i + 1)
+        let b2 = @ptrv(data, u8, i + 2)
+        if b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) : return (true, 3)
+        if b1 == 0x81 && b2 == 0x9F : return (true, 3)
+    }
+    // U+3000 IDEOGRAPHIC SPACE: E3 80 80
+    if b0 == 0xE3 && i + 2 < len && @ptrv(data, u8, i + 1) == 0x80 && @ptrv(data, u8, i + 2) == 0x80 : return (true, 3)
+    return (false, 1)
+}
+
+fn count_lwc_scalar(data: ptr, start: uint, end: uint, want_chars: bool, c: *WcCounts) {
+    let lines = c.lines
+    let words = c.words
+    let chars = c.chars
+    let prev_ws = c.prev_ws != 0
+    let i = start
+
+    while i < end {
+        let b = @ptrv(data, u8, i)
+        if b < 0x80 {
+            if want_chars : chars++
+            if b == '\n' : lines++
+            let ws = is_ascii_ws(b)
+            if !ws && prev_ws : words++
+            prev_ws = ws
+            i++
+            continue
+        }
+        // Check UTF-8 Unicode whitespace
+        let uws, step = is_unicode_ws_at(data, i, end)
+        if uws {
+            if want_chars : chars++
+            prev_ws = true
+            i += step
+            continue
+        }
+        // Regular non-ASCII UTF-8 byte
+        if want_chars && (b & 0xC0) != 0x80 : chars++
+        if prev_ws : words++
+        prev_ws = false
+        i++
+    }
+    c.lines = lines
+    c.words = words
+    c.chars = chars
+    c.prev_ws = prev_ws ? 1 : 0
+}
+
++ fn count_lwc_simd(data: ptr, len: uint, want_chars: bool, c: *WcCounts) {
+    if len == 0 : return
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let vsp  = $splat[u8x64](' ')
+    let vnl  = $splat[u8x64]('\n')
+    let v09  = $splat[u8x64](0x09)
+    let v05  = $splat[u8x64](0x05)
+    let v7f  = $splat[u8x64](0x7F)
+    let vc0  = $splat[u8x64](0xC0)
+    let v80  = $splat[u8x64](0x80)
+    // Potential Unicode whitespace lead bytes: 0xC2, 0xE1, 0xE2, 0xE3
+    let vc2  = $splat[u8x64](0xC2)
+    let ve1  = $splat[u8x64](0xE1)
+    let ve2  = $splat[u8x64](0xE2)
+    let ve3  = $splat[u8x64](0xE3)
+
+    let lines = c.lines
+    let words = c.words
+    let chars = c.chars
+    let prev_ws = c.prev_ws
+    let carry_ws_mask: u64 = 0 // trailing continuation bytes of a Unicode space spanning a 64B edge
+    let i: uint = 0
+
+    // 2x64B unrolled main loop (128 bytes/iter)
+    while i + 128 <= len {
+        let a0 = $load[u8x64](view, i)
+        let a1 = $load[u8x64](view, i + 64)
+        let hi0 = $mask_bits($gt(a0, v7f))
+        let hi1 = $mask_bits($gt(a1, v7f))
+
+        if $likely((hi0 | hi1) == 0 && carry_ws_mask == 0) {
+            let ws0 = $mask_bits($eq(a0, vsp) | $lt(a0 - v09, v05))
+            let ws1 = $mask_bits($eq(a1, vsp) | $lt(a1 - v09, v05))
+            let nl0 = $mask_bits($eq(a0, vnl))
+            let nl1 = $mask_bits($eq(a1, vnl))
+
+            let w0 = (~ws0) & ((ws0 << 1) | prev_ws)
+            let p1 = ws0 >> 63
+            let w1 = (~ws1) & ((ws1 << 1) | p1)
+            prev_ws = ws1 >> 63
+
+            words += w0.count_ones() + w1.count_ones()
+            lines += nl0.count_ones() + nl1.count_ones()
+            if want_chars : chars += 128
+            i += 128
+            continue
+        }
+
+        // Full SIMD UTF-8 path: mark Unicode whitespace bits directly in `ws` bitmask!
+        let h: uint = 0
+        while h < 2 {
+            let pos = i + h * 64
+            let a = h == 0 ? a0 : a1
+            let hi = h == 0 ? hi0 : hi1
+            let ws = $mask_bits($eq(a, vsp) | $lt(a - v09, v05)) | carry_ws_mask
+            carry_ws_mask = 0
+            let nl = $mask_bits($eq(a, vnl))
+
+            if hi != 0 {
+                let uws_lead = $mask_bits($eq(a, vc2) | $eq(a, ve1) | $eq(a, ve2) | $eq(a, ve3))
+                let rem = uws_lead
+                while rem != 0 {
+                    let bit = rem.trailing_zeros()
+                    let is_uws, step = is_unicode_ws_at(data, pos + bit, len)
+                    if is_uws {
+                        let bits_m: u64 = step == 2 ? 3 : 7
+                        ws = ws | (bits_m << bit)
+                        if bit + step > 64 {
+                            let spill = bit + step - 64
+                            carry_ws_mask = ((1).to(u64) << spill) - 1
+                        }
+                    }
+                    rem = rem & (rem - 1)
+                }
+            }
+
+            let wm = (~ws) & ((ws << 1) | prev_ws)
+            prev_ws = ws >> 63
+            words += wm.count_ones()
+            lines += nl.count_ones()
+            if want_chars {
+                let cont = hi != 0 ? $mask_bits($eq(a & vc0, v80)).count_ones() : 0
+                chars += 64 - cont
+            }
+            h++
+        }
+        i += 128
+    }
+
+    // Consume any carried Unicode whitespace bytes before scalar tail
+    while carry_ws_mask != 0 && i < len {
+        carry_ws_mask = carry_ws_mask >> 1
+        prev_ws = 1
+        i++
+    }
+
+    c.lines = lines
+    c.words = words
+    c.chars = chars
+    c.prev_ws = prev_ws
+
+    if i < len : count_lwc_scalar(data, i, len, want_chars, c)
+}
+
+// ============================================================================
+// 4. Max-Line-Length (-L) SIMD Bitmask Kernel (handles tabs to 8-col stops + UTF-8)
+// ============================================================================
++ fn count_max_line_simd(data: ptr, len: uint, c: *WcCounts) {
+    if len == 0 : return
+    let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+    let v20 = $splat[u8x64](0x20)
+    let v7e = $splat[u8x64](0x7E)
+
+    let max_l = c.max_line
+    let cur_l = c.cur_line
+    let i: uint = 0
+
+    while i + 64 <= len {
+        let v = $load[u8x64](view, i)
+        let special = $mask_bits($lt(v, v20) | $gt(v, v7e))
+        if special == 0 {
+            cur_l += 64
+            i += 64
+            continue
+        }
+        // Jump directly between special bytes using trailing_zeros()!
+        let prev_bit: uint = 0
+        let rem = special
+        while rem != 0 {
+            let bit = rem.trailing_zeros()
+            cur_l += bit - prev_bit
+            let b = @ptrv(data, u8, i + bit)
+            if b == '\n' || b == 0x0C || b == 0x0B {
+                if cur_l > max_l : max_l = cur_l
+                cur_l = 0
+            } else if b == '\t' {
+                cur_l = (cur_l + 8) & ~(7).to(uint)
+            } else if b >= 0x80 {
+                if (b & 0xC0) != 0x80 : cur_l++
+            }
+            prev_bit = bit + 1
+            rem = rem & (rem - 1)
+        }
+        cur_l += 64 - prev_bit
+        i += 64
+    }
+
+    while i < len {
+        let b = @ptrv(data, u8, i)
+        if b >= 0x20 && b <= 0x7E {
+            cur_l++
+        } else if b == '\n' || b == 0x0C || b == 0x0B {
+            if cur_l > max_l : max_l = cur_l
+            cur_l = 0
+        } else if b == '\t' {
+            cur_l = (cur_l + 8) & ~(7).to(uint)
+        } else if b >= 0x80 {
+            if (b & 0xC0) != 0x80 : cur_l++
+        }
+        i++
+    }
+    if cur_l > max_l : max_l = cur_l
+    c.max_line = max_l
+    c.cur_line = cur_l
+}
+
+// ============================================================================
+// Unified Buffer Dispatcher
+// ============================================================================
++ fn count_buffer_flags(data: ptr, len: uint, flags: u32, c: *WcCounts) {
+    c.bytes += len
+    let want_l = (flags & WANT_LINES) != 0
+    let want_w = (flags & WANT_WORDS) != 0
+    let want_m = (flags & WANT_CHARS) != 0
+    let want_L = (flags & WANT_MAX_L) != 0
+
+    if want_w {
+        count_lwc_simd(data, len, want_m, c)
+    } else if want_m {
+        let ls, ch = count_chars_and_lines_simd(data, len, want_l)
+        c.lines += ls
+        c.chars += ch
+    } else if want_l {
+        c.lines += count_lines_simd(data, len)
+    }
+
+    if want_L {
+        count_max_line_simd(data, len, c)
+    }
+}

@@ -19,6 +19,10 @@ vjq-bin
 vjq-portable
 vjq-debug
 /vjq/vjq
+vwc-bin
+vwc-portable
+vwc-debug
+/vwc/vwc
 /bin/
 /out/
 *.o
