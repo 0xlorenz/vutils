@@ -1,5 +1,3 @@
-@unsafe
-
 use valk.core
 use valk.mem
 use valk.regex
@@ -243,7 +241,7 @@ class SearchEngine {
                         let k: uint = 0
                         let lim = ns.bytes - suf_len
                         while k < lim {
-                            if mem.equals_bytes(ns.data.@offset(k), suf_str.data, suf_len) {
+                            if mem.equals(ns.view(k, suf_len), suf_str) {
                                 suf_ok = false
                                 break
                             }
@@ -294,17 +292,17 @@ class SearchEngine {
                 let b1 = this.ignore_case ? nd.lo.get(best_off + 1) : nd.raw.get(best_off + 1)
                 let b2 = this.ignore_case ? nd.lo.get(best_off + 2) : nd.raw.get(best_off + 2)
 
-                teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0, bucket)
+                teddy_set_byte(this.teddy_lo, this.teddy_hi, b0, bucket)
                 if this.ignore_case && b0 >= 'a' && b0 <= 'z' {
-                    teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0 - 32, bucket)
+                    teddy_set_byte(this.teddy_lo, this.teddy_hi, b0 - 32, bucket)
                 }
-                teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1, bucket)
+                teddy_set_byte(this.teddy2_lo, this.teddy2_hi, b1, bucket)
                 if this.ignore_case && b1 >= 'a' && b1 <= 'z' {
-                    teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1 - 32, bucket)
+                    teddy_set_byte(this.teddy2_lo, this.teddy2_hi, b1 - 32, bucket)
                 }
-                teddy_set_byte(@ref(this.teddy3_lo).@cast(ptr), @ref(this.teddy3_hi).@cast(ptr), b2, bucket)
+                teddy_set_byte(this.teddy3_lo, this.teddy3_hi, b2, bucket)
                 if this.ignore_case && b2 >= 'a' && b2 <= 'z' {
-                    teddy_set_byte(@ref(this.teddy3_lo).@cast(ptr), @ref(this.teddy3_hi).@cast(ptr), b2 - 32, bucket)
+                    teddy_set_byte(this.teddy3_lo, this.teddy3_hi, b2 - 32, bucket)
                 }
                 i++
             }
@@ -318,14 +316,14 @@ class SearchEngine {
                 let b0 = this.ignore_case ? nd.lo.get(0) : nd.raw.get(0)
                 let b1 = this.ignore_case ? nd.lo.get(1) : nd.raw.get(1)
 
-                teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0, bucket)
+                teddy_set_byte(this.teddy_lo, this.teddy_hi, b0, bucket)
                 if this.ignore_case && b0 >= 'a' && b0 <= 'z' {
-                    teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0 - 32, bucket)
+                    teddy_set_byte(this.teddy_lo, this.teddy_hi, b0 - 32, bucket)
                 }
 
-                teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1, bucket)
+                teddy_set_byte(this.teddy2_lo, this.teddy2_hi, b1, bucket)
                 if this.ignore_case && b1 >= 'a' && b1 <= 'z' {
-                    teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1 - 32, bucket)
+                    teddy_set_byte(this.teddy2_lo, this.teddy2_hi, b1 - 32, bucket)
                 }
                 i++
             }
@@ -364,7 +362,7 @@ class SearchEngine {
             while i < unique.length {
                 let b = unique[i]
                 let bucket: u8 = (1 << (i % 8)).to(u8)
-                teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b, bucket)
+                teddy_set_byte(this.teddy_lo, this.teddy_hi, b, bucket)
                 i++
             }
             this.alt_has_teddy = true
@@ -432,19 +430,19 @@ class SearchEngine {
     }
 }
 
-fn teddy_set_byte(lo_tbl: ptr, hi_tbl: ptr, b: u8, bucket: u8) $inline {
+fn teddy_set_byte(lo_tbl: local mut &[u8], hi_tbl: local mut &[u8], b: u8, bucket: u8) $inline {
     let lo = (b & 0x0f).to(uint)
     let hi = (b >> 4).to(uint)
-    let lv = @ptrv(lo_tbl, u8, lo) | bucket
-    @ptrv(lo_tbl, u8, lo) = lv
-    @ptrv(lo_tbl, u8, lo + 16) = lv
-    @ptrv(lo_tbl, u8, lo + 32) = lv
-    @ptrv(lo_tbl, u8, lo + 48) = lv
-    let hv = @ptrv(hi_tbl, u8, hi) | bucket
-    @ptrv(hi_tbl, u8, hi) = hv
-    @ptrv(hi_tbl, u8, hi + 16) = hv
-    @ptrv(hi_tbl, u8, hi + 32) = hv
-    @ptrv(hi_tbl, u8, hi + 48) = hv
+    let lv = lo_tbl[lo] | bucket
+    lo_tbl[lo] = lv
+    lo_tbl[lo + 16] = lv
+    lo_tbl[lo + 32] = lv
+    lo_tbl[lo + 48] = lv
+    let hv = hi_tbl[hi] | bucket
+    hi_tbl[hi] = hv
+    hi_tbl[hi + 16] = hv
+    hi_tbl[hi + 32] = hv
+    hi_tbl[hi + 48] = hv
 }
 
 fn make_literal_needle(raw: String, ignore_case: bool) LiteralNeedle {
@@ -874,9 +872,9 @@ fn is_word_byte(b: u8) bool $inline {
     return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-fn word_ok(data: ptr, line_start: uint, line_end: uint, mstart: uint, mend: uint) bool $inline {
-    if mstart > line_start && is_word_byte(@ptrv(data, u8, mstart - 1)) : return false
-    if mend < line_end && is_word_byte(@ptrv(data, u8, mend)) : return false
+fn word_ok(data: local &[u8], line_start: uint, line_end: uint, mstart: uint, mend: uint) bool $inline {
+    if mstart > line_start && is_word_byte(data[mstart - 1]) : return false
+    if mend < line_end && is_word_byte(data[mend]) : return false
     return true
 }
 
@@ -884,14 +882,14 @@ fn word_ok(data: ptr, line_start: uint, line_end: uint, mstart: uint, mend: uint
 // Core match primitive: find next candidate hit in data[from..to]
 // Returns (match_start, match_end). If no match, match_start == to.
 // ============================================================================
-fn find_needle_in(nd: LiteralNeedle, ignore_case: bool, data: ptr, from: uint, to: uint) uint $inline {
+fn find_needle_in(nd: LiteralNeedle, ignore_case: bool, data: local &[u8], from: uint, to: uint) uint $inline {
     if ignore_case {
-        return simd_find_literal_fold(data, from, to, nd.lo.data, nd.lo.bytes, nd.off1, nd.b1, nd.m1, nd.off2, nd.b2, nd.m2)
+        return simd_find_literal_fold(data, from, to, nd.lo, nd.off1, nd.b1, nd.m1, nd.off2, nd.b2, nd.m2)
     }
-    return simd_find_literal(data, from, to, nd.raw.data, nd.raw.bytes, nd.off1, nd.b1, nd.off2, nd.b2)
+    return simd_find_literal(data, from, to, nd.raw, nd.off1, nd.b1, nd.off2, nd.b2)
 }
 
-fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) {
+fn find_alt_in(eng: SearchEngine, data: local &[u8], from: uint, to: uint) (uint, uint) {
     let alts = eng.alts
     let min_len = eng.alt_min_len
     if to < from || to - from < min_len : return (to, to)
@@ -915,9 +913,9 @@ fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) 
                     if rem == 0 {
                         return (pos, pos + nlen)
                     } else if ic {
-                        if ascii_fold_equals(data.@offset(pos + plen), nd.lo.data.@offset(plen), rem) : return (pos, pos + nlen)
+                        if ascii_fold_equals(data.view(pos + plen, rem), nd.lo.view(plen, rem)) : return (pos, pos + nlen)
                     } else {
-                        if mem.equals_bytes(data.@offset(pos + plen), nd.raw.data.@offset(plen), rem) : return (pos, pos + nlen)
+                        if mem.equals(data.view(pos + plen, rem), nd.raw.view(plen, rem)) : return (pos, pos + nlen)
                     }
                 }
                 k++
@@ -950,9 +948,9 @@ fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) 
                         if pre == 0 {
                             ok = true
                         } else if ic {
-                            ok = ascii_fold_equals(data.@offset(cand_start), nd.lo.data, pre)
+                            ok = ascii_fold_equals(data.view(cand_start, pre), nd.lo.view(0, pre))
                         } else {
-                            ok = mem.equals_bytes(data.@offset(cand_start), nd.raw.data, pre)
+                            ok = mem.equals(data.view(cand_start, pre), nd.raw.view(0, pre))
                         }
                         if ok {
                             best_start = cand_start
@@ -975,25 +973,11 @@ fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) 
         // Fast SIMD jump: prefer 64-lane AVX-512BW Teddy3, then AVX2 Teddy3, then Teddy2!
         #if ARCH == "x64"
         if eng.alt_has_teddy3 && eng.has_avx512bw {
-            pos = simd_teddy3_avx512(
-                data, pos, limit, to, eng.alt_teddy_off,
-                @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr),
-                @ref(eng.teddy2_lo).@cast(ptr), @ref(eng.teddy2_hi).@cast(ptr),
-                @ref(eng.teddy3_lo).@cast(ptr), @ref(eng.teddy3_hi).@cast(ptr)
-            )
+            pos = simd_teddy3_avx512(data, pos, limit, to, eng.alt_teddy_off, eng)
         } else if eng.alt_has_teddy3 && eng.has_avx2 {
-            pos = simd_teddy3_avx2(
-                data, pos, limit, to, eng.alt_teddy_off,
-                @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr),
-                @ref(eng.teddy2_lo).@cast(ptr), @ref(eng.teddy2_hi).@cast(ptr),
-                @ref(eng.teddy3_lo).@cast(ptr), @ref(eng.teddy3_hi).@cast(ptr)
-            )
+            pos = simd_teddy3_avx2(data, pos, limit, to, eng.alt_teddy_off, eng)
         } else if eng.alt_has_teddy2 && eng.has_avx2 {
-            pos = simd_teddy2_avx2(
-                data, pos, limit, to,
-                @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr),
-                @ref(eng.teddy2_lo).@cast(ptr), @ref(eng.teddy2_hi).@cast(ptr)
-            )
+            pos = simd_teddy2_avx2(data, pos, limit, to, eng)
         } else if fcnt == 1 {
             pos = simd_find_byte(data, pos, limit, eng.alt_first0)
         } else if fcnt == 2 {
@@ -1002,9 +986,9 @@ fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) 
             pos = simd_find_any3(data, pos, limit, eng.alt_first0, eng.alt_first1, eng.alt_first2)
         } else if eng.alt_has_teddy {
             if eng.has_avx2 {
-                pos = simd_teddy1_avx2(data, pos, limit, @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr))
+                pos = simd_teddy1_avx2(data, pos, limit, eng)
             } else {
-                pos = simd_teddy1_scalar(data, pos, limit, @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr))
+                pos = simd_teddy1_scalar(data, pos, limit, eng)
             }
         }
         #else
@@ -1015,21 +999,22 @@ fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) 
         } else if fcnt == 3 {
             pos = simd_find_any3(data, pos, limit, eng.alt_first0, eng.alt_first1, eng.alt_first2)
         } else if eng.alt_has_teddy {
-            pos = simd_teddy1_scalar(data, pos, limit, @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr))
+            pos = simd_teddy1_scalar(data, pos, limit, eng)
         }
         #end
         if pos >= limit : return (to, to)
 
         // Verify candidate against all needles
+        let first_b = data[pos]
         let k: uint = 0
         while k < alts.length {
             let nd = alts[k]
             let nlen = nd.raw.bytes
             if pos + nlen <= to {
                 if ic {
-                    if ascii_fold_equals(data.@offset(pos), nd.lo.data, nlen) : return (pos, pos + nlen)
+                    if ascii_fold_equals(data.view(pos, nlen), nd.lo) : return (pos, pos + nlen)
                 } else {
-                    if mem.equals_bytes(data.@offset(pos), nd.raw.data, nlen) : return (pos, pos + nlen)
+                    if first_b == nd.raw.get(0) && mem.equals(data.view(pos, nlen), nd.raw) : return (pos, pos + nlen)
                 }
             }
             k++
@@ -1040,23 +1025,22 @@ fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) 
 }
 
 // Direct regex verify on [ls..le) when prefilter already matched on this line
-fn regex_match_line_direct(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool $inline {
+fn regex_match_line_direct(eng: SearchEngine, data: local &[u8], ls: uint, le: uint) bool $inline {
     let re = eng.ensure_regex()
     if !isset(re) : return false
-    let view = mem.view[u8](data.@offset(ls), le - ls)
-    return re.is_match(view)
+    return re.is_match(data.view(ls, le - ls))
 }
 // Check if a single line [ls..le) matches the engine (handles -w, -x, regex, etc.)
 // Does NOT apply -v (caller applies invert_match).
-fn line_has_match(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool {
+fn line_has_match(eng: SearchEngine, data: local &[u8], ls: uint, le: uint) bool {
     if eng.kind == EngineKind.literal {
         let nd = eng.lit
         if !isset(nd) : return true
         let nlen = nd.raw.bytes
         if eng.line_regexp {
             if le - ls != nlen : return false
-            if eng.ignore_case : return ascii_fold_equals(data.@offset(ls), nd.lo.data, nlen)
-            return mem.equals_bytes(data.@offset(ls), nd.raw.data, nlen)
+            if eng.ignore_case : return ascii_fold_equals(data.view(ls, nlen), nd.lo)
+            return mem.equals(data.view(ls, nlen), nd.raw)
         }
         let pos = ls
         while pos <= le {
@@ -1074,9 +1058,9 @@ fn line_has_match(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool {
             each eng.alts as nd {
                 if nd.raw.bytes == line_len {
                     if eng.ignore_case {
-                        if ascii_fold_equals(data.@offset(ls), nd.lo.data, line_len) : return true
+                        if ascii_fold_equals(data.view(ls, line_len), nd.lo) : return true
                     } else {
-                        if mem.equals_bytes(data.@offset(ls), nd.raw.data, line_len) : return true
+                        if mem.equals(data.view(ls, line_len), nd.raw) : return true
                     }
                 }
             }
@@ -1099,8 +1083,7 @@ fn line_has_match(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool {
     if isset(pref) {
         if find_needle_in(pref, eng.ignore_case, data, ls, le) >= le : return false
     }
-    let view = mem.view[u8](data.@offset(ls), le - ls)
-    return re.is_match(view)
+    return re.is_match(data.view(ls, le - ls))
 }
 
 // ============================================================================
@@ -1108,7 +1091,7 @@ fn line_has_match(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool {
 // backtracking for -c, -l, -q!)
 // ============================================================================
 
-fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, pos: uint, len: uint) uint $inline {
+fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: local &[u8], pos: uint, len: uint) uint $inline {
     let cur = pos
     let has_prev = eng.regex_prev_guard
     let has_next = eng.regex_next_guard
@@ -1133,7 +1116,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 } else {
                     let k: uint = 2
                     while k <= pcnt {
-                        let b = @ptrv(data, u8, hit - k)
+                        let b = data[hit - k]
                         if b < plo || b > phi { ok = false; break }
                         k++
                     }
@@ -1145,7 +1128,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 } else {
                     let k: uint = 2
                     while k <= ncnt {
-                        let b = @ptrv(data, u8, hit + k)
+                        let b = data[hit + k]
                         if b < nlo || b > nhi { ok = false; break }
                         k++
                     }
@@ -1166,7 +1149,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
             } else {
                 let k: uint = 1
                 while k <= pcnt {
-                    let b = @ptrv(data, u8, hit - k)
+                    let b = data[hit - k]
                     if b < plo || b > phi { ok = false; break }
                     k++
                 }
@@ -1178,7 +1161,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
             } else {
                 let k: uint = 0
                 while k < ncnt {
-                    let b = @ptrv(data, u8, hit + plen + k)
+                    let b = data[hit + plen + k]
                     if b < nlo || b > nhi { ok = false; break }
                     k++
                 }
@@ -1196,13 +1179,13 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
 // main thread emits only the matching lines instead of re-scanning the entire huge file!
 + fn collect_matching_lines_in_chunk(
     eng: SearchEngine,
-    data: ptr,
-    len: uint,
+    data: local &[u8],
     base_off: uint,
     start_line: uint,
     need_total_nl: bool,
     out_chunks: Array[MatchChunk]
 ) (bool, uint) {
+    let len = data.length
     if len == 0 : return (false, start_line)
 
     let matched = false
@@ -1262,7 +1245,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                     let ls = line_start_of(data, nl_scanned, hit)
                     let nl = simd_find_byte(data, hit, len, '\n')
                     let next_pos = nl < len ? nl + 1 : len
-                    let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                    let le = (eng.crlf && nl > ls && data[nl - 1] == '\r') ? nl - 1 : nl
                     if regex_match_line_direct(eng, data, ls, le) {
                         local_line += simd_count_byte(data, nl_scanned, ls, '\n')
                         out_chunks.append(MatchChunk { start: base_off + ls, end: base_off + next_pos, rel_line: local_line })
@@ -1285,7 +1268,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                     let ls = line_start_of(data, nl_scanned, hit)
                     let nl = simd_find_byte(data, hit, len, '\n')
                     let next_pos = nl < len ? nl + 1 : len
-                    let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                    let le = (eng.crlf && nl > ls && data[nl - 1] == '\r') ? nl - 1 : nl
                     if regex_match_line_direct(eng, data, ls, le) {
                         local_line += simd_count_byte(data, nl_scanned, ls, '\n')
                         out_chunks.append(MatchChunk { start: base_off + ls, end: base_off + next_pos, rel_line: local_line })
@@ -1304,7 +1287,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
     }
 
     // Fallback for -v / -w / -x / unprefiltered regex: record whole chunk if it matches
-    if buffer_has_any_match(eng, data, len) {
+    if buffer_has_any_match(eng, data) {
         out_chunks.append(MatchChunk { start: base_off, end: base_off + len, rel_line: local_line })
         matched = true
     }
@@ -1317,7 +1300,8 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
 // Fast negative filter for small whole-file buffers: returns true ONLY when the
 // buffer is guaranteed to have zero matches (so the caller can skip path joining,
 // NUL checking, JSON timing, and output framing on 99%+ of files!).
-+ fn fast_definitely_no_match(eng: SearchEngine, data: ptr, len: uint) bool $inline {
++ fn fast_definitely_no_match(eng: SearchEngine, data: local &[u8]) bool $inline {
+    let len = data.length
     if eng.invert_match : return false
     if eng.kind == EngineKind.literal {
         let nd = eng.lit
@@ -1339,7 +1323,8 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
 }
 
 // Returns whether buffer has at least 1 matching line (for -l, -q, --files-without-match)
-+ fn buffer_has_any_match(eng: SearchEngine, data: ptr, len: uint) bool {
++ fn buffer_has_any_match(eng: SearchEngine, data: local &[u8]) bool {
+    let len = data.length
     if len == 0 : return false
 
     // Ultra-fast literal without -v/-w/-x: a single SIMD scan over the whole buffer!
@@ -1362,7 +1347,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 if hit >= len : return false
                 let ls = line_start_of(data, 0, hit)
                 let le = simd_find_byte(data, hit, len, '\n')
-                let le_no_cr = (eng.crlf && le > ls && @ptrv(data, u8, le - 1) == '\r') ? le - 1 : le
+                let le_no_cr = (eng.crlf && le > ls && data[le - 1] == '\r') ? le - 1 : le
                 if regex_match_line_direct(eng, data, ls, le_no_cr) : return true
                 pos = le < len ? le + 1 : len
             }
@@ -1376,7 +1361,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 if hit >= len : return false
                 let ls = line_start_of(data, 0, hit)
                 let le = simd_find_byte(data, hit, len, '\n')
-                let le_no_cr = (eng.crlf && le > ls && @ptrv(data, u8, le - 1) == '\r') ? le - 1 : le
+                let le_no_cr = (eng.crlf && le > ls && data[le - 1] == '\r') ? le - 1 : le
                 if regex_match_line_direct(eng, data, ls, le_no_cr) : return true
                 pos = le < len ? le + 1 : len
             }
@@ -1395,7 +1380,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 if hit >= len : return false
                 let ls = line_start_of(data, 0, hit)
                 let le = simd_find_byte(data, hit + nlen, len, '\n')
-                let le_no_cr = (eng.crlf && le > ls && @ptrv(data, u8, le - 1) == '\r') ? le - 1 : le
+                let le_no_cr = (eng.crlf && le > ls && data[le - 1] == '\r') ? le - 1 : le
                 if eng.line_regexp {
                     if hit == ls && hit + nlen == le_no_cr : return true
                 } else if word_ok(data, ls, le_no_cr, hit, hit + nlen) {
@@ -1411,7 +1396,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
     let pos: uint = 0
     while pos < len {
         let nl = simd_find_byte(data, pos, len, '\n')
-        let le = (eng.crlf && nl > pos && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        let le = (eng.crlf && nl > pos && data[nl - 1] == '\r') ? nl - 1 : nl
         let matched = line_has_match(eng, data, pos, le)
         if eng.invert_match : matched = !matched
         if matched : return true
@@ -1421,14 +1406,15 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
 }
 
 // Fast line/match counter for -c and --count-matches (respects max_count if > 0)
-+ fn buffer_count_matches(eng: SearchEngine, data: ptr, len: uint, count_individual: bool, max_count: uint) uint {
++ fn buffer_count_matches(eng: SearchEngine, data: local &[u8], count_individual: bool, max_count: uint) uint {
+    let len = data.length
     if len == 0 : return 0
 
     // Fastest case: 1-byte case-sensitive literal with -c (carry-propagating SIMD bitmask!)
     if !count_individual && !eng.invert_match && !eng.word_regexp && !eng.line_regexp && max_count == 0 && eng.kind == EngineKind.literal && !eng.ignore_case {
         let nd = eng.lit
         if isset(nd) && nd.raw.bytes == 1 {
-            return simd_count_lines_byte(data, len, nd.b1)
+            return simd_count_lines_byte(data, nd.b1)
         }
     }
 
@@ -1436,7 +1422,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
     if !count_individual && !eng.invert_match && !eng.word_regexp && !eng.line_regexp {
         if eng.kind == EngineKind.literal {
             let nd = eng.lit
-            if !isset(nd) : return count_total_lines(data, len)
+            if !isset(nd) : return count_total_lines(data)
             let count: uint = 0
             let pos: uint = 0
             while pos < len {
@@ -1471,7 +1457,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 if hit >= len : break
                 let ls = line_start_of(data, 0, hit)
                 let nl = simd_find_byte(data, hit, len, '\n')
-                let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                let le = (eng.crlf && nl > ls && data[nl - 1] == '\r') ? nl - 1 : nl
                 if regex_match_line_direct(eng, data, ls, le) {
                     count++
                     if max_count > 0 && count >= max_count : return count
@@ -1488,7 +1474,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 if hit >= len : break
                 let ls = line_start_of(data, 0, hit)
                 let nl = simd_find_byte(data, hit, len, '\n')
-                let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                let le = (eng.crlf && nl > ls && data[nl - 1] == '\r') ? nl - 1 : nl
                 if regex_match_line_direct(eng, data, ls, le) {
                     count++
                     if max_count > 0 && count >= max_count : return count
@@ -1511,7 +1497,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
                 if hit >= len : break
                 let ls = line_start_of(data, 0, hit)
                 let nl = simd_find_byte(data, hit + nlen, len, '\n')
-                let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                let le = (eng.crlf && nl > ls && data[nl - 1] == '\r') ? nl - 1 : nl
                 let ok = eng.line_regexp ? (hit == ls && hit + nlen == le) : word_ok(data, ls, le, hit, hit + nlen)
                 if ok {
                     count++
@@ -1530,7 +1516,7 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
     let pos: uint = 0
     while pos < len {
         let nl = simd_find_byte(data, pos, len, '\n')
-        let le = (eng.crlf && nl > pos && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        let le = (eng.crlf && nl > pos && data[nl - 1] == '\r') ? nl - 1 : nl
         if count_individual && !eng.invert_match {
             let line_hits = count_line_submatches(eng, data, pos, le)
             if line_hits > 0 {
@@ -1550,14 +1536,15 @@ fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, p
     return count
 }
 
-fn count_total_lines(data: ptr, len: uint) uint {
+fn count_total_lines(data: local &[u8]) uint {
+    let len = data.length
     if len == 0 : return 0
     let nls = simd_count_byte(data, 0, len, '\n')
-    if @ptrv(data, u8, len - 1) != '\n' : nls++
+    if data[len - 1] != '\n' : nls++
     return nls
 }
 
-fn count_line_submatches(eng: SearchEngine, data: ptr, ls: uint, le: uint) uint {
+fn count_line_submatches(eng: SearchEngine, data: local &[u8], ls: uint, le: uint) uint {
     if eng.kind == EngineKind.literal {
         let nd = eng.lit
         if !isset(nd) : return 1
@@ -1594,12 +1581,12 @@ fn count_line_submatches(eng: SearchEngine, data: ptr, ls: uint, le: uint) uint 
     }
     let re = eng.ensure_regex()
     if !isset(re) : return 0
-    let line_str = String.copy_from_ptr(data.@offset(ls), le - ls)
+    let line_str = data.view(ls, le - ls).to_string()
     let matches = re.find_all(line_str)
     return matches.length
 }
 
-fn line_start_of(data: ptr, floor: uint, at: uint) uint $inline {
+fn line_start_of(data: local &[u8], floor: uint, at: uint) uint $inline {
     if at <= floor : return floor
     let prev_nl = simd_rfind_byte(data, floor, at, '\n')
     if prev_nl < at : return prev_nl + 1
@@ -1617,17 +1604,15 @@ fn line_start_of(data: ptr, floor: uint, at: uint) uint $inline {
 + fn search_slice_emit(
     eng: SearchEngine,
     opts: imut CliOptions,
-    path_ptr: ptr,
-    path_len: uint,
-    data: ptr,
-    len: uint,
+    path: local &[u8],
+    data: local &[u8],
     base_line: uint,
     base_offset: uint,
     already_started: bool,
     prior_matches: uint,
     out: ByteBuffer
 ) (uint, uint, bool) {
-    if len == 0 : return (0, 0, already_started)
+    if data.length == 0 : return (0, 0, already_started)
 
     let has_context = opts.before_context > 0 || opts.after_context > 0
     let max_count = opts.max_count
@@ -1636,26 +1621,25 @@ fn line_start_of(data: ptr, floor: uint, at: uint) uint $inline {
 
     // FAST PATH: no context lines, no -v, jump directly between SIMD hits!
     if !has_context && !eng.invert_match && (eng.kind == EngineKind.literal || eng.kind == EngineKind.literal_alt || isset(eng.regex_prefilter) || eng.regex_range_active) {
-        return emit_fast_jump(eng, opts, path_ptr, path_len, data, len, base_line, base_offset, already_started, remaining, out)
+        return emit_fast_jump(eng, opts, path, data, base_line, base_offset, already_started, remaining, out)
     }
 
     // GENERAL LINE-BY-LINE PATH (handles -v, -A/-B/-C context, unprefiltered regex)
-    return emit_line_by_line(eng, opts, path_ptr, path_len, data, len, base_line, base_offset, already_started, remaining, out)
+    return emit_line_by_line(eng, opts, path, data, base_line, base_offset, already_started, remaining, out)
 }
 
 fn emit_fast_jump(
     eng: SearchEngine,
     opts: imut CliOptions,
-    path_ptr: ptr,
-    path_len: uint,
-    data: ptr,
-    len: uint,
+    path: local &[u8],
+    data: local &[u8],
     base_line: uint,
     base_offset: uint,
     started: bool,
     remaining: uint,
     out: ByteBuffer
 ) (uint, uint, bool) {
+    let len = data.length
     let need_line_num = opts.show_line_number
     let cur_line = base_line
     let counted_up_to: uint = 0
@@ -1690,7 +1674,7 @@ fn emit_fast_jump(
 
         let ls = line_start_of(data, counted_up_to, hit)
         let nl = simd_find_byte(data, hit_end <= len ? hit_end : len, len, '\n')
-        let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        let le = (eng.crlf && nl > ls && data[nl - 1] == '\r') ? nl - 1 : nl
         let next_line_pos = nl < len ? nl + 1 : len
 
         // Verify match for -w / -x / regex
@@ -1736,15 +1720,15 @@ fn emit_fast_jump(
 
         if !started {
             if opts.json_mode {
-                json_emit_begin(out, mem.view[u8](path_ptr, path_len))
+                json_emit_begin(out, path)
                 started = true
             } else if opts.show_heading && opts.show_filename {
-                write_heading(out, path_ptr, path_len, opts)
+                write_heading(out, path, opts)
                 started = true
             }
         }
 
-        let nsubs = emit_matched_line(eng, opts, path_ptr, path_len, data, ls, le, next_line_pos, cur_line, base_offset + ls, hit, hit_end, out)
+        let nsubs = emit_matched_line(eng, opts, path, data, ls, le, next_line_pos, cur_line, base_offset + ls, hit, hit_end, out)
 
         matched_lines++
         total_subs += nsubs
@@ -1763,16 +1747,15 @@ fn emit_fast_jump(
 fn emit_line_by_line(
     eng: SearchEngine,
     opts: imut CliOptions,
-    path_ptr: ptr,
-    path_len: uint,
-    data: ptr,
-    len: uint,
+    path: local &[u8],
+    data: local &[u8],
     base_line: uint,
     base_offset: uint,
     started: bool,
     remaining: uint,
     out: ByteBuffer
 ) (uint, uint, bool) {
+    let len = data.length
     let before = opts.before_context
     let after = opts.after_context
     let has_context = before > 0 || after > 0
@@ -1793,7 +1776,7 @@ fn emit_line_by_line(
 
     while pos < len {
         let nl = simd_find_byte(data, pos, len, '\n')
-        let le = (eng.crlf && nl > pos && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        let le = (eng.crlf && nl > pos && data[nl - 1] == '\r') ? nl - 1 : nl
         let next_pos = nl < len ? nl + 1 : len
 
         let matched = line_has_match(eng, data, pos, le)
@@ -1802,10 +1785,10 @@ fn emit_line_by_line(
         if matched {
             if !started {
                 if opts.json_mode {
-                    json_emit_begin(out, mem.view[u8](path_ptr, path_len))
+                    json_emit_begin(out, path)
                     started = true
                 } else if opts.show_heading && opts.show_filename {
-                    write_heading(out, path_ptr, path_len, opts)
+                    write_heading(out, path, opts)
                     started = true
                 }
             }
@@ -1823,7 +1806,7 @@ fn emit_line_by_line(
                     let rle = ring_le[k]
                     let rfe = ring_fe[k]
                     let rln = ring_ln[k]
-                    emit_context_line(opts, path_ptr, path_len, data, rls, rle, rfe, rln, base_offset + rls, out)
+                    emit_context_line(opts, path, data, rls, rle, rfe, rln, base_offset + rls, out)
                     last_printed_line = rln
                     any_printed = true
                     k++
@@ -1837,7 +1820,7 @@ fn emit_line_by_line(
                 out.write_byte('\n')
             }
 
-            let nsubs = emit_matched_line(eng, opts, path_ptr, path_len, data, pos, le, next_pos, cur_line, base_offset + pos, le, le, out)
+            let nsubs = emit_matched_line(eng, opts, path, data, pos, le, next_pos, cur_line, base_offset + pos, le, le, out)
             last_printed_line = cur_line
             any_printed = true
             after_rem = after
@@ -1846,7 +1829,7 @@ fn emit_line_by_line(
             total_subs += nsubs
             if remaining > 0 && matched_lines >= remaining : break
         } else if after_rem > 0 {
-            emit_context_line(opts, path_ptr, path_len, data, pos, le, next_pos, cur_line, base_offset + pos, out)
+            emit_context_line(opts, path, data, pos, le, next_pos, cur_line, base_offset + pos, out)
             last_printed_line = cur_line
             any_printed = true
             after_rem--
@@ -1870,23 +1853,17 @@ fn emit_line_by_line(
     return (matched_lines, total_subs, started)
 }
 
-fn write_heading(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: imut CliOptions) $inline {
+fn write_heading(out: ByteBuffer, path: local &[u8], opts: imut CliOptions) $inline {
     if opts.use_color : out.write_string(ANSI_PATH)
-    write_raw_bytes(out, path_ptr, path_len)
+    out.write(path)
     if opts.use_color : out.write_string(ANSI_RESET)
     out.write_byte(opts.null_sep ? 0 : '\n')
 }
 
-fn write_raw_bytes(out: ByteBuffer, p: ptr, len: uint) $inline {
-    if len == 0 : return
-    let view = mem.view[u8](p, len)
-    out.write(view)
-}
-
-fn write_line_prefix(out: ByteBuffer, opts: imut CliOptions, path_ptr: ptr, path_len: uint, line_num: uint, col: uint, byte_off: uint, sep: u8) $inline {
+fn write_line_prefix(out: ByteBuffer, opts: imut CliOptions, path: local &[u8], line_num: uint, col: uint, byte_off: uint, sep: u8) $inline {
     if opts.show_filename && !opts.show_heading {
         if opts.use_color : out.write_string(ANSI_PATH)
-        write_raw_bytes(out, path_ptr, path_len)
+        out.write(path)
         if opts.use_color : out.write_string(ANSI_RESET)
         out.write_byte(opts.null_sep ? 0 : sep)
     }
@@ -1906,18 +1883,18 @@ fn write_line_prefix(out: ByteBuffer, opts: imut CliOptions, path_ptr: ptr, path
     }
 }
 
-fn emit_context_line(opts: imut CliOptions, path_ptr: ptr, path_len: uint, data: ptr, ls: uint, le: uint, full_end: uint, line_num: uint, byte_off: uint, out: ByteBuffer) {
+fn emit_context_line(opts: imut CliOptions, path: local &[u8], data: local &[u8], ls: uint, le: uint, full_end: uint, line_num: uint, byte_off: uint, out: ByteBuffer) {
     if opts.json_mode {
-        json_emit_context(out, opts, mem.view[u8](path_ptr, path_len), mem.view[u8](data.@offset(ls), full_end - ls), line_num, byte_off)
+        json_emit_context(out, opts, path, data.view(ls, full_end - ls), line_num, byte_off)
         return
     }
-    write_line_prefix(out, opts, path_ptr, path_len, line_num, 0, byte_off, '-')
-    write_raw_bytes(out, data.@offset(ls), le - ls)
+    write_line_prefix(out, opts, path, line_num, 0, byte_off, '-')
+    out.write(data.view(ls, le - ls))
     out.write_byte('\n')
 }
 
 // Expand literal replacement (`$$` -> `$`, `$0`/`${0}` -> matched text)
-fn expand_literal_replace(template: String, matched_ptr: ptr, matched_len: uint) String {
+fn expand_literal_replace(template: String, matched: local &[u8]) String {
     let has_dollar = isset(template.index_of_byte('$') ! null)
     if !has_dollar : return template
     let buf = ByteBuffer.new(template.bytes + 16)
@@ -1933,7 +1910,7 @@ fn expand_literal_replace(template: String, matched_ptr: ptr, matched_len: uint)
                 continue
             }
             if nxt == '0' {
-                write_raw_bytes(buf, matched_ptr, matched_len)
+                buf.write(matched)
                 i += 2
                 continue
             }
@@ -1941,7 +1918,7 @@ fn expand_literal_replace(template: String, matched_ptr: ptr, matched_len: uint)
                 let close = template.index_of_byte('}', i + 2) ! n
                 if close < n {
                     let name = template.range(i + 2, close - i - 2)
-                    if name == "0" : write_raw_bytes(buf, matched_ptr, matched_len)
+                    if name == "0" : buf.write(matched)
                     i = close + 1
                     continue
                 }
@@ -1958,9 +1935,8 @@ fn expand_literal_replace(template: String, matched_ptr: ptr, matched_len: uint)
 fn emit_matched_line(
     eng: SearchEngine,
     opts: imut CliOptions,
-    path_ptr: ptr,
-    path_len: uint,
-    data: ptr,
+    path: local &[u8],
+    data: local &[u8],
     ls: uint,
     le: uint,
     full_end: uint,
@@ -1979,11 +1955,11 @@ fn emit_matched_line(
             let empty_s = Array[uint]{}
             let empty_e = Array[uint]{}
             let empty_r = Array[String]{}
-            json_emit_match(out, opts, mem.view[u8](path_ptr, path_len), mem.view[u8](data, full_end), ls, full_end, line_num, byte_off, empty_s, empty_e, empty_r)
+            json_emit_match(out, opts, path, data.view(0, full_end), ls, full_end, line_num, byte_off, empty_s, empty_e, empty_r)
             return 0
         }
-        write_line_prefix(out, opts, path_ptr, path_len, line_num, 0, byte_off, ':')
-        write_raw_bytes(out, data.@offset(ls), le - ls)
+        write_line_prefix(out, opts, path, line_num, 0, byte_off, ':')
+        out.write(data.view(ls, le - ls))
         out.write_byte('\n')
         return 1
     }
@@ -1995,7 +1971,7 @@ fn emit_matched_line(
     collect_line_spans(eng, opts, data, ls, le, hint_ms, hint_me, starts, ends, repls)
 
     if opts.json_mode {
-        json_emit_match(out, opts, mem.view[u8](path_ptr, path_len), mem.view[u8](data, full_end), ls, full_end, line_num, byte_off, starts, ends, repls)
+        json_emit_match(out, opts, path, data.view(0, full_end), ls, full_end, line_num, byte_off, starts, ends, repls)
         return starts.length
     }
 
@@ -2005,12 +1981,12 @@ fn emit_matched_line(
             let ms = starts[k]
             let me = ends[k]
             let col = ms - ls + 1
-            write_line_prefix(out, opts, path_ptr, path_len, line_num, col, byte_off + (ms - ls), ':')
+            write_line_prefix(out, opts, path, line_num, col, byte_off + (ms - ls), ':')
             if opts.use_color : out.write_string(ANSI_MATCH)
             if opts.has_replace && k < repls.length {
                 out.write_string(repls[k])
             } else {
-                write_raw_bytes(out, data.@offset(ms), me - ms)
+                out.write(data.view(ms, me - ms))
             }
             if opts.use_color : out.write_string(ANSI_RESET)
             out.write_byte('\n')
@@ -2028,17 +2004,17 @@ fn emit_matched_line(
             while k < starts.length {
                 let ms = starts[k]
                 let me = ends[k]
-                if ms > cur : write_raw_bytes(rbuf, data.@offset(cur), ms - cur)
+                if ms > cur : rbuf.write(data.view(cur, ms - cur))
                 rcols.append(rbuf.length + 1)
                 if k < repls.length : rbuf.write_string(repls[k])
                 cur = me
                 k++
             }
-            if cur < le : write_raw_bytes(rbuf, data.@offset(cur), le - cur)
+            if cur < le : rbuf.write(data.view(cur, le - cur))
             k = 0
             while k < rcols.length {
-                write_line_prefix(out, opts, path_ptr, path_len, line_num, rcols[k], byte_off + (starts[k] - ls), ':')
-                write_raw_bytes(out, rbuf.data, rbuf.length)
+                write_line_prefix(out, opts, path, line_num, rcols[k], byte_off + (starts[k] - ls), ':')
+                out.write(rbuf)
                 out.write_byte('\n')
                 k++
             }
@@ -2048,8 +2024,8 @@ fn emit_matched_line(
         while k < starts.length {
             let ms = starts[k]
             let col = ms - ls + 1
-            write_line_prefix(out, opts, path_ptr, path_len, line_num, col, byte_off + (ms - ls), ':')
-            write_raw_bytes(out, data.@offset(ls), le - ls)
+            write_line_prefix(out, opts, path, line_num, col, byte_off + (ms - ls), ':')
+            out.write(data.view(ls, le - ls))
             out.write_byte('\n')
             k++
         }
@@ -2057,7 +2033,7 @@ fn emit_matched_line(
     }
 
     let first_col: uint = starts.length > 0 ? (starts[0] - ls + 1) : 1
-    write_line_prefix(out, opts, path_ptr, path_len, line_num, first_col, byte_off, ':')
+    write_line_prefix(out, opts, path, line_num, first_col, byte_off, ':')
 
     if opts.has_replace {
         write_replaced_line(out, data, ls, le, starts, ends, repls, opts.use_color)
@@ -2066,7 +2042,7 @@ fn emit_matched_line(
     }
 
     if !opts.use_color || starts.length == 0 {
-        write_raw_bytes(out, data.@offset(ls), le - ls)
+        out.write(data.view(ls, le - ls))
         out.write_byte('\n')
         return starts.length > 0 ? starts.length : 1
     }
@@ -2077,35 +2053,35 @@ fn emit_matched_line(
     while k < starts.length {
         let ms = starts[k]
         let me = ends[k]
-        if ms > cur : write_raw_bytes(out, data.@offset(cur), ms - cur)
+        if ms > cur : out.write(data.view(cur, ms - cur))
         out.write_string(ANSI_MATCH)
-        write_raw_bytes(out, data.@offset(ms), me - ms)
+        out.write(data.view(ms, me - ms))
         out.write_string(ANSI_RESET)
         cur = me
         k++
     }
-    if cur < le : write_raw_bytes(out, data.@offset(cur), le - cur)
+    if cur < le : out.write(data.view(cur, le - cur))
     out.write_byte('\n')
     return starts.length
 }
 
-fn write_replaced_line(out: ByteBuffer, data: ptr, ls: uint, le: uint, starts: Array[uint], ends: Array[uint], repls: Array[String], color: bool) {
+fn write_replaced_line(out: ByteBuffer, data: local &[u8], ls: uint, le: uint, starts: Array[uint], ends: Array[uint], repls: Array[String], color: bool) {
     let cur = ls
     let k: uint = 0
     while k < starts.length {
         let ms = starts[k]
         let me = ends[k]
-        if ms > cur : write_raw_bytes(out, data.@offset(cur), ms - cur)
+        if ms > cur : out.write(data.view(cur, ms - cur))
         if color : out.write_string(ANSI_MATCH)
         if k < repls.length : out.write_string(repls[k])
         if color : out.write_string(ANSI_RESET)
         cur = me
         k++
     }
-    if cur < le : write_raw_bytes(out, data.@offset(cur), le - cur)
+    if cur < le : out.write(data.view(cur, le - cur))
 }
 
-fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: ptr, ls: uint, le: uint, hint_ms: uint, hint_me: uint, starts: Array[uint], ends: Array[uint], repls: Array[String]) {
+fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: local &[u8], ls: uint, le: uint, hint_ms: uint, hint_me: uint, starts: Array[uint], ends: Array[uint], repls: Array[String]) {
     let want_repl = opts.has_replace
     if eng.kind == EngineKind.literal {
         let nd = eng.lit
@@ -2113,13 +2089,13 @@ fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: ptr, ls: u
         let nlen = nd.raw.bytes
         if nlen == 0 {
             starts.append(ls); ends.append(ls)
-            if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(ls), 0))
+            if want_repl : repls.append(expand_literal_replace(opts.replace, data.view(ls, 0)))
             return
         }
         if eng.line_regexp {
             if le - ls == nlen {
                 starts.append(ls); ends.append(le)
-                if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(ls), nlen))
+                if want_repl : repls.append(expand_literal_replace(opts.replace, data.view(ls, nlen)))
             }
             return
         }
@@ -2127,7 +2103,7 @@ fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: ptr, ls: u
         if hint_ms < hint_me && hint_ms >= ls && hint_me <= le && (!eng.word_regexp || word_ok(data, ls, le, hint_ms, hint_me)) {
             starts.append(hint_ms)
             ends.append(hint_me)
-            if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(hint_ms), hint_me - hint_ms))
+            if want_repl : repls.append(expand_literal_replace(opts.replace, data.view(hint_ms, hint_me - hint_ms)))
             pos = hint_me
         }
         while pos + nlen <= le {
@@ -2136,7 +2112,7 @@ fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: ptr, ls: u
             if !eng.word_regexp || word_ok(data, ls, le, at, at + nlen) {
                 starts.append(at)
                 ends.append(at + nlen)
-                if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(at), nlen))
+                if want_repl : repls.append(expand_literal_replace(opts.replace, data.view(at, nlen)))
                 pos = at + nlen
             } else {
                 pos = at + 1
@@ -2153,7 +2129,7 @@ fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: ptr, ls: u
             if (!eng.line_regexp || (ms == ls && me == le)) && (!eng.word_regexp || word_ok(data, ls, le, ms, me)) {
                 starts.append(ms)
                 ends.append(me)
-                if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(ms), me - ms))
+                if want_repl : repls.append(expand_literal_replace(opts.replace, data.view(ms, me - ms)))
                 pos = me > ms ? me : ms + 1
             } else {
                 pos = ms + 1
@@ -2164,7 +2140,7 @@ fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: ptr, ls: u
 
     let re = eng.ensure_regex()
     if !isset(re) : return
-    let line_str = String.copy_from_ptr(data.@offset(ls), le - ls)
+    let line_str = data.view(ls, le - ls).to_string()
     let matches = re.find_all(line_str)
     each matches as m {
         starts.append(ls + m.start)

@@ -1,5 +1,3 @@
-@unsafe
-
 use valk.mem
 
 // ============================================================================
@@ -36,23 +34,20 @@ struct JNode {
 }
 
 + class JsonDoc {
-    + src: ptr
-    + src_len: uint (0)
+    + src: &[u8] ("")
 
-    + nodes: ptr
-    + nodes_len: uint (0)
-    + nodes_cap: uint (0)
+    - nodes: ptr
+    - nodes_len: uint (0)
+    - nodes_cap: uint (0)
 
-    + children: ptr      // flat u32 pool for array elements & object (k,v) pairs
-    + children_len: uint (0)
-    + children_cap: uint (0)
+    - children: ptr      // flat u32 pool for array elements & object (k,v) pairs
+    - children_len: uint (0)
+    - children_cap: uint (0)
 
-    + str_pool: ptr      // flat byte pool for unescaped/synthesized strings
-    + str_len: uint (0)
-    + str_cap: uint (0)
+    + str_pool: ByteBuffer      // flat byte pool for unescaped/synthesized strings
 
-    + scratch_kids: ptr  // temporary u32 stack used during parsing nested arrays/objects
-    + scratch_cap: uint (0)
+    - scratch_kids: ptr  // temporary u32 stack used during parsing nested arrays/objects
+    - scratch_cap: uint (0)
 
     + err_msg: String ("")
     + err_pos: uint (0)
@@ -60,26 +55,31 @@ struct JNode {
     + static fn new(init_nodes: uint) JsonDoc {
         let nc = init_nodes < 256 ? 256 : init_nodes
         let cc = nc * 2
-        let sc: uint = 4096
         return JsonDoc {
-            src: null.@cast(ptr)
+            src: ""
             nodes: mem.alloc(nc * size_of(JNode))
             nodes_cap: nc
             children: mem.alloc(cc * size_of(u32))
             children_cap: cc
-            str_pool: mem.alloc(sc)
-            str_cap: sc
+            str_pool: ByteBuffer.new(4096)
             scratch_kids: mem.alloc(4096 * size_of(u32))
             scratch_cap: 4096
         }
     }
 
-    + fn reset(src_p: ptr, src_l: uint) {
-        this.src = src_p
-        this.src_len = src_l
+    fn _on_free() {
+        @unsafe {
+            mem.free(this.nodes)
+            mem.free(this.children)
+            mem.free(this.scratch_kids)
+        }
+    }
+
+    + fn reset(src_view: &[u8]) {
+        this.src = src_view
         this.nodes_len = 0
         this.children_len = 0
-        this.str_len = 0
+        this.str_pool.clear()
         this.err_msg = ""
         this.err_pos = 0
         // Pre-allocate singleton constant nodes: 0 = null, 1 = false, 2 = true
@@ -88,92 +88,80 @@ struct JNode {
         this.alloc_node(J_TRUE, 0, 0, 0, 0)
     }
 
-    + fn free_doc() {
-        mem.free(this.nodes)
-        mem.free(this.children)
-        mem.free(this.str_pool)
-        mem.free(this.scratch_kids)
-    }
-
-    + fn node_ptr(id: u32) *JNode $inline {
-        return this.nodes.@offset(id.to(uint) * size_of(JNode)).@cast(*JNode)
+    + fn node(id: u32) JNode $inline {
+        return @ptrv(this.nodes, JNode, id.to(uint))
     }
 
     + fn alloc_node(tag: u8, count: u32, val: u64, raw_off: u32, raw_len: u32) u32 $inline {
         let id = this.nodes_len
-        if $unlikely(id >= this.nodes_cap) {
-            let ncap = this.nodes_cap * 2
-            this.nodes = mem.resize(this.nodes, this.nodes_cap * size_of(JNode), ncap * size_of(JNode))
-            this.nodes_cap = ncap
+        @unsafe {
+            if $unlikely(id >= this.nodes_cap) {
+                let ncap = this.nodes_cap * 2
+                this.nodes = mem.resize(this.nodes, this.nodes_cap * size_of(JNode), ncap * size_of(JNode))
+                this.nodes_cap = ncap
+            }
+            let n = this.nodes.@offset(id * size_of(JNode)).@cast(*JNode)
+            n.tag = tag
+            n.flags = 0
+            n._pad = 0
+            n.count = count
+            n.val = val
+            n.raw_off = raw_off
+            n.raw_len = raw_len
         }
-        let n = this.nodes.@offset(id * size_of(JNode)).@cast(*JNode)
-        n.tag = tag
-        n.flags = 0
-        n._pad = 0
-        n.count = count
-        n.val = val
-        n.raw_off = raw_off
-        n.raw_len = raw_len
         this.nodes_len = id + 1
         return id.to(u32)
     }
 
     + fn make_null() u32 $inline { return 0 }
     + fn make_bool(b: bool) u32 $inline { return b ? 2 : 1 }
-    + fn make_int(v: i64) u32 $inline { return this.alloc_node(J_INT, 0, v.@cast(u64), 0, 0) }
+    + fn make_int(v: i64) u32 $inline { return this.alloc_node(J_INT, 0, v.to(u64), 0, 0) }
 
     + fn make_float(v: f64) u32 $inline {
-        let bits = (@ref(v)).@cast(*u64)[0]
-        return this.alloc_node(J_FLOAT, 0, bits, 0, 0)
+        return this.alloc_node(J_FLOAT, 0, v.to_bits(), 0, 0)
     }
 
     + fn node_as_i64(id: u32) i64 $inline {
-        return this.node_ptr(id).val.@cast(i64)
+        return this.node(id).val.to(i64)
     }
 
     + fn node_as_f64(id: u32) f64 $inline {
-        let n = this.node_ptr(id)
-        if n.tag == J_INT : return n.val.@cast(i64).to(f64)
-        let bits = n.val
-        return (@ref(bits)).@cast(*f64)[0]
+        let n = this.node(id)
+        if n.tag == J_INT : return n.val.to(i64).to(f64)
+        return f64.from_bits(n.val)
     }
 
-    + fn alloc_str_bytes(p: ptr, len: uint) u32 {
-        let off = this.str_len
-        let need = off + len
-        if $unlikely(need > this.str_cap) {
-            let ncap = this.str_cap * 2
-            while ncap < need : ncap = ncap * 2
-            this.str_pool = mem.resize(this.str_pool, this.str_cap, ncap)
-            this.str_cap = ncap
-        }
-        if len > 0 : mem.copy_bytes(p, this.str_pool.@offset(off), len)
-        this.str_len = need
-        return this.alloc_node(J_STR_OWNED, len.to(u32), off.to(u64), 0, 0)
+    + fn alloc_str_bytes(bytes: local &[u8]) u32 {
+        let off = this.str_pool.length
+        if bytes.length > 0 : this.str_pool.write(bytes)
+        return this.alloc_node(J_STR_OWNED, bytes.length.to(u32), off.to(u64), 0, 0)
     }
 
     + fn make_string(s: String) u32 $inline {
-        return this.alloc_str_bytes(s.data, s.bytes)
+        return this.alloc_str_bytes(s)
     }
 
-    + fn str_slice(id: u32) (ptr, uint) $inline {
-        let n = this.node_ptr(id)
-        let p = n.tag == J_STR_RAW ? this.src.@offset(n.val.to(uint)) : this.str_pool.@offset(n.val.to(uint))
-        return (p, n.count.to(uint))
+    + fn str_slice(id: u32) local &[u8] $inline {
+        let n = this.node(id)
+        let off = n.val.to(uint)
+        let len = n.count.to(uint)
+        if n.tag == J_STR_RAW : return this.src.view(off, len)
+        return this.str_pool.view(off, len)
     }
 
     + fn node_to_string(id: u32) String {
-        let p, len = this.str_slice(id)
-        return String.copy_from_ptr(p, len)
+        return this.str_slice(id).to_string()
     }
 
-    + fn alloc_children(count: uint) uint $inline {
+    fn alloc_children(count: uint) uint $inline {
         let start = this.children_len
         let need = start + count
         if $unlikely(need > this.children_cap) {
             let ncap = this.children_cap * 2
             while ncap < need : ncap = ncap * 2
-            this.children = mem.resize(this.children, this.children_cap * size_of(u32), ncap * size_of(u32))
+            @unsafe {
+                this.children = mem.resize(this.children, this.children_cap * size_of(u32), ncap * size_of(u32))
+            }
             this.children_cap = ncap
         }
         this.children_len = need
@@ -203,42 +191,74 @@ struct JNode {
         return this.alloc_node(J_OBJECT, (n / 2).to(u32), start.to(u64), 0, 0)
     }
 
+    + fn concat_arrays(base_a: uint, ca: uint, base_b: uint, cb: uint) u32 {
+        let start = this.alloc_children(ca + cb)
+        @unsafe {
+            if ca > 0 : mem.copy_bytes(this.children.@offset(base_a * size_of(u32)), this.children.@offset(start * size_of(u32)), ca * size_of(u32))
+            if cb > 0 : mem.copy_bytes(this.children.@offset(base_b * size_of(u32)), this.children.@offset((start + ca) * size_of(u32)), cb * size_of(u32))
+        }
+        return this.alloc_node(J_ARRAY, (ca + cb).to(u32), start.to(u64), 0, 0)
+    }
+
+    + fn child_raw(idx: uint) u32 $inline {
+        return @ptrv(this.children, u32, idx)
+    }
+
     + fn child_at(arr_id: u32, idx: uint) u32 $inline {
-        let n = this.node_ptr(arr_id)
-        return @ptrv(this.children, u32, n.val.to(uint) + idx)
+        let n = this.node(arr_id)
+        return this.child_raw(n.val.to(uint) + idx)
     }
 
     + fn obj_key_at(obj_id: u32, pair_idx: uint) u32 $inline {
-        let n = this.node_ptr(obj_id)
-        return @ptrv(this.children, u32, n.val.to(uint) + pair_idx * 2)
+        let n = this.node(obj_id)
+        return this.child_raw(n.val.to(uint) + pair_idx * 2)
     }
 
     + fn obj_val_at(obj_id: u32, pair_idx: uint) u32 $inline {
-        let n = this.node_ptr(obj_id)
-        return @ptrv(this.children, u32, n.val.to(uint) + pair_idx * 2 + 1)
+        let n = this.node(obj_id)
+        return this.child_raw(n.val.to(uint) + pair_idx * 2 + 1)
     }
 
-    + fn obj_get_bytes(obj_id: u32, kp: ptr, klen: uint) u32 {
-        let n = this.node_ptr(obj_id)
+    + fn obj_get(obj_id: u32, key: local &[u8]) u32 {
+        let n = this.node(obj_id)
         if n.tag != J_OBJECT : return J_INVALID
         let base = n.val.to(uint)
         let cnt = n.count.to(uint)
-        let kids = this.children
+        let klen = key.length
         // Search from last to first (jq semantics: duplicate keys keep last value!)
         let i = cnt
         while i > 0 {
             i--
-            let kid = @ptrv(kids, u32, base + i * 2)
-            let sp, slen = this.str_slice(kid)
-            if slen == klen && (klen == 0 || mem.equals_bytes(sp, kp, klen)) {
-                return @ptrv(kids, u32, base + i * 2 + 1)
+            let kid = this.child_raw(base + i * 2)
+            let s = this.str_slice(kid)
+            if s.length == klen && (klen == 0 || mem.equals(s, key)) {
+                return this.child_raw(base + i * 2 + 1)
             }
         }
         return J_INVALID
     }
 
+    fn set_scratch_kid(idx: uint, val: u32) $inline {
+        @unsafe {
+            if $unlikely(idx >= this.scratch_cap) {
+                let ncap = this.scratch_cap * 2
+                this.scratch_kids = mem.resize(this.scratch_kids, this.scratch_cap * size_of(u32), ncap * size_of(u32))
+                this.scratch_cap = ncap
+            }
+            @ptrv(this.scratch_kids, u32, idx) = val
+        }
+    }
+
+    fn commit_scratch(scratch_base: uint, nkids: uint) uint $inline {
+        let cstart = this.alloc_children(nkids)
+        @unsafe {
+            mem.copy_bytes(this.scratch_kids.@offset(scratch_base * size_of(u32)), this.children.@offset(cstart * size_of(u32)), nkids * size_of(u32))
+        }
+        return cstart
+    }
+
     + fn is_truthy(id: u32) bool $inline {
-        let t = this.node_ptr(id).tag
+        let t = this.node(id).tag
         return t != J_NULL && t != J_FALSE
     }
 }
@@ -246,23 +266,23 @@ struct JNode {
 // ============================================================================
 // 64-Lane SIMD Scanners for Whitespace & Strings
 // ============================================================================
-+ fn simd_skip_ws(data: ptr, start: uint, len: uint) uint $inline {
++ fn simd_skip_ws(data: local &[u8], start: uint) uint $inline {
+    let len = data.length
     let i = start
     // Fast scalar check for the super-common 0-2 space case
     while i < len {
-        let b = @ptrv(data, u8, i)
+        let b = data[i]
         if b != ' ' && b != '\n' && b != '\t' && b != '\r' : return i
         i++
         if i - start >= 8 : break
     }
     if i + 64 <= len {
-        let view = mem.view[u8](data, len)
         let vsp = $splat[u8x64](' ')
         let vnl = $splat[u8x64]('\n')
         let vtb = $splat[u8x64]('\t')
         let vcr = $splat[u8x64]('\r')
         while i + 64 <= len {
-            let v = $load[u8x64](view, i)
+            let v = $load[u8x64](data, i)
             let ws = $mask_bits($eq(v, vsp) | $eq(v, vnl) | $eq(v, vtb) | $eq(v, vcr))
             let nonws = ~ws
             if nonws != 0 : return i + nonws.trailing_zeros()
@@ -270,7 +290,7 @@ struct JNode {
         }
     }
     while i < len {
-        let b = @ptrv(data, u8, i)
+        let b = data[i]
         if b != ' ' && b != '\n' && b != '\t' && b != '\r' : return i
         i++
     }
@@ -278,23 +298,23 @@ struct JNode {
 }
 
 // Scans forward inside a JSON string starting right after opening '"' for '"', '\\', or byte < 0x20.
-// Returns index of trigger byte (or len if unterminated).
-fn simd_find_str_special(data: ptr, start: uint, len: uint) uint $inline {
+// Returns index of trigger byte (or data.length if unterminated).
+fn simd_find_str_special(data: local &[u8], start: uint) uint $inline {
+    let len = data.length
     let i = start
     if i + 64 <= len {
-        let view = mem.view[u8](data, len)
         let vq = $splat[u8x64]('"')
         let vbs = $splat[u8x64]('\\')
         let vctl = $splat[u8x64](0x20)
         while i + 64 <= len {
-            let v = $load[u8x64](view, i)
+            let v = $load[u8x64](data, i)
             let m = $mask_bits($eq(v, vq) | $eq(v, vbs) | $lt(v, vctl))
             if m != 0 : return i + m.trailing_zeros()
             i += 64
         }
     }
     while i < len {
-        let b = @ptrv(data, u8, i)
+        let b = data[i]
         if b == '"' || b == '\\' || b < 0x20 : return i
         i++
     }
@@ -308,58 +328,46 @@ fn hex_val(b: u8) i32 $inline {
     return -1
 }
 
-fn parse_hex4(data: ptr, pos: uint, len: uint) i32 $inline {
-    if pos + 4 > len : return -1
-    let d0 = hex_val(@ptrv(data, u8, pos))
-    let d1 = hex_val(@ptrv(data, u8, pos + 1))
-    let d2 = hex_val(@ptrv(data, u8, pos + 2))
-    let d3 = hex_val(@ptrv(data, u8, pos + 3))
+fn parse_hex4(data: local &[u8], pos: uint) i32 $inline {
+    if pos + 4 > data.length : return -1
+    let d0 = hex_val(data[pos])
+    let d1 = hex_val(data[pos + 1])
+    let d2 = hex_val(data[pos + 2])
+    let d3 = hex_val(data[pos + 3])
     if (d0 | d1 | d2 | d3) < 0 : return -1
     return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
 }
 
 fn append_utf8_pool(doc: JsonDoc, cp: u32) {
-    let need = doc.str_len + 4
-    if $unlikely(need > doc.str_cap) {
-        let ncap = doc.str_cap * 2
-        while ncap < need : ncap = ncap * 2
-        doc.str_pool = mem.resize(doc.str_pool, doc.str_cap, ncap)
-        doc.str_cap = ncap
-    }
-    let dst = doc.str_pool
-    let off = doc.str_len
+    let pool = doc.str_pool
     if cp <= 0x7F {
-        @ptrv(dst, u8, off) = cp.to(u8)
-        doc.str_len = off + 1
+        pool.write_byte(cp.to(u8))
     } else if cp <= 0x7FF {
-        @ptrv(dst, u8, off) = (0xC0 | (cp >> 6)).to(u8)
-        @ptrv(dst, u8, off + 1) = (0x80 | (cp & 0x3F)).to(u8)
-        doc.str_len = off + 2
+        pool.write_byte((0xC0 | (cp >> 6)).to(u8))
+        pool.write_byte((0x80 | (cp & 0x3F)).to(u8))
     } else if cp <= 0xFFFF {
-        @ptrv(dst, u8, off) = (0xE0 | (cp >> 12)).to(u8)
-        @ptrv(dst, u8, off + 1) = (0x80 | ((cp >> 6) & 0x3F)).to(u8)
-        @ptrv(dst, u8, off + 2) = (0x80 | (cp & 0x3F)).to(u8)
-        doc.str_len = off + 3
+        pool.write_byte((0xE0 | (cp >> 12)).to(u8))
+        pool.write_byte((0x80 | ((cp >> 6) & 0x3F)).to(u8))
+        pool.write_byte((0x80 | (cp & 0x3F)).to(u8))
     } else {
-        @ptrv(dst, u8, off) = (0xF0 | (cp >> 18)).to(u8)
-        @ptrv(dst, u8, off + 1) = (0x80 | ((cp >> 12) & 0x3F)).to(u8)
-        @ptrv(dst, u8, off + 2) = (0x80 | ((cp >> 6) & 0x3F)).to(u8)
-        @ptrv(dst, u8, off + 3) = (0x80 | (cp & 0x3F)).to(u8)
-        doc.str_len = off + 4
+        pool.write_byte((0xF0 | (cp >> 18)).to(u8))
+        pool.write_byte((0x80 | ((cp >> 12) & 0x3F)).to(u8))
+        pool.write_byte((0x80 | ((cp >> 6) & 0x3F)).to(u8))
+        pool.write_byte((0x80 | (cp & 0x3F)).to(u8))
     }
 }
 
 fn parse_string_node(doc: JsonDoc, pos: uint) (u32, uint) {
     let data = doc.src
-    let len = doc.src_len
+    let len = data.length
     let start = pos + 1 // skip opening '"'
-    let hit = simd_find_str_special(data, start, len)
+    let hit = simd_find_str_special(data, start)
     if hit >= len {
         doc.err_msg = "unterminated string"
         doc.err_pos = pos
         return (J_INVALID, pos)
     }
-    let ch = @ptrv(data, u8, hit)
+    let ch = data[hit]
     if $likely(ch == '"') {
         // ZERO-COPY FAST PATH! No escapes at all!
         let slen = hit - start
@@ -373,25 +381,16 @@ fn parse_string_node(doc: JsonDoc, pos: uint) (u32, uint) {
     }
 
     // Slow path: string contains backslash escapes -> unescape into doc.str_pool
-    let pool_start = doc.str_len
+    let pool_start = doc.str_pool.length
     let cur = start
     while true {
         // Copy raw chunk [cur .. hit)
         if hit > cur {
-            let clen = hit - cur
-            let need = doc.str_len + clen
-            if $unlikely(need > doc.str_cap) {
-                let ncap = doc.str_cap * 2
-                while ncap < need : ncap = ncap * 2
-                doc.str_pool = mem.resize(doc.str_pool, doc.str_cap, ncap)
-                doc.str_cap = ncap
-            }
-            mem.copy_bytes(data.@offset(cur), doc.str_pool.@offset(doc.str_len), clen)
-            doc.str_len = need
+            doc.str_pool.write(data.view(cur, hit - cur))
         }
-        let b = @ptrv(data, u8, hit)
+        let b = data[hit]
         if b == '"' {
-            let out_len = doc.str_len - pool_start
+            let out_len = doc.str_pool.length - pool_start
             let id = doc.alloc_node(J_STR_OWNED, out_len.to(u32), pool_start.to(u64), pos.to(u32), (hit + 1 - pos).to(u32))
             return (id, hit + 1)
         }
@@ -406,7 +405,7 @@ fn parse_string_node(doc: JsonDoc, pos: uint) (u32, uint) {
             doc.err_pos = hit
             return (J_INVALID, hit)
         }
-        let esc = @ptrv(data, u8, hit + 1)
+        let esc = data[hit + 1]
         let out_b: u8 = 0
         let simple = true
         if esc == '"' : out_b = '"'
@@ -419,7 +418,7 @@ fn parse_string_node(doc: JsonDoc, pos: uint) (u32, uint) {
         else if esc == 't' : out_b = '\t'
         else if esc == 'u' {
             simple = false
-            let h1 = parse_hex4(data, hit + 2, len)
+            let h1 = parse_hex4(data, hit + 2)
             if h1 < 0 {
                 doc.err_msg = "invalid \\uXXXX escape"
                 doc.err_pos = hit
@@ -428,8 +427,8 @@ fn parse_string_node(doc: JsonDoc, pos: uint) (u32, uint) {
             let cp = h1.to(u32)
             cur = hit + 6
             // Handle UTF-16 surrogate pair \uD800..\uDBFF followed by \uDC00..\uDFFF
-            if cp >= 0xD800 && cp <= 0xDBFF && cur + 6 <= len && @ptrv(data, u8, cur) == '\\' && @ptrv(data, u8, cur + 1) == 'u' {
-                let h2 = parse_hex4(data, cur + 2, len)
+            if cp >= 0xD800 && cp <= 0xDBFF && cur + 6 <= len && data[cur] == '\\' && data[cur + 1] == 'u' {
+                let h2 = parse_hex4(data, cur + 2)
                 if h2 >= 0xDC00 && h2 <= 0xDFFF {
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (h2.to(u32) - 0xDC00)
                     cur += 6
@@ -442,16 +441,10 @@ fn parse_string_node(doc: JsonDoc, pos: uint) (u32, uint) {
             return (J_INVALID, hit + 1)
         }
         if simple {
-            if $unlikely(doc.str_len + 1 > doc.str_cap) {
-                let ncap = doc.str_cap * 2
-                doc.str_pool = mem.resize(doc.str_pool, doc.str_cap, ncap)
-                doc.str_cap = ncap
-            }
-            @ptrv(doc.str_pool, u8, doc.str_len) = out_b
-            doc.str_len++
+            doc.str_pool.write_byte(out_b)
             cur = hit + 2
         }
-        hit = simd_find_str_special(data, cur, len)
+        hit = simd_find_str_special(data, cur)
         if hit >= len {
             doc.err_msg = "unterminated string"
             doc.err_pos = pos
@@ -482,10 +475,10 @@ fn pow10_f64(exp: uint) f64 $inline {
 
 fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
     let data = doc.src
-    let len = doc.src_len
+    let len = data.length
     let i = start
     let neg = false
-    if i < len && @ptrv(data, u8, i) == '-' {
+    if i < len && data[i] == '-' {
         neg = true
         i++
     }
@@ -494,7 +487,7 @@ fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
         doc.err_pos = start
         return (J_INVALID, start)
     }
-    let first = @ptrv(data, u8, i)
+    let first = data[i]
     if first < '0' || first > '9' {
         doc.err_msg = "invalid number"
         doc.err_pos = i
@@ -508,7 +501,7 @@ fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
         digits = 1
     } else {
         while i < len {
-            let b = @ptrv(data, u8, i)
+            let b = data[i]
             if b < '0' || b > '9' : break
             if digits < 18 : acc = acc * 10 + (b - '0').to(u64)
             digits++
@@ -519,12 +512,12 @@ fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
     let is_float = false
     let frac_digits: uint = 0
     let has_exp = false
-    if i < len && @ptrv(data, u8, i) == '.' {
+    if i < len && data[i] == '.' {
         is_float = true
         i++
         let fstart = i
         while i < len {
-            let b = @ptrv(data, u8, i)
+            let b = data[i]
             if b < '0' || b > '9' : break
             if digits + frac_digits < 15 : acc = acc * 10 + (b - '0').to(u64)
             frac_digits++
@@ -537,15 +530,15 @@ fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
         }
     }
     if i < len {
-        let e = @ptrv(data, u8, i)
+        let e = data[i]
         if e == 'e' || e == 'E' {
             is_float = true
             has_exp = true
             i++
-            if i < len && (@ptrv(data, u8, i) == '+' || @ptrv(data, u8, i) == '-') : i++
+            if i < len && (data[i] == '+' || data[i] == '-') : i++
             let estart = i
             while i < len {
-                let b = @ptrv(data, u8, i)
+                let b = data[i]
                 if b < '0' || b > '9' : break
                 i++
             }
@@ -560,7 +553,7 @@ fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
     let nlen = i - start
     if !is_float && digits <= 18 {
         let iv: i64 = neg ? -(acc.to(i64)) : acc.to(i64)
-        let id = doc.alloc_node(J_INT, 0, iv.@cast(u64), start.to(u32), nlen.to(u32))
+        let id = doc.alloc_node(J_INT, 0, iv.to(u64), start.to(u32), nlen.to(u32))
         return (id, i)
     }
 
@@ -568,25 +561,18 @@ fn parse_number_node(doc: JsonDoc, start: uint) (u32, uint) {
     if !has_exp && digits + frac_digits <= 15 && frac_digits <= 15 {
         let fv = acc.to(f64) / pow10_f64(frac_digits)
         if neg : fv = -fv
-        let bits = (@ref(fv)).@cast(*u64)[0]
-        let id = doc.alloc_node(J_FLOAT, 0, bits, start.to(u32), nlen.to(u32))
+        let id = doc.alloc_node(J_FLOAT, 0, fv.to_bits(), start.to(u32), nlen.to(u32))
         return (id, i)
     }
 
     // General float / exponent / huge integer -> stdlib float parser
-    let fv = mem.view[u8](data.@offset(start), nlen).to_string().to_float() ! 0.0
-    let bits = (@ref(fv)).@cast(*u64)[0]
-    let id = doc.alloc_node(J_FLOAT, 0, bits, start.to(u32), nlen.to(u32))
+    let fv = data.view(start, nlen).to_string().to_float() ! 0.0
+    let id = doc.alloc_node(J_FLOAT, 0, fv.to_bits(), start.to(u32), nlen.to(u32))
     return (id, i)
 }
 
 fn push_scratch_kid(doc: JsonDoc, idx: uint, val: u32) $inline {
-    if $unlikely(idx >= doc.scratch_cap) {
-        let ncap = doc.scratch_cap * 2
-        doc.scratch_kids = mem.resize(doc.scratch_kids, doc.scratch_cap * size_of(u32), ncap * size_of(u32))
-        doc.scratch_cap = ncap
-    }
-    @ptrv(doc.scratch_kids, u32, idx) = val
+    doc.set_scratch_kid(idx, val)
 }
 
 fn parse_value_rec(doc: JsonDoc, pos: uint, scratch_base: uint, depth: uint) (u32, uint) {
@@ -596,33 +582,33 @@ fn parse_value_rec(doc: JsonDoc, pos: uint, scratch_base: uint, depth: uint) (u3
         return (J_INVALID, pos)
     }
     let data = doc.src
-    let len = doc.src_len
-    let p = simd_skip_ws(data, pos, len)
+    let len = data.length
+    let p = simd_skip_ws(data, pos)
     if p >= len {
         doc.err_msg = "unexpected end of input"
         doc.err_pos = p
         return (J_INVALID, p)
     }
 
-    let ch = @ptrv(data, u8, p)
+    let ch = data[p]
     if ch == '"' : return parse_string_node(doc, p)
     if ch == '{' {
-        p = simd_skip_ws(data, p + 1, len)
-        if p < len && @ptrv(data, u8, p) == '}' {
+        p = simd_skip_ws(data, p + 1)
+        if p < len && data[p] == '}' {
             let id = doc.alloc_node(J_OBJECT, 0, 0, 0, 0)
             return (id, p + 1)
         }
         let sp = scratch_base
         while true {
-            if p >= len || @ptrv(data, u8, p) != '"' {
+            if p >= len || data[p] != '"' {
                 doc.err_msg = "expected object key string"
                 doc.err_pos = p
                 return (J_INVALID, p)
             }
             let kid, p2 = parse_string_node(doc, p)
             if kid == J_INVALID : return (J_INVALID, p2)
-            p = simd_skip_ws(data, p2, len)
-            if p >= len || @ptrv(data, u8, p) != ':' {
+            p = simd_skip_ws(data, p2)
+            if p >= len || data[p] != ':' {
                 doc.err_msg = "expected ':' after object key"
                 doc.err_pos = p
                 return (J_INVALID, p)
@@ -633,21 +619,20 @@ fn parse_value_rec(doc: JsonDoc, pos: uint, scratch_base: uint, depth: uint) (u3
             push_scratch_kid(doc, sp + 1, vid)
             sp += 2
 
-            p = simd_skip_ws(data, p3, len)
+            p = simd_skip_ws(data, p3)
             if p >= len {
                 doc.err_msg = "unterminated object"
                 doc.err_pos = p
                 return (J_INVALID, p)
             }
-            let sep = @ptrv(data, u8, p)
+            let sep = data[p]
             if sep == ',' {
-                p = simd_skip_ws(data, p + 1, len)
+                p = simd_skip_ws(data, p + 1)
                 continue
             }
             if sep == '}' {
                 let nkids = sp - scratch_base
-                let cstart = doc.alloc_children(nkids)
-                mem.copy_bytes(doc.scratch_kids.@offset(scratch_base * size_of(u32)), doc.children.@offset(cstart * size_of(u32)), nkids * size_of(u32))
+                let cstart = doc.commit_scratch(scratch_base, nkids)
                 let id = doc.alloc_node(J_OBJECT, (nkids / 2).to(u32), cstart.to(u64), 0, 0)
                 return (id, p + 1)
             }
@@ -657,8 +642,8 @@ fn parse_value_rec(doc: JsonDoc, pos: uint, scratch_base: uint, depth: uint) (u3
         }
     }
     if ch == '[' {
-        p = simd_skip_ws(data, p + 1, len)
-        if p < len && @ptrv(data, u8, p) == ']' {
+        p = simd_skip_ws(data, p + 1)
+        if p < len && data[p] == ']' {
             let id = doc.alloc_node(J_ARRAY, 0, 0, 0, 0)
             return (id, p + 1)
         }
@@ -669,21 +654,20 @@ fn parse_value_rec(doc: JsonDoc, pos: uint, scratch_base: uint, depth: uint) (u3
             push_scratch_kid(doc, sp, vid)
             sp++
 
-            p = simd_skip_ws(data, p2, len)
+            p = simd_skip_ws(data, p2)
             if p >= len {
                 doc.err_msg = "unterminated array"
                 doc.err_pos = p
                 return (J_INVALID, p)
             }
-            let sep = @ptrv(data, u8, p)
+            let sep = data[p]
             if sep == ',' {
                 p = p + 1
                 continue
             }
             if sep == ']' {
                 let nkids = sp - scratch_base
-                let cstart = doc.alloc_children(nkids)
-                mem.copy_bytes(doc.scratch_kids.@offset(scratch_base * size_of(u32)), doc.children.@offset(cstart * size_of(u32)), nkids * size_of(u32))
+                let cstart = doc.commit_scratch(scratch_base, nkids)
                 let id = doc.alloc_node(J_ARRAY, nkids.to(u32), cstart.to(u64), 0, 0)
                 return (id, p + 1)
             }
@@ -693,13 +677,13 @@ fn parse_value_rec(doc: JsonDoc, pos: uint, scratch_base: uint, depth: uint) (u3
         }
     }
     if (ch >= '0' && ch <= '9') || ch == '-' : return parse_number_node(doc, p)
-    if ch == 't' && p + 4 <= len && @ptrv(data, u8, p + 1) == 'r' && @ptrv(data, u8, p + 2) == 'u' && @ptrv(data, u8, p + 3) == 'e' {
+    if ch == 't' && p + 4 <= len && data[p + 1] == 'r' && data[p + 2] == 'u' && data[p + 3] == 'e' {
         return (2, p + 4)
     }
-    if ch == 'f' && p + 5 <= len && @ptrv(data, u8, p + 1) == 'a' && @ptrv(data, u8, p + 2) == 'l' && @ptrv(data, u8, p + 3) == 's' && @ptrv(data, u8, p + 4) == 'e' {
+    if ch == 'f' && p + 5 <= len && data[p + 1] == 'a' && data[p + 2] == 'l' && data[p + 3] == 's' && data[p + 4] == 'e' {
         return (1, p + 5)
     }
-    if ch == 'n' && p + 4 <= len && @ptrv(data, u8, p + 1) == 'u' && @ptrv(data, u8, p + 2) == 'l' && @ptrv(data, u8, p + 3) == 'l' {
+    if ch == 'n' && p + 4 <= len && data[p + 1] == 'u' && data[p + 2] == 'l' && data[p + 3] == 'l' {
         return (0, p + 4)
     }
     doc.err_msg = "unexpected character"
@@ -708,8 +692,8 @@ fn parse_value_rec(doc: JsonDoc, pos: uint, scratch_base: uint, depth: uint) (u3
 }
 
 + fn json_parse_next(doc: JsonDoc, pos: uint) (u32, uint) {
-    let p = simd_skip_ws(doc.src, pos, doc.src_len)
-    if p >= doc.src_len : return (J_INVALID, p)
+    let p = simd_skip_ws(doc.src, pos)
+    if p >= doc.src.length : return (J_INVALID, p)
     return parse_value_rec(doc, p, 0, 0)
 }
 
@@ -727,12 +711,14 @@ fn tag_rank(t: u8) i32 $inline {
     return 6
 }
 
-+ fn compare_bytes(a: ptr, alen: uint, b: ptr, blen: uint) i32 $inline {
++ fn compare_bytes(a: local &[u8], b: local &[u8]) i32 $inline {
+    let alen = a.length
+    let blen = b.length
     let lim = alen < blen ? alen : blen
     let i: uint = 0
     while i < lim {
-        let ba = @ptrv(a, u8, i)
-        let bb = @ptrv(b, u8, i)
+        let ba = a[i]
+        let bb = b[i]
         if ba != bb : return ba < bb ? -1 : 1
         i++
     }
@@ -742,8 +728,8 @@ fn tag_rank(t: u8) i32 $inline {
 
 + fn json_compare(doc: JsonDoc, a: u32, b: u32) i32 {
     if a == b : return 0
-    let na = doc.node_ptr(a)
-    let nb = doc.node_ptr(b)
+    let na = doc.node(a)
+    let nb = doc.node(b)
     let ra = tag_rank(na.tag)
     let rb = tag_rank(nb.tag)
     if ra != rb : return ra < rb ? -1 : 1
@@ -751,8 +737,8 @@ fn tag_rank(t: u8) i32 $inline {
     if ra <= 2 : return 0
     if ra == 3 {
         if na.tag == J_INT && nb.tag == J_INT {
-            let ia = na.val.@cast(i64)
-            let ib = nb.val.@cast(i64)
+            let ia = na.val.to(i64)
+            let ib = nb.val.to(i64)
             return ia < ib ? -1 : (ia > ib ? 1 : 0)
         }
         let fa = doc.node_as_f64(a)
@@ -760,9 +746,7 @@ fn tag_rank(t: u8) i32 $inline {
         return fa < fb ? -1 : (fa > fb ? 1 : 0)
     }
     if ra == 4 {
-        let pa, la = doc.str_slice(a)
-        let pb, lb = doc.str_slice(b)
-        return compare_bytes(pa, la, pb, lb)
+        return compare_bytes(doc.str_slice(a), doc.str_slice(b))
     }
     if ra == 5 {
         let ca = na.count.to(uint)
@@ -797,9 +781,9 @@ fn tag_rank(t: u8) i32 $inline {
     if ca != cb : return ca < cb ? -1 : 1
     i = 0
     while i < ca {
-        let kp, kl = doc.str_slice(ka[i])
-        let va = doc.obj_get_bytes(a, kp, kl)
-        let vb = doc.obj_get_bytes(b, kp, kl)
+        let ks = doc.str_slice(ka[i])
+        let va = doc.obj_get(a, ks)
+        let vb = doc.obj_get(b, ks)
         let c = json_compare(doc, va, vb)
         if c != 0 : return c
         i++
@@ -830,27 +814,6 @@ fn tag_rank(t: u8) i32 $inline {
 // ============================================================================
 // Ultra-Fast SIMD JSON Serializer (Compact, Pretty, Sorted Keys, ANSI Color)
 // ============================================================================
-+ fn write_raw(out: ByteBuffer, p: ptr, len: uint) $inline {
-    if len == 0 : return
-    let view = mem.view[u8](p, len)
-    out.write(view)
-}
-
-+ fn write_i64_buf(out: ByteBuffer, v: i64) {
-    if v == 0 { out.write_byte('0'); return }
-    let buf: [u8 x 24] = @undefined
-    let idx: uint = 24
-    let neg = v < 0
-    let u: u64 = neg ? (0.to(u64) - v.@cast(u64)) : v.@cast(u64)
-    while u > 0 {
-        idx--
-        buf[idx] = ('0' + (u % 10)).to(u8)
-        u = u / 10
-    }
-    if neg { idx--; buf[idx] = '-' }
-    write_raw(out, (@ref(buf)).@cast(ptr).@offset(idx), 24 - idx)
-}
-
 fn write_hex_byte(out: ByteBuffer, b: u8) {
     let hex = "0123456789abcdef"
     out.write_string("\\u00")
@@ -859,14 +822,15 @@ fn write_hex_byte(out: ByteBuffer, b: u8) {
 }
 
 // SIMD-accelerated JSON string quoting: copies escape-free chunks in bulk!
-+ fn write_json_string_bytes(out: ByteBuffer, p: ptr, len: uint) {
++ fn write_json_string_bytes(out: ByteBuffer, s: local &[u8]) {
+    let len = s.length
     out.write_byte('"')
     let cur: uint = 0
     while cur < len {
-        let hit = simd_find_str_special(p, cur, len)
-        if hit > cur : write_raw(out, p.@offset(cur), hit - cur)
+        let hit = simd_find_str_special(s, cur)
+        if hit > cur : out.write(s.view(cur, hit - cur))
         if hit >= len : break
-        let b = @ptrv(p, u8, hit)
+        let b = s[hit]
         if b == '"' : out.write_string("\\\"")
         else if b == '\\' : out.write_string("\\\\")
         else if b == '\n' : out.write_string("\\n")
@@ -902,7 +866,7 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
     use_tab: bool,
     depth: uint
 ) {
-    let n = doc.node_ptr(id)
+    let n = doc.node(id)
     let t = n.tag
 
     if t == J_NULL {
@@ -927,9 +891,9 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
         if color : out.write_string(ANSI_NUM)
         if n.raw_len > 0 {
             // ZERO-COPY original JSON number digits!
-            write_raw(out, doc.src.@offset(n.raw_off.to(uint)), n.raw_len.to(uint))
+            out.write(doc.src.view(n.raw_off.to(uint), n.raw_len.to(uint)))
         } else if t == J_INT {
-            write_i64_buf(out, n.val.@cast(i64))
+            out.write_int_ascii(n.val.to(i64).to(int))
         } else {
             out.write_f64_ascii_shortest(doc.node_as_f64(id))
         }
@@ -940,14 +904,14 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
         if color : out.write_string(ANSI_STR)
         // ZERO-COPY! Guaranteed escape-free raw slice -> emit opening/closing quotes + memcpy!
         out.write_byte('"')
-        write_raw(out, doc.src.@offset(n.val.to(uint)), n.count.to(uint))
+        out.write(doc.src.view(n.val.to(uint), n.count.to(uint)))
         out.write_byte('"')
         if color : out.write_string(ANSI_RESET)
         return
     }
     if t == J_STR_OWNED {
         if color : out.write_string(ANSI_STR)
-        write_json_string_bytes(out, doc.str_pool.@offset(n.val.to(uint)), n.count.to(uint))
+        write_json_string_bytes(out, doc.str_pool.view(n.val.to(uint), n.count.to(uint)))
         if color : out.write_string(ANSI_RESET)
         return
     }
@@ -958,13 +922,12 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
             return
         }
         let base = n.val.to(uint)
-        let kids = doc.children
         out.write_byte('[')
         if !compact : out.write_byte('\n')
         let i: uint = 0
         while i < cnt {
             if !compact : write_indent(out, depth + 1, indent_n, use_tab)
-            json_serialize(doc, @ptrv(kids, u32, base + i), out, compact, sort_keys, color, indent_n, use_tab, depth + 1)
+            json_serialize(doc, doc.child_raw(base + i), out, compact, sort_keys, color, indent_n, use_tab, depth + 1)
             if i + 1 < cnt : out.write_byte(',')
             if !compact : out.write_byte('\n')
             i++
@@ -980,7 +943,6 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
         return
     }
     let base = n.val.to(uint)
-    let kids = doc.children
     out.write_byte('{')
     if !compact : out.write_byte('\n')
 
@@ -988,14 +950,14 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
         let i: uint = 0
         while i < cnt {
             if !compact : write_indent(out, depth + 1, indent_n, use_tab)
-            let kid = @ptrv(kids, u32, base + i * 2)
-            let vid = @ptrv(kids, u32, base + i * 2 + 1)
-            let kp, klen = doc.str_slice(kid)
+            let kid = doc.child_raw(base + i * 2)
+            let vid = doc.child_raw(base + i * 2 + 1)
+            let ks = doc.str_slice(kid)
             if color : out.write_string(ANSI_KEY)
-            if doc.node_ptr(kid).tag == J_STR_RAW {
-                out.write_byte('"'); write_raw(out, kp, klen); out.write_byte('"')
+            if doc.node(kid).tag == J_STR_RAW {
+                out.write_byte('"'); out.write(ks); out.write_byte('"')
             } else {
-                write_json_string_bytes(out, kp, klen)
+                write_json_string_bytes(out, ks)
             }
             if color : out.write_string(ANSI_RESET)
             out.write_string(compact ? ":" : ": ")
@@ -1016,7 +978,7 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
             while si < cnt {
                 let tmp = order[si]
                 let sj = si
-                while sj >= gap && json_compare(doc, @ptrv(kids, u32, base + tmp * 2), @ptrv(kids, u32, base + order[sj - gap] * 2)) < 0 {
+                while sj >= gap && json_compare(doc, doc.child_raw(base + tmp * 2), doc.child_raw(base + order[sj - gap] * 2)) < 0 {
                     order[sj] = order[sj - gap]
                     sj -= gap
                 }
@@ -1029,14 +991,14 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
         while i < cnt {
             if !compact : write_indent(out, depth + 1, indent_n, use_tab)
             let pi = order[i]
-            let kid = @ptrv(kids, u32, base + pi * 2)
-            let vid = @ptrv(kids, u32, base + pi * 2 + 1)
-            let kp, klen = doc.str_slice(kid)
+            let kid = doc.child_raw(base + pi * 2)
+            let vid = doc.child_raw(base + pi * 2 + 1)
+            let ks = doc.str_slice(kid)
             if color : out.write_string(ANSI_KEY)
-            if doc.node_ptr(kid).tag == J_STR_RAW {
-                out.write_byte('"'); write_raw(out, kp, klen); out.write_byte('"')
+            if doc.node(kid).tag == J_STR_RAW {
+                out.write_byte('"'); out.write(ks); out.write_byte('"')
             } else {
-                write_json_string_bytes(out, kp, klen)
+                write_json_string_bytes(out, ks)
             }
             if color : out.write_string(ANSI_RESET)
             out.write_string(compact ? ":" : ": ")

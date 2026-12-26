@@ -1,34 +1,29 @@
 fn eval_json_str(json_src: String, filter_src: String, compact: bool, sort_keys: bool, raw: bool) String {
-    let expr, ferr = parse_filter(filter_src)
+    let raw_expr, ferr = parse_filter(filter_src)
     assert(ferr.bytes == 0)
-    let res = ""
-    @unsafe {
-        let doc = JsonDoc.new(256)
-        doc.reset(json_src.data, json_src.bytes)
-        let id, _ = json_parse_next(doc, 0)
-        assert(id != J_INVALID)
-        let ctx = EvalCtx { doc: doc }
-        let outs = Array[u32]{}
-        eval_expr(ctx, expr, id, outs)
-        assert(ctx.err.bytes == 0)
-        let buf = ByteBuffer.new(128)
-        let i: uint = 0
-        while i < outs.length {
-            if i > 0 : buf.write_byte('\n')
-            let rid = outs[i]
-            let n = doc.node_ptr(rid)
-            if raw && (n.tag == J_STR_RAW || n.tag == J_STR_OWNED) {
-                let sp, sl = doc.str_slice(rid)
-                write_raw(buf, sp, sl)
-            } else {
-                json_serialize(doc, rid, buf, compact, sort_keys, false, 2, false, 0)
-            }
-            i++
+    let expr: imut Expr = raw_expr
+    let doc = JsonDoc.new(256)
+    doc.reset(json_src)
+    let id, _ = json_parse_next(doc, 0)
+    assert(id != J_INVALID)
+    let ctx = EvalCtx { doc: doc }
+    let outs = Array[u32]{}
+    eval_expr(ctx, expr, id, outs)
+    assert(ctx.err.bytes == 0)
+    let buf = ByteBuffer.new(128)
+    let i: uint = 0
+    while i < outs.length {
+        if i > 0 : buf.write_byte('\n')
+        let rid = outs[i]
+        let n = doc.node(rid)
+        if raw && (n.tag == J_STR_RAW || n.tag == J_STR_OWNED) {
+            buf.write(doc.str_slice(rid))
+        } else {
+            json_serialize(doc, rid, buf, compact, sort_keys, false, 2, false, 0)
         }
-        res = buf.into_string()
-        doc.free_doc()
+        i++
     }
-    return res
+    return buf.into_string()
 }
 
 test "vjq: SIMD JSON parsing, escapes, UTF-16 surrogates, and serialization" {
@@ -79,7 +74,7 @@ test "vjq: direct-byte streaming projection (duplicate keys, escapes, fallback)"
     let f, ferr = parse_filter(".[] | select(.status >= 500) | .id")
     assert(ferr.bytes == 0)
     let opts: imut CliOptions = CliOptions { raw_output: true, compact: true }
-    let plan = compile_stream_plan(f, opts)
+    let plan: imut StreamPlan = compile_stream_plan(f, opts)
     assert(plan.kind == PlanKind.direct_project)
     assert(plan.is_array_iter)
     assert(plan.preds.length == 1)
@@ -88,9 +83,7 @@ test "vjq: direct-byte streaming projection (duplicate keys, escapes, fallback)"
     let src = "[{\"status\":500,\"status\":200,\"id\":\"skip\"},{\"status\":503,\"id\":\"hit1\"},{\"st\\u0061tus\":502,\"id\":\"hit2\"}]"
     let out = ByteBuffer.new(64)
     let st = RunStats {}
-    @unsafe {
-        let rc1, _ = process_direct_object(src.data, 1, src.bytes, plan, opts, out, @ref(st))
-        assert(rc1 == 1 && out.length == 0) // last status=200 -> filtered out!
-    }
+    let rc1, _ = process_direct_object(src, 1, plan, opts, out, st)
+    assert(rc1 == 1 && out.length == 0) // last status=200 -> filtered out!
     assert(eval_json_str(src, ".[] | select(.status >= 500) | .id", true, false, true) == "hit1\nhit2")
 }

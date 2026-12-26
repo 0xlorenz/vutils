@@ -3,42 +3,36 @@ use valk.compress
 #end
 
 test "SIMD: find_nul, find_byte, rfind_byte, count_byte" {
-    @unsafe {
-        let s = "hello\nworld\nfoo bar baz\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
-        assert(simd_find_nul(s.data, 0, s.bytes) == s.bytes)
-        assert(simd_find_byte(s.data, 0, s.bytes, '\n') == 5)
-        assert(simd_rfind_byte(s.data, 0, s.bytes, '\n') == s.bytes - 1)
-        assert(simd_count_byte(s.data, 0, s.bytes, '\n') == 4)
+    let s = "hello\nworld\nfoo bar baz\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+    assert(simd_find_nul(s, 0, s.bytes) == s.bytes)
+    assert(simd_find_byte(s, 0, s.bytes, '\n') == 5)
+    assert(simd_rfind_byte(s, 0, s.bytes, '\n') == s.bytes - 1)
+    assert(simd_count_byte(s, 0, s.bytes, '\n') == 4)
 
-        let with_nul = ByteBuffer.new(320)
-        let i: uint = 0
-        while i < 300 {
-            with_nul.write_byte(i == 277 ? 0 : 'a')
-            i++
-        }
-        assert(simd_find_nul(with_nul.data, 0, with_nul.length) == 277)
+    let with_nul = ByteBuffer.new(320)
+    let i: uint = 0
+    while i < 300 {
+        with_nul.write_byte(i == 277 ? 0 : 'a')
+        i++
     }
+    assert(simd_find_nul(with_nul, 0, with_nul.length) == 277)
 }
 
 test "SIMD: rare-byte pair literal & ASCII fold search" {
-    @unsafe {
-        let text = "the quick brown fox jumps over the lazy dog; The QUICK Brown Fox!"
-        let nd = make_literal_needle("jumps", false)
-        assert(find_needle_in(nd, false, text.data, 0, text.bytes) == 20)
+    let text = "the quick brown fox jumps over the lazy dog; The QUICK Brown Fox!"
+    let nd = make_literal_needle("jumps", false)
+    assert(find_needle_in(nd, false, text, 0, text.bytes) == 20)
 
-        let nd_ic = make_literal_needle("quick brown", true)
-        assert(find_needle_in(nd_ic, true, text.data, 0, text.bytes) == 4)
-        assert(find_needle_in(nd_ic, true, text.data, 10, text.bytes) == 49)
-    }
+    let nd_ic = make_literal_needle("quick brown", true)
+    assert(find_needle_in(nd_ic, true, text, 0, text.bytes) == 4)
+    assert(find_needle_in(nd_ic, true, text, 10, text.bytes) == 49)
 }
 
 test "SIMD: carry-propagating line counting for 1-byte target" {
-    @unsafe {
-        let text = "aaa\nbbb\naba\nccc\na\naaa"
-        assert(simd_count_lines_byte(text.data, text.bytes, 'a') == 4)
-        assert(simd_count_lines_byte(text.data, text.bytes, 'b') == 2)
-        assert(simd_count_lines_byte(text.data, text.bytes, 'z') == 0)
-    }
+    let text = "aaa\nbbb\naba\nccc\na\naaa"
+    assert(simd_count_lines_byte(text, 'a') == 4)
+    assert(simd_count_lines_byte(text, 'b') == 2)
+    assert(simd_count_lines_byte(text, 'z') == 0)
 }
 
 test "Ignore: tiered rules, bloom filter, and negation" {
@@ -81,10 +75,7 @@ test "JSON & Replace: escaping, UTF-8 detection, and literal expansion" {
     json_write_arbitrary(out2, bad)
     assert(out2.to_string() == "{\"bytes\":\"eP95\"}")
 
-    @unsafe {
-        let m = "foo"
-        assert(expand_literal_replace("[$$0=$0]", m.data, m.bytes) == "[$0=foo]")
-    }
+    assert(expand_literal_replace("[$$0=$0]", "foo") == "[$0=foo]")
 }
 
 test "Compress: magic byte detection for gzip and zstd" {
@@ -99,50 +90,48 @@ test "Compress: magic byte detection for gzip and zstd" {
 }
 
 test "SIMD & Regex: byte-range scan and 1-byte/range regex prefilters" {
-    @unsafe {
-        let s = "a".repeat(70) + "7" + "z".repeat(70)
-        assert(simd_find_range(s.data, 0, s.bytes, '0', '9') == 70)
-        assert(simd_find_range(s.data, 71, s.bytes, '0', '9') == s.bytes)
-        assert(simd_find_range(s.data, 0, s.bytes, 'A', 'Z') == s.bytes)
+    let s = "a".repeat(70) + "7" + "z".repeat(70)
+    assert(simd_find_range(s, 0, s.bytes, '0', '9') == 70)
+    assert(simd_find_range(s, 71, s.bytes, '0', '9') == s.bytes)
+    assert(simd_find_range(s, 0, s.bytes, 'A', 'Z') == s.bytes)
 
-        // Required rare 1-byte literal hint (e.g. `_` in `[0-9]{4}_[a-z]{5}`)
-        assert(extract_regex_literal_hint("[0-9]{4}_[a-z]{5}", false) == "_")
-        assert(extract_regex_literal_hint("build_error\\([^\\)]+\\)", false) == "build_error(")
-        assert(extract_regex_literal_hint("foo|bar", false) == "")
+    // Required rare 1-byte literal hint (e.g. `_` in `[0-9]{4}_[a-z]{5}`)
+    assert(extract_regex_literal_hint("[0-9]{4}_[a-z]{5}", false) == "_")
+    assert(extract_regex_literal_hint("build_error\\([^\\)]+\\)", false) == "build_error(")
+    assert(extract_regex_literal_hint("foo|bar", false) == "")
 
-        // Fallback byte-range prefilter when no literal hint exists
-        let ok1, lo1, hi1 = extract_regex_range_hint("[0-9]{4}", false)
-        assert(ok1 && lo1 == '0' && hi1 == '9')
-        let ok2, lo2, hi2 = extract_regex_range_hint("\\d+", false)
-        assert(ok2 && lo2 == '0' && hi2 == '9')
-        let ok3, _, _ = extract_regex_range_hint("[0-9]*[a-z]*", false)
-        assert(!ok3)
-        let ok4, _, _ = extract_regex_range_hint("[^\\d]+", false)
-        assert(!ok4)
+    // Fallback byte-range prefilter when no literal hint exists
+    let ok1, lo1, hi1 = extract_regex_range_hint("[0-9]{4}", false)
+    assert(ok1 && lo1 == '0' && hi1 == '9')
+    let ok2, lo2, hi2 = extract_regex_range_hint("\\d+", false)
+    assert(ok2 && lo2 == '0' && hi2 == '9')
+    let ok3, _, _ = extract_regex_range_hint("[0-9]*[a-z]*", false)
+    assert(!ok3)
+    let ok4, _, _ = extract_regex_range_hint("[^\\d]+", false)
+    assert(!ok4)
 
-        // Neighbor-byte range guards around 1-byte literal hints
-        let p_lit, ps, pe = extract_regex_literal_hint_span("[0-9]{4}_[a-z]{5}", false)
-        assert(p_lit == "_")
-        let hl, llo, lhi = extract_left_range_guard("[0-9]{4}_[a-z]{5}", ps)
-        let hr, rlo, rhi = extract_right_range_guard("[0-9]{4}_[a-z]{5}", pe)
-        assert(hl && llo == '0' && lhi == '9')
-        assert(hr && rlo == 'a' && rhi == 'z')
-        let hl_opt, _, _ = extract_left_range_guard("[0-9]*_[a-z]?", 6)
-        let hr_opt, _, _ = extract_right_range_guard("[0-9]*_[a-z]?", 7)
-        assert(!hl_opt && !hr_opt)
+    // Neighbor-byte range guards around 1-byte literal hints
+    let p_lit, ps, pe = extract_regex_literal_hint_span("[0-9]{4}_[a-z]{5}", false)
+    assert(p_lit == "_")
+    let hl, llo, lhi = extract_left_range_guard("[0-9]{4}_[a-z]{5}", ps)
+    let hr, rlo, rhi = extract_right_range_guard("[0-9]{4}_[a-z]{5}", pe)
+    assert(hl && llo == '0' && lhi == '9')
+    assert(hr && rlo == 'a' && rhi == 'z')
+    let hl_opt, _, _ = extract_left_range_guard("[0-9]*_[a-z]?", 6)
+    let hr_opt, _, _ = extract_right_range_guard("[0-9]*_[a-z]?", 7)
+    assert(!hl_opt && !hr_opt)
 
-        // AVX-512 fused guarded 1-byte SIMD scan skips snake_case `_` and finds `7_a`
-        let snake = "foo_bar_baz_qux_".repeat(6) + "987_abc" + "_end_of_line".repeat(6)
-        let ghit = simd_find_byte_guarded(snake.data, 0, snake.bytes, '_', true, '0', '9', true, 'a', 'z')
-        assert(ghit == 96 + 3)
-        let gmiss = simd_find_byte_guarded(snake.data, ghit + 1, snake.bytes, '_', true, '0', '9', true, 'a', 'z')
-        assert(gmiss == snake.bytes)
+    // AVX-512 fused guarded 1-byte SIMD scan skips snake_case `_` and finds `7_a`
+    let snake = "foo_bar_baz_qux_".repeat(6) + "987_abc" + "_end_of_line".repeat(6)
+    let ghit = simd_find_byte_guarded(snake, 0, snake.bytes, '_', true, '0', '9', true, 'a', 'z')
+    assert(ghit == 96 + 3)
+    let gmiss = simd_find_byte_guarded(snake, ghit + 1, snake.bytes, '_', true, '0', '9', true, 'a', 'z')
+    assert(gmiss == snake.bytes)
 
-        // Ancestor gitignore anchoring: `/*` in repo root must not ignore direct children of `debug/`
-        let anc = IgnoreNode.empty()
-        let agi = "/*\n!/*/\n/debug/\n!examples/bench/json/Cargo.lock\n*.o\n"
-        anc.add_bytes_with_prefix(agi, TIER_GITIGNORE, "debug")
-        assert(anc.check("api-check", "api-check", false) == 0)
-        assert(anc.check("foo.o", "foo.o", false) == 1)
-    }
+    // Ancestor gitignore anchoring: `/*` in repo root must not ignore direct children of `debug/`
+    let anc = IgnoreNode.empty()
+    let agi = "/*\n!/*/\n/debug/\n!examples/bench/json/Cargo.lock\n*.o\n"
+    anc.add_bytes_with_prefix(agi, TIER_GITIGNORE, "debug")
+    assert(anc.check("api-check", "api-check", false) == 0)
+    assert(anc.check("foo.o", "foo.o", false) == 1)
 }

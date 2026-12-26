@@ -106,7 +106,7 @@ class PrefixFdReader is io.Reader {
 
         let proc_len = buf_len
         if !eof {
-            let last_nl = simd_rfind_byte(buf, 0, buf_len, '\n')
+            let last_nl = simd_rfind_byte(mem.view[u8](buf, buf_len), 0, buf_len, '\n')
             if last_nl < buf_len {
                 proc_len = last_nl + 1
             } else {
@@ -124,7 +124,7 @@ class PrefixFdReader is io.Reader {
             first_chunk = false
             if !opts.text_mode && !is_explicit && !opts.binary_mode {
                 let chk = proc_len < READ_BLOCK ? proc_len : READ_BLOCK
-                if simd_find_nul(buf, 0, chk) < chk {
+                if simd_find_nul(mem.view[u8](buf, chk), 0, chk) < chk {
                     mem.free(buf)
                     return
                 }
@@ -133,9 +133,10 @@ class PrefixFdReader is io.Reader {
 
         total_bytes += proc_len
         w.bytes_searched += proc_len
+        let proc_view = mem.view[u8](buf, proc_len)
 
         if opts.quiet || opts.mode == OutputMode.files_with_matches || opts.mode == OutputMode.files_without_match {
-            if buffer_has_any_match(eng, buf, proc_len) {
+            if buffer_has_any_match(eng, proc_view) {
                 matched_any = true
                 total_matched_lines = 1
                 total_submatches = 1
@@ -143,7 +144,7 @@ class PrefixFdReader is io.Reader {
             }
         } else if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
             let rem = opts.max_count > 0 ? (opts.max_count > total_matched_lines ? opts.max_count - total_matched_lines : 0) : 0
-            let c = buffer_count_matches(eng, buf, proc_len, opts.mode == OutputMode.count_matches, rem)
+            let c = buffer_count_matches(eng, proc_view, opts.mode == OutputMode.count_matches, rem)
             if c > 0 {
                 matched_any = true
                 total_matched_lines += c
@@ -151,7 +152,7 @@ class PrefixFdReader is io.Reader {
                 if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
             }
         } else {
-            let lines, subs, ph = search_slice_emit(eng, opts, path_ptr, path_len, buf, proc_len, base_line, base_offset, started_file, total_matched_lines, w.out_buf)
+            let lines, subs, ph = search_slice_emit(eng, opts, mem.view[u8](path_ptr, path_len), proc_view, base_line, base_offset, started_file, total_matched_lines, w.out_buf)
             started_file = ph
             if lines > 0 {
                 matched_any = true
@@ -160,7 +161,7 @@ class PrefixFdReader is io.Reader {
                 if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
             }
             if opts.show_line_number {
-                base_line += simd_count_byte(buf, 0, proc_len, '\n')
+                base_line += simd_count_byte(proc_view, 0, proc_len, '\n')
             }
             if !opts.json_mode : w.flush_out(false)
         }

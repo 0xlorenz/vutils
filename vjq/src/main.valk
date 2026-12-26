@@ -1,9 +1,6 @@
-@unsafe
-
 use valk.core
 use valk.fs
 use valk.io
-use valk.mem
 use valk.signal
 use valk.thread
 
@@ -12,12 +9,9 @@ fn bind_cli_vars(ctx: EvalCtx, opts: imut CliOptions) bool {
     each opts.arg_vars as av {
         if av.is_json {
             let saved_src = doc.src
-            let saved_len = doc.src_len
-            doc.src = av.val.data
-            doc.src_len = av.val.bytes
+            doc.src = av.val
             let vid, _ = json_parse_next(doc, 0)
             doc.src = saved_src
-            doc.src_len = saved_len
             if vid == J_INVALID {
                 let msg = "vjq: invalid JSON for --argjson " + av.name + ": " + doc.err_msg + "\n"
                 io.write_all(io.stderr(), msg) _
@@ -32,23 +26,22 @@ fn bind_cli_vars(ctx: EvalCtx, opts: imut CliOptions) bool {
 }
 
 fn emit_output_val(doc: JsonDoc, id: u32, out: ByteBuffer, opts: imut CliOptions) $inline {
-    let n = doc.node_ptr(id)
+    let n = doc.node(id)
     if opts.raw_output && (n.tag == J_STR_RAW || n.tag == J_STR_OWNED) {
-        let sp, sl = doc.str_slice(id)
-        write_raw(out, sp, sl)
+        out.write(doc.str_slice(id))
     } else {
         json_serialize(doc, id, out, opts.compact, opts.sort_keys, opts.use_color, opts.indent_n, opts.use_tab, 0)
     }
     if !opts.join_output : out.write_byte('\n')
 }
 
-struct RunStats {
++ class RunStats {
     + emitted: uint (0)
     + last_truthy: bool (false)
     + ok: bool (true)
 }
 
-fn eval_and_emit_one(doc: JsonDoc, expr: Expr, root_id: u32, opts: imut CliOptions, out: ByteBuffer, st: *RunStats) bool {
+fn eval_and_emit_one(doc: JsonDoc, expr: imut Expr, root_id: u32, opts: imut CliOptions, out: ByteBuffer, st: RunStats) bool {
     let ctx = EvalCtx { doc: doc }
     if !bind_cli_vars(ctx, opts) { st.ok = false; return false }
     let results = Array[u32]{}
@@ -70,79 +63,85 @@ fn eval_and_emit_one(doc: JsonDoc, expr: Expr, root_id: u32, opts: imut CliOptio
 // Fast check whether a large buffer is line-delimited JSON (NDJSON):
 // line 1 starts with '{' or '[' and ends with '}' or ']' before the first '\n',
 // AND there is a second JSON record after '\n'.
-fn is_parallel_ndjson(data: ptr, len: uint) bool {
+fn is_parallel_ndjson(data: &[u8]) bool {
+    let len = data.length
     if len < 262144 : return false
-    let p = simd_skip_ws(data, 0, len)
+    let p = simd_skip_ws(data, 0)
     if p >= len : return false
-    let first = @ptrv(data, u8, p)
+    let first = data[p]
     if first != '{' && first != '[' : return false
     // Find first newline
     let nl = p
-    while nl < len && @ptrv(data, u8, nl) != '\n' : nl++
+    while nl < len && data[nl] != '\n' : nl++
     if nl + 2 >= len : return false
     let e = nl
-    while e > p && (@ptrv(data, u8, e - 1) == ' ' || @ptrv(data, u8, e - 1) == '\r' || @ptrv(data, u8, e - 1) == '\t') : e--
+    while e > p && (data[e - 1] == ' ' || data[e - 1] == '\r' || data[e - 1] == '\t') : e--
     if e <= p : return false
-    let last = @ptrv(data, u8, e - 1)
+    let last = data[e - 1]
     if (first == '{' && last != '}') || (first == '[' && last != ']') : return false
     // Verify line 1 actually parses as a complete JSON value!
     let probe = JsonDoc.new(64)
-    probe.reset(data, nl)
+    let line1 = data.view(0, nl)
+    probe.reset(line1)
     let id, end_p = json_parse_next(probe, p)
-    let rem = simd_skip_ws(data, end_p, nl)
+    let rem = simd_skip_ws(line1, end_p)
     let valid_line1 = id != J_INVALID && rem == nl
-    probe.free_doc()
     if !valid_line1 : return false
     // Check next non-ws char after '\n' also starts a JSON value
-    let p2 = simd_skip_ws(data, nl + 1, len)
+    let p2 = simd_skip_ws(data, nl + 1)
     if p2 >= len : return false
-    let c2 = @ptrv(data, u8, p2)
+    let c2 = data[p2]
     return c2 == '{' || c2 == '['
 }
 
-struct ChunkOut {
-    + data: ptr
-    + len: uint
-    + emitted: uint
-    + last_truthy: bool
-    + ok: bool
+class InputBuf {
+    + mapped: ?imut fs.MappedFile (null)
+    + text: String ("")
 }
 
-class NdjsonShared {
-    + src: ptr
-    + expr: Expr
-    + plan: StreamPlan
-    + opts: imut CliOptions
-    + starts: ptr
-    + ends: ptr
-    + results: ptr
+fn input_view(buf: imut InputBuf) &[u8] {
+    let m = buf.mapped
+    if isset(m) : return m.view()
+    return buf.text.view()
 }
 
-fn run_ndjson_chunk(shared_addr: uint, cid: uint) {
-    let sh = shared_addr.@cast(NdjsonShared)
-    let start = @ptrv(sh.starts, uint, cid)
-    let end = @ptrv(sh.ends, uint, cid)
-    let src = sh.src.@offset(start)
-    let len = end - start
+class ChunkOut {
+    + data: String ("")
+    + emitted: uint (0)
+    + last_truthy: bool (false)
+    + ok: bool (true)
+}
 
-    let use_direct = sh.plan.kind == PlanKind.direct_project && !sh.plan.is_array_iter
+fn run_ndjson_chunk(
+    src_buf: imut InputBuf,
+    expr: imut Expr,
+    plan: imut StreamPlan,
+    opts: imut CliOptions,
+    start: uint,
+    end: uint
+) ChunkOut {
+    let full = input_view(src_buf)
+    let src = full.view(start, end - start)
+    let len = src.length
+
+    let use_direct = plan.kind == PlanKind.direct_project && !plan.is_array_iter
     let doc = JsonDoc.new(512)
     let out = ByteBuffer.new(len / 2 + 4096)
     let st = RunStats {}
 
     let pos: uint = 0
     while pos < len {
-        let p = simd_skip_ws(src, pos, len)
+        let p = simd_skip_ws(src, pos)
         if p >= len : break
-        if use_direct && @ptrv(src, u8, p) == '{' {
-            let rc, next_p = process_direct_object(src, p, len, sh.plan, sh.opts, out, @ref(st))
+        if use_direct && src[p] == '{' {
+            let rc, next_p = process_direct_object(src, p, plan, opts, out, st)
             if rc == 1 {
                 pos = next_p
                 continue
             }
         }
         // Fallback: parse one line/record cleanly and reuse arena memory!
-        doc.reset(src, len)
+        doc.reset(src)
         let id, next_p = json_parse_next(doc, p)
         if id == J_INVALID {
             let msg = "vjq: parse error at byte " + (start + doc.err_pos).to_string() + ": " + doc.err_msg + "\n"
@@ -150,27 +149,27 @@ fn run_ndjson_chunk(shared_addr: uint, cid: uint) {
             st.ok = false
             break
         }
-        if !eval_and_emit_one(doc, sh.expr, id, sh.opts, out, @ref(st)) : break
+        if !eval_and_emit_one(doc, expr, id, opts, out, st) : break
         pos = next_p
     }
-    doc.free_doc()
 
-    // Copy output to raw C-heap buffer so main thread can write it safely in exact order
-    let out_p = null.@cast(ptr)
-    let out_len = out.length
-    if out_len > 0 {
-        out_p = mem.alloc(out_len)
-        mem.copy_bytes(out.data, out_p, out_len)
+    return ChunkOut {
+        data: out.length > 0 ? out.into_string() : ""
+        emitted: st.emitted
+        last_truthy: st.last_truthy
+        ok: st.ok
     }
-    let slot = sh.results.@offset(cid * size_of(ChunkOut)).@cast(*ChunkOut)
-    slot.data = out_p
-    slot.len = out_len
-    slot.emitted = st.emitted
-    slot.last_truthy = st.last_truthy
-    slot.ok = st.ok
 }
 
-fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, opts: imut CliOptions, st: *RunStats) {
+fn process_ndjson_parallel(
+    src_buf: imut InputBuf,
+    expr: imut Expr,
+    plan: imut StreamPlan,
+    opts: imut CliOptions,
+    st: RunStats
+) {
+    let data = input_view(src_buf)
+    let len = data.length
     let nthreads = opts.threads
     if nthreads == 0 {
         let n = core.cpu_thread_count()
@@ -181,86 +180,88 @@ fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, o
     if len < 524288 && nthreads > 4 : nthreads = 4
 
     // Partition buffer into nthreads chunks on '\n' boundaries
-    let starts = mem.alloc(nthreads * size_of(uint))
-    let ends = mem.alloc(nthreads * size_of(uint))
-    let results = mem.calloc(nthreads * size_of(ChunkOut))
+    let starts = Array[uint]{}
+    let ends = Array[uint]{}
 
     let chunk_sz = len / nthreads
     let cur: uint = 0
-    let actual: uint = 0
     let ci: uint = 0
     while ci < nthreads && cur < len {
         let e = (ci + 1 == nthreads) ? len : (cur + chunk_sz)
         if e > len : e = len
         if e < len {
-            while e < len && @ptrv(data, u8, e) != '\n' : e++
+            while e < len && data[e] != '\n' : e++
             if e < len : e++
         }
-        @ptrv(starts, uint, actual) = cur
-        @ptrv(ends, uint, actual) = e
-        actual++
+        starts.append(cur)
+        ends.append(e)
         cur = e
         ci++
     }
 
-    let sh = NdjsonShared { src: data, expr: expr, plan: plan, opts: opts, starts: starts, ends: ends, results: results }
-    let sh_addr = sh.@cast(uint)
+    let actual = starts.length
+    if actual == 0 : return
 
-    let workers = Array[thread.Thread[void]]{}
+    let workers = Array[thread.Thread[ChunkOut]]{}
     let wi: uint = 1
     while wi < actual {
-        let my_cid = wi
-        let t = thread.start(fn() {
-            run_ndjson_chunk(sh_addr, my_cid)
+        let s_i = starts[wi]
+        let e_i = ends[wi]
+        let t = thread.Thread[ChunkOut].start(fn() {
+            return run_ndjson_chunk(src_buf, expr, plan, opts, s_i, e_i)
         }) ! {
-            run_ndjson_chunk(sh_addr, my_cid)
+            // Fallback inline if thread spawn fails
+            let res = run_ndjson_chunk(src_buf, expr, plan, opts, s_i, e_i)
+            if !res.ok : st.ok = false
+            if res.data.bytes > 0 : io.write_all(io.stdout(), res.data) _
+            if res.emitted > 0 { st.emitted += res.emitted; st.last_truthy = res.last_truthy }
             wi++
             continue
         }
         workers.append(t)
         wi++
     }
-    run_ndjson_chunk(sh_addr, 0)
-    each workers as t : t.await()
 
-    // Emit chunk outputs in exact sequential order 0..actual-1!
-    let i: uint = 0
-    while i < actual {
-        let slot = results.@offset(i * size_of(ChunkOut)).@cast(*ChunkOut)
+    let res0 = run_ndjson_chunk(src_buf, expr, plan, opts, starts[0], ends[0])
+    if !res0.ok : st.ok = false
+    if res0.data.bytes > 0 : io.write_all(io.stdout(), res0.data) _
+    if res0.emitted > 0 {
+        st.emitted += res0.emitted
+        st.last_truthy = res0.last_truthy
+    }
+
+    // Emit remaining chunk outputs in exact sequential order 1..actual-1!
+    each workers as t {
+        let slot = t.await()
         if !slot.ok : st.ok = false
-        if slot.len > 0 {
-            io.write_all(io.stdout(), mem.view[u8](slot.data, slot.len)) _
-            mem.free(slot.data)
-        }
+        if slot.data.bytes > 0 : io.write_all(io.stdout(), slot.data) _
         if slot.emitted > 0 {
             st.emitted += slot.emitted
             st.last_truthy = slot.last_truthy
         }
-        i++
     }
-
-    mem.free(starts)
-    mem.free(ends)
-    mem.free(results)
 }
 
-fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *RunStats) {
+fn process_input(src_buf: imut InputBuf, expr: imut Expr, plan: imut StreamPlan, opts: imut CliOptions, st: RunStats) {
+    let data = input_view(src_buf)
+    let len = data.length
+
     if opts.raw_input {
         let doc = JsonDoc.new(256)
-        doc.reset(data, len)
+        doc.reset(data)
         let out = ByteBuffer.new(4096)
         if opts.slurp {
-            let id = doc.alloc_str_bytes(data, len)
+            let id = doc.alloc_str_bytes(data)
             eval_and_emit_one(doc, expr, id, opts, out, st)
         } else {
             let pos: uint = 0
             while pos < len {
                 let nl = pos
-                while nl < len && @ptrv(data, u8, nl) != '\n' : nl++
+                while nl < len && data[nl] != '\n' : nl++
                 let line_end = nl
-                if line_end > pos && @ptrv(data, u8, line_end - 1) == '\r' : line_end--
-                doc.reset(data, len)
-                let id = doc.alloc_str_bytes(data.@offset(pos), line_end - pos)
+                if line_end > pos && data[line_end - 1] == '\r' : line_end--
+                doc.reset(data)
+                let id = doc.alloc_str_bytes(data.view(pos, line_end - pos))
                 if !eval_and_emit_one(doc, expr, id, opts, out, st) : break
                 if out.length >= 65536 {
                     io.write_all(io.stdout(), out) _
@@ -270,20 +271,17 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
             }
         }
         if out.length > 0 : io.write_all(io.stdout(), out) _
-        doc.free_doc()
         return
     }
 
-    let plan = compile_stream_plan(expr, opts)
-
     // Parallel NDJSON fast path for large newline-delimited JSON files!
-    if !opts.slurp && opts.threads != 1 && is_parallel_ndjson(data, len) {
-        process_ndjson_parallel(data, len, expr, plan, opts, st)
+    if !opts.slurp && opts.threads != 1 && is_parallel_ndjson(data) {
+        process_ndjson_parallel(src_buf, expr, plan, opts, st)
         return
     }
 
     // Direct-byte SIMD projection & streaming array fast path (zero full-file DOM!)
-    if plan.kind != PlanKind.none && try_run_array_stream_plan(data, len, expr, plan, opts, st) {
+    if plan.kind != PlanKind.none && try_run_array_stream_plan(data, expr, plan, opts, st) {
         return
     }
 
@@ -293,10 +291,10 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
         let doc = JsonDoc.new(512)
         let pos: uint = 0
         while pos < len {
-            let p = simd_skip_ws(data, pos, len)
+            let p = simd_skip_ws(data, pos)
             if p >= len : break
-            if @ptrv(data, u8, p) == '{' {
-                let rc, next_p = process_direct_object(data, p, len, plan, opts, out, st)
+            if data[p] == '{' {
+                let rc, next_p = process_direct_object(data, p, plan, opts, out, st)
                 if rc == 1 {
                     if out.length >= 65536 {
                         io.write_all(io.stdout(), out) _
@@ -306,7 +304,7 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
                     continue
                 }
             }
-            doc.reset(data, len)
+            doc.reset(data)
             let id, next_p = json_parse_next(doc, p)
             if id == J_INVALID {
                 let msg = "vjq: parse error at byte " + doc.err_pos.to_string() + ": " + doc.err_msg + "\n"
@@ -322,7 +320,6 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
             pos = next_p
         }
         if out.length > 0 : io.write_all(io.stdout(), out) _
-        doc.free_doc()
         return
     }
 
@@ -331,18 +328,17 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
     let out = ByteBuffer.new(len > 65536 ? (len + 4096) : 65536)
 
     if opts.slurp {
-        doc.reset(data, len)
+        doc.reset(data)
         let elems = Array[u32]{}
         let pos: uint = 0
         while pos < len {
-            let p = simd_skip_ws(data, pos, len)
+            let p = simd_skip_ws(data, pos)
             if p >= len : break
             let id, next_p = json_parse_next(doc, p)
             if id == J_INVALID {
                 let msg = "vjq: parse error at byte " + doc.err_pos.to_string() + ": " + doc.err_msg + "\n"
                 io.write_all(io.stderr(), msg) _
                 st.ok = false
-                doc.free_doc()
                 return
             }
             elems.append(id)
@@ -351,16 +347,15 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
         let arr_id = doc.make_array(elems)
         eval_and_emit_one(doc, expr, arr_id, opts, out, st)
         if out.length > 0 : io.write_all(io.stdout(), out) _
-        doc.free_doc()
         return
     }
 
     // Standard single/multi-document sequential path
     let pos: uint = 0
     while pos < len {
-        let p = simd_skip_ws(data, pos, len)
+        let p = simd_skip_ws(data, pos)
         if p >= len : break
-        doc.reset(data, len)
+        doc.reset(data)
         let id, next_p = json_parse_next(doc, p)
         if id == J_INVALID {
             let msg = "vjq: parse error at byte " + doc.err_pos.to_string() + ": " + doc.err_msg + "\n"
@@ -376,22 +371,21 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *
         pos = next_p
     }
     if out.length > 0 : io.write_all(io.stdout(), out) _
-    doc.free_doc()
 }
 
-fn read_stdin_all() (bool, ByteBuffer) {
+fn read_stdin_all() (bool, String) {
     let buf = ByteBuffer.new(65536)
     let tmp: [u8 x 65536] = @undefined
     let view: local mut &[u8] = tmp
     while true {
-        let n = io.stdin().read(view) ! return (false, buf)
+        let n = io.stdin().read(view) ! return (false, "")
         if n == 0 : break
         buf.write(view.view(0, n))
     }
-    return (true, buf)
+    return (true, buf.into_string())
 }
 
-fn process_file_path(path: String, expr: Expr, opts: imut CliOptions, st: *RunStats) {
+fn process_file_path(path: String, expr: imut Expr, plan: imut StreamPlan, opts: imut CliOptions, st: RunStats) {
     let st_info = fs.stat(path) ! {
         let msg = "vjq: cannot open '" + path + "'\n"
         io.write_all(io.stderr(), msg) _
@@ -399,14 +393,21 @@ fn process_file_path(path: String, expr: Expr, opts: imut CliOptions, st: *RunSt
         return
     }
     if st_info.kind == fs.FileKind.file && st_info.size >= 131072 {
-        let mapped = fs.mmap(path) ! null
-        if isset(mapped) {
-            mapped.advise(.sequential) _
-            let v = mapped.view()
-            process_buffer(v.data, v.length, expr, opts, st)
-            mapped.close() _
+        let mapped: imut fs.MappedFile = fs.mmap(path) ! {
+            let content = fs.read(path) ! {
+                let msg = "vjq: cannot open '" + path + "'\n"
+                io.write_all(io.stderr(), msg) _
+                st.ok = false
+                return
+            }
+            let inp: imut InputBuf = InputBuf { text: content }
+            process_input(inp, expr, plan, opts, st)
             return
         }
+        mapped.advise(.sequential) _
+        let inp: imut InputBuf = InputBuf { mapped: mapped }
+        process_input(inp, expr, plan, opts, st)
+        return
     }
     let content = fs.read(path) ! {
         let msg = "vjq: cannot open '" + path + "'\n"
@@ -414,7 +415,8 @@ fn process_file_path(path: String, expr: Expr, opts: imut CliOptions, st: *RunSt
         st.ok = false
         return
     }
-    process_buffer(content.data, content.bytes, expr, opts, st)
+    let inp: imut InputBuf = InputBuf { text: content }
+    process_input(inp, expr, plan, opts, st)
 }
 
 fn main(args: Array[String]) i32 {
@@ -429,38 +431,41 @@ fn main(args: Array[String]) i32 {
         return 2
     }
 
-    let expr, ferr = parse_filter(opts.filter)
+    let raw_expr, ferr = parse_filter(opts.filter)
     if ferr.bytes > 0 {
         let msg = "vjq: compile error: " + ferr + "\n"
         io.write_all(io.stderr(), msg) _
         return 3
     }
+    let plan: imut StreamPlan = compile_stream_plan(raw_expr, opts)
+    let expr: imut Expr = raw_expr
 
     let st = RunStats {}
 
     if opts.null_input {
         let doc = JsonDoc.new(256)
-        doc.reset(null.@cast(ptr), 0)
+        doc.reset("")
         let out = ByteBuffer.new(4096)
-        eval_and_emit_one(doc, expr, doc.make_null(), opts, out, @ref(st))
+        eval_and_emit_one(doc, expr, doc.make_null(), opts, out, st)
         if out.length > 0 : io.write_all(io.stdout(), out) _
-        doc.free_doc()
     } else if opts.files.length == 0 {
-        let ok, buf = read_stdin_all()
+        let ok, text = read_stdin_all()
         if !ok {
             let msg = "vjq: failed to read stdin\n"
             io.write_all(io.stderr(), msg) _
             return 2
         }
-        process_buffer(buf.data, buf.length, expr, opts, @ref(st))
+        let inp: imut InputBuf = InputBuf { text: text }
+        process_input(inp, expr, plan, opts, st)
     } else {
         each opts.files as path {
             if path == "-" {
-                let ok, buf = read_stdin_all()
+                let ok, text = read_stdin_all()
                 if !ok { st.ok = false; continue }
-                process_buffer(buf.data, buf.length, expr, opts, @ref(st))
+                let inp: imut InputBuf = InputBuf { text: text }
+                process_input(inp, expr, plan, opts, st)
             } else {
-                process_file_path(path, expr, opts, @ref(st))
+                process_file_path(path, expr, plan, opts, st)
             }
         }
     }

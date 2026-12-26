@@ -352,6 +352,12 @@ fn alloc_raw_file_batch(
 // Search a buffer already in memory (single-read fast path or whole file)
 // Returns (matched, matched_lines, submatches)
 // ============================================================================
+fn write_raw_bytes(out: ByteBuffer, p: ptr, len: uint) $inline {
+    if len == 0 : return
+    let view = mem.view[u8](p, len)
+    out.write(view)
+}
+
 fn emit_binary_match(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, len: uint, nul_at: uint, opts: imut CliOptions, eng: SearchEngine) (bool, uint, uint) {
     if !opts.quiet {
         if opts.json_mode {
@@ -364,7 +370,7 @@ fn emit_binary_match(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, l
         } else if opts.mode == OutputMode.files_with_matches {
             write_path_line(w.out_buf, path_ptr, path_len, opts)
         } else if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
-            let cnt = buffer_count_matches(eng, data, len, opts.mode == OutputMode.count_matches, opts.max_count)
+            let cnt = buffer_count_matches(eng, mem.view[u8](data, len), opts.mode == OutputMode.count_matches, opts.max_count)
             write_count_line(w.out_buf, path_ptr, path_len, cnt, opts)
         } else if opts.mode == OutputMode.normal {
             let notice = "binary file matches (found \"\\0\" byte around offset " + nul_at.to_string() + ")\n"
@@ -381,6 +387,7 @@ fn emit_binary_match(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, l
 fn search_whole_buffer(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, len: uint, is_explicit: bool) (bool, uint, uint) {
     let opts = w.opts
     let eng = w.eng
+    let view = mem.view[u8](data, len)
 
     // Defer binary NUL scan until a match is actually found!
     // Cuts memory traffic in half on 99%+ of non-matching files.
@@ -388,10 +395,10 @@ fn search_whole_buffer(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr,
     let eager_nul = !opts.text_mode && (opts.invert_match || opts.mode == OutputMode.files_without_match || opts.include_zero)
     if eager_nul {
         let chk_len = len < READ_BLOCK ? len : READ_BLOCK
-        let nul_at = simd_find_nul(data, 0, chk_len)
+        let nul_at = simd_find_nul(view, 0, chk_len)
         if nul_at < chk_len {
             if !is_explicit && !opts.binary_mode : return (false, 0, 0)
-            let has = buffer_has_any_match(eng, data, len)
+            let has = buffer_has_any_match(eng, view)
             if !has : return (false, 0, 0)
             return emit_binary_match(w, path_ptr, path_len, data, len, nul_at, opts, eng)
         }
@@ -400,37 +407,37 @@ fn search_whole_buffer(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr,
     let check_nul = !opts.text_mode && !eager_nul
 
     if opts.quiet {
-        let has = buffer_has_any_match(eng, data, len)
+        let has = buffer_has_any_match(eng, view)
         if !has : return (false, 0, 0)
         if check_nul {
             let chk_len = len < READ_BLOCK ? len : READ_BLOCK
-            if simd_find_nul(data, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
+            if simd_find_nul(view, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
         }
         return (true, 1, 1)
     }
 
     if !opts.json_mode && opts.mode == OutputMode.files_with_matches {
-        let has = buffer_has_any_match(eng, data, len)
+        let has = buffer_has_any_match(eng, view)
         if !has : return (false, 0, 0)
         if check_nul {
             let chk_len = len < READ_BLOCK ? len : READ_BLOCK
-            if simd_find_nul(data, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
+            if simd_find_nul(view, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
         }
         write_path_line(w.out_buf, path_ptr, path_len, opts)
         return (true, 1, 1)
     }
 
     if !opts.json_mode && opts.mode == OutputMode.files_without_match {
-        let has = buffer_has_any_match(eng, data, len)
+        let has = buffer_has_any_match(eng, view)
         if !has : write_path_line(w.out_buf, path_ptr, path_len, opts)
         return (!has, !has ? 1 : 0, 0)
     }
 
     if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) {
-        let cnt = buffer_count_matches(eng, data, len, opts.mode == OutputMode.count_matches, opts.max_count)
+        let cnt = buffer_count_matches(eng, view, opts.mode == OutputMode.count_matches, opts.max_count)
         if cnt > 0 && check_nul {
             let chk_len = len < READ_BLOCK ? len : READ_BLOCK
-            if simd_find_nul(data, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
+            if simd_find_nul(view, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
         }
         if cnt > 0 || opts.include_zero {
             write_count_line(w.out_buf, path_ptr, path_len, cnt, opts)
@@ -441,10 +448,10 @@ fn search_whole_buffer(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr,
     // Normal / vimgrep / -o / context / --json output
     let t0 = opts.json_mode ? time.mono_ns() : 0
     let before_len = w.out_buf.length
-    let lines, subs, started = search_slice_emit(eng, opts, path_ptr, path_len, data, len, 1, 0, false, 0, w.out_buf)
+    let lines, subs, started = search_slice_emit(eng, opts, mem.view[u8](path_ptr, path_len), view, 1, 0, false, 0, w.out_buf)
     if lines > 0 && check_nul {
         let chk_len = len < READ_BLOCK ? len : READ_BLOCK
-        let nul_at = simd_find_nul(data, 0, chk_len)
+        let nul_at = simd_find_nul(view, 0, chk_len)
         if nul_at < chk_len {
             w.out_buf.truncate(before_len)
             if !is_explicit && !opts.binary_mode : return (false, 0, 0)
@@ -553,7 +560,7 @@ fn search_open_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, is_exp
 
     // File is >= 64 KiB! Check NUL right now before reading any more bytes!
     if !opts.text_mode && !is_explicit && !opts.binary_mode {
-        if simd_find_nul(w.read_buf, 0, got1) < got1 {
+        if simd_find_nul(mem.view[u8](w.read_buf, got1), 0, got1) < got1 {
             w.bytes_searched += got1
             return
         }
@@ -612,7 +619,7 @@ fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initi
         // Determine complete-lines prefix to process
         let proc_len = buf_len
         if !eof {
-            let last_nl = simd_rfind_byte(cur_buf, 0, buf_len, '\n')
+            let last_nl = simd_rfind_byte(mem.view[u8](cur_buf, buf_len), 0, buf_len, '\n')
             if last_nl < buf_len {
                 proc_len = last_nl + 1
             } else {
@@ -637,7 +644,7 @@ fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initi
             first_chunk = false
             if !opts.text_mode && !is_explicit && !opts.binary_mode {
                 let chk = proc_len < READ_BLOCK ? proc_len : READ_BLOCK
-                if simd_find_nul(cur_buf, 0, chk) < chk {
+                if simd_find_nul(mem.view[u8](cur_buf, chk), 0, chk) < chk {
                     if owned_grow : mem.free(cur_buf)
                     return
                 }
@@ -646,9 +653,10 @@ fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initi
 
         w.bytes_searched += proc_len
         total_file_bytes += proc_len
+        let proc_view = mem.view[u8](cur_buf, proc_len)
 
         if opts.quiet || (!opts.json_mode && (opts.mode == OutputMode.files_with_matches || opts.mode == OutputMode.files_without_match)) {
-            if buffer_has_any_match(eng, cur_buf, proc_len) {
+            if buffer_has_any_match(eng, proc_view) {
                 matched_any = true
                 total_matched_lines = 1
                 total_submatches = 1
@@ -656,7 +664,7 @@ fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initi
             }
         } else if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) {
             let rem = opts.max_count > 0 ? (opts.max_count > total_matched_lines ? opts.max_count - total_matched_lines : 0) : 0
-            let c = buffer_count_matches(eng, cur_buf, proc_len, opts.mode == OutputMode.count_matches, rem)
+            let c = buffer_count_matches(eng, proc_view, opts.mode == OutputMode.count_matches, rem)
             if c > 0 {
                 matched_any = true
                 total_matched_lines += c
@@ -665,7 +673,7 @@ fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initi
             }
         } else {
             let before_out = w.out_buf.length
-            let lines, subs, ph = search_slice_emit(eng, opts, path_ptr, path_len, cur_buf, proc_len, base_line, base_offset, printed_heading, total_matched_lines, w.out_buf)
+            let lines, subs, ph = search_slice_emit(eng, opts, mem.view[u8](path_ptr, path_len), proc_view, base_line, base_offset, printed_heading, total_matched_lines, w.out_buf)
             printed_heading = ph
             if opts.json_mode : json_printed_bytes += w.out_buf.length - before_out
             if lines > 0 {
@@ -675,7 +683,7 @@ fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initi
                 if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
             }
             if opts.show_line_number {
-                base_line += simd_count_byte(cur_buf, 0, proc_len, '\n')
+                base_line += simd_count_byte(proc_view, 0, proc_len, '\n')
             }
             // Keep per-file output grouped atomically under --heading when parallel workers share stdout
             if !(opts.show_heading && opts.show_filename && isset(w.out_mutex)) {
@@ -875,7 +883,7 @@ fn run_mapped_slice(
     stop_flag: imut AtomicWalkStats
 ) SingleFileSliceResult {
     let slen = en - st
-    let slice_ptr = mapped.@offset(st)
+    let slice_view = mem.view[u8](mapped.@offset(st), slen)
 
     let matched = false
     let mlines: uint = 0
@@ -885,14 +893,14 @@ fn run_mapped_slice(
 
     if lopts.quiet || lopts.mode == OutputMode.files_with_matches {
         if !atomic_load(stop_flag.stop_flag) {
-            if buffer_has_any_match(leng, slice_ptr, slen) {
+            if buffer_has_any_match(leng, slice_view) {
                 matched = true
                 mlines = 1
                 atomic_store(stop_flag.stop_flag, true)
             }
         }
     } else if lopts.mode == OutputMode.count || lopts.mode == OutputMode.count_matches {
-        mlines = buffer_count_matches(leng, slice_ptr, slen, lopts.mode == OutputMode.count_matches, 0)
+        mlines = buffer_count_matches(leng, slice_view, lopts.mode == OutputMode.count_matches, 0)
         matched = mlines > 0
     } else if lopts.show_line_number {
         // Single-pass L2-fused search + newline count!
@@ -906,13 +914,12 @@ fn run_mapped_slice(
             if chunk_end >= slen {
                 chunk_end = slen
             } else {
-                let nl = simd_find_byte(slice_ptr, chunk_end, slen, '\n')
+                let nl = simd_find_byte(slice_view, chunk_end, slen, '\n')
                 chunk_end = nl < slen ? nl + 1 : slen
             }
             let clen = chunk_end - pos
-            let cptr = slice_ptr.@offset(pos)
             let want_nl = need_total_nl || chunk_end < slen
-            let hit, next_line = collect_matching_lines_in_chunk(leng, cptr, clen, st + pos, local_line, want_nl, mchunks)
+            let hit, next_line = collect_matching_lines_in_chunk(leng, slice_view.view(pos, clen), st + pos, local_line, want_nl, mchunks)
             if hit : matched = true
             local_line = next_line
             pos = chunk_end
@@ -920,7 +927,7 @@ fn run_mapped_slice(
         nl_count = local_line
     } else {
         let buf = ByteBuffer.new(4096)
-        let cnt, _, _ = search_slice_emit(leng, lopts, fpath.data, fpath.bytes, slice_ptr, slen, 1, st, true, 0, buf)
+        let cnt, _, _ = search_slice_emit(leng, lopts, fpath, slice_view, 1, st, true, 0, buf)
         mlines = cnt
         matched = cnt > 0
         if buf.length > 0 : out_str = buf.into_string()
@@ -937,10 +944,11 @@ fn run_mapped_slice(
 }
 
 fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: imut CliOptions, eng: SearchEngine, raw_args: Array[String], threads: uint, stats_out: WorkerState, fast_exit_ok: bool) bool {
+    let mapped_view = mem.view[u8](mapped, size)
     // Check binary NUL in first 64 KiB upfront
     if !opts.text_mode {
         let chk = size < READ_BLOCK ? size : READ_BLOCK
-        if simd_find_nul(mapped, 0, chk) < chk : return false
+        if simd_find_nul(mapped_view, 0, chk) < chk : return false
     }
 
     // Partition [0..size) into line-aligned slices
@@ -952,7 +960,7 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: imut CliO
         if cur >= size : break
         let target = (size * k) / threads
         let seek_from = target > cur ? target : cur
-        let nl = simd_find_byte(mapped, seek_from, size, '\n')
+        let nl = simd_find_byte(mapped_view, seek_from, size, '\n')
         let end = nl < size ? nl + 1 : size
         if end > cur {
             starts.append(cur)
@@ -1054,7 +1062,7 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: imut CliO
     // If single-pass -n mode found matching chunks, emit them with exact global line numbers!
     if opts.show_line_number && opts.mode == OutputMode.normal && !opts.quiet && any_match {
         if opts.show_heading && opts.show_filename {
-            write_heading(stats_out.out_buf, path.data, path.bytes, opts)
+            write_heading(stats_out.out_buf, path, opts)
             stats_out.flush_out(true)
         }
         let running_base: uint = 1
@@ -1062,7 +1070,7 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: imut CliO
         while si < num_slices {
             let chunks = ordered_chunks[si]
             each chunks as mc {
-                let cnt, _, _ = search_slice_emit(eng, opts, path.data, path.bytes, mapped.@offset(mc.start), mc.end - mc.start, running_base + mc.rel_line, mc.start, true, 0, stats_out.out_buf)
+                let cnt, _, _ = search_slice_emit(eng, opts, path, mapped_view.view(mc.start, mc.end - mc.start), running_base + mc.rel_line, mc.start, true, 0, stats_out.out_buf)
                 total_lines += cnt
                 stats_out.flush_out(false)
             }
@@ -1107,7 +1115,7 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: imut CliO
 
     if any_match {
         if opts.show_heading && opts.show_filename {
-            write_heading(stats_out.out_buf, path.data, path.bytes, opts)
+            write_heading(stats_out.out_buf, path, opts)
             stats_out.flush_out(true)
         }
         let j: uint = 0
@@ -1129,7 +1137,7 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: imut CliOption
         let chk = size < READ_BLOCK ? size : READ_BLOCK
         let n0 = sys_pread(fd, stats_out.read_buf, chk, 0)
         if n0 <= 0 : return false
-        if simd_find_nul(stats_out.read_buf, 0, n0.to(uint)) < n0.to(uint) : return false
+        if simd_find_nul(mem.view[u8](stats_out.read_buf, n0.to(uint)), 0, n0.to(uint)) < n0.to(uint) : return false
     }
 
     // Find line-aligned stripe boundaries using small 4 KiB pread peeks
@@ -1147,7 +1155,7 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: imut CliOption
             let to_read = (size - seek_pos) < 4096 ? (size - seek_pos) : 4096
             let nr = sys_pread(fd, peek_buf, to_read, seek_pos.to(i64))
             if nr <= 0 : break
-            let nl = simd_find_byte(peek_buf, 0, nr.to(uint), '\n')
+            let nl = simd_find_byte(mem.view[u8](peek_buf, nr.to(uint)), 0, nr.to(uint), '\n')
             if nl < nr.to(uint) {
                 end = seek_pos + nl + 1
                 break
@@ -1199,7 +1207,7 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: imut CliOption
                 let want = (end - p) < STREAM_CHUNK ? (end - p) : STREAM_CHUNK
                 let nr = sys_pread(fd, b, want, p.to(i64))
                 if nr <= 0 : break
-                nls += simd_count_byte(b, 0, nr.to(uint), '\n')
+                nls += simd_count_byte(mem.view[u8](b, nr.to(uint)), 0, nr.to(uint), '\n')
                 p += nr.to(uint)
             }
             mem.free(b)
@@ -1249,7 +1257,7 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: imut CliOption
                 let at_end = cur_off >= en
                 let proc = carry
                 if !at_end {
-                    let last_nl = simd_rfind_byte(buf, 0, carry, '\n')
+                    let last_nl = simd_rfind_byte(mem.view[u8](buf, carry), 0, carry, '\n')
                     if last_nl < carry {
                         proc = last_nl + 1
                     } else {
@@ -1262,20 +1270,21 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: imut CliOption
                         continue
                     }
                 }
+                let proc_view = mem.view[u8](buf, proc)
                 if lopts.quiet || lopts.mode == OutputMode.files_with_matches {
-                    if buffer_has_any_match(leng, buf, proc) {
+                    if buffer_has_any_match(leng, proc_view) {
                         matched = true
                         mlines = 1
                         atomic_store(stop_flag.stop_flag, true)
                         break
                     }
                 } else if lopts.mode == OutputMode.count || lopts.mode == OutputMode.count_matches {
-                    let c = buffer_count_matches(leng, buf, proc, lopts.mode == OutputMode.count_matches, 0)
+                    let c = buffer_count_matches(leng, proc_view, lopts.mode == OutputMode.count_matches, 0)
                     if c > 0 { matched = true; mlines += c }
                 } else {
-                    let cnt, _, _ = search_slice_emit(leng, lopts, path.data, path.bytes, buf, proc, cur_line, cur_off - carry, true, 0, out_buf)
+                    let cnt, _, _ = search_slice_emit(leng, lopts, path, proc_view, cur_line, cur_off - carry, true, 0, out_buf)
                     if cnt > 0 { matched = true; mlines += cnt }
-                    if lopts.show_line_number : cur_line += simd_count_byte(buf, 0, proc, '\n')
+                    if lopts.show_line_number : cur_line += simd_count_byte(proc_view, 0, proc, '\n')
                 }
                 let rem = carry - proc
                 if rem > 0 : mem.move_bytes(buf.@offset(proc), buf, rem)
@@ -1334,7 +1343,7 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: imut CliOption
     }
     if any_match {
         if opts.show_heading && opts.show_filename {
-            write_heading(stats_out.out_buf, path.data, path.bytes, opts)
+            write_heading(stats_out.out_buf, path, opts)
             stats_out.flush_out(true)
         }
         let j: uint = 0
@@ -1734,7 +1743,7 @@ fn process_uring_slot(
 
     // Rare >= 32 KiB file: check binary NUL in first 32 KiB before re-opening!
     if !opts.text_mode && !opts.binary_mode && !opts.search_zip {
-        if simd_find_nul(sbuf, 0, got) < got {
+        if simd_find_nul(mem.view[u8](sbuf, got), 0, got) < got {
             w.files_searched++
             w.bytes_searched += got
             return
@@ -1796,7 +1805,7 @@ fn search_entry_fd_lazy(
             return
         }
         // Zero-overhead non-match exit (99%+ of files!): zero path building, zero NUL check, zero flush!
-        if opts.mode != OutputMode.files_without_match && !opts.include_zero && fast_definitely_no_match(w.eng, w.read_buf, got1) {
+        if opts.mode != OutputMode.files_without_match && !opts.include_zero && fast_definitely_no_match(w.eng, mem.view[u8](w.read_buf, got1)) {
             return
         }
         join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
@@ -1814,7 +1823,7 @@ fn search_entry_fd_lazy(
 
     // >= 64 KiB file: check NUL immediately before reading the rest!
     if !opts.text_mode && !opts.binary_mode {
-        if simd_find_nul(w.read_buf, 0, got1) < got1 {
+        if simd_find_nul(mem.view[u8](w.read_buf, got1), 0, got1) < got1 {
             w.bytes_searched += got1
             return
         }
@@ -1830,7 +1839,7 @@ fn search_entry_fd_lazy(
 
     if filled < STREAM_CHUNK {
         w.bytes_searched += filled
-        if opts.mode != OutputMode.files_without_match && !opts.include_zero && fast_definitely_no_match(w.eng, w.read_buf, filled) {
+        if opts.mode != OutputMode.files_without_match && !opts.include_zero && fast_definitely_no_match(w.eng, mem.view[u8](w.read_buf, filled)) {
             return
         }
         join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)

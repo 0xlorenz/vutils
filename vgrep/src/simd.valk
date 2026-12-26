@@ -1,5 +1,3 @@
-@unsafe
-
 use valk.mem
 
 // ============================================================================
@@ -41,10 +39,10 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // 1. NUL byte detection: 512-byte/iter unsigned min-tree (8 x u8x64)
 // Returns offset of first 0u8 in data[from..to], or `to` if none found.
 // ============================================================================
-+ fn simd_find_nul(data: ptr, from: uint, to: uint) uint {
++ fn simd_find_nul(data: local &[u8], from: uint, to: uint) uint {
     if from >= to : return to
     let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
+    let view = data.view(from, len)
     let i: uint = 0
     let zero64 = $splat[u8x64](0)
 
@@ -99,9 +97,8 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         i += 16
     }
 
-    let base = data.@offset(from)
     while i < len {
-        if @ptrv(base, u8, i) == 0 : return from + i
+        if view[i] == 0 : return from + i
         i++
     }
     return to
@@ -111,54 +108,52 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // 2. Forward single-byte search (newlines, 1-byte literals) — native u8x64
 // Returns first offset in [from..to) equal to `ch`, or `to` if not found.
 // ============================================================================
-+ fn simd_find_byte(data: ptr, from: uint, to: uint, ch: u8) uint {
-    if from >= to : return to
-    let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
-    let i: uint = 0
++ fn simd_find_byte(data: local &[u8], from: uint, to: uint, ch: u8) uint {
+    let end = to <= data.length ? to : data.length
+    if from >= end : return to
+    let i = from
     let needle64 = $splat[u8x64](ch)
 
-    if len >= 256 {
-        let limit = len - 256
+    if end - i >= 256 {
+        let limit = end - 256
         while i <= limit {
-            let m0 = $mask_bits($eq($load[u8x64](view, i), needle64))
-            let m1 = $mask_bits($eq($load[u8x64](view, i + 64), needle64))
-            let m2 = $mask_bits($eq($load[u8x64](view, i + 128), needle64))
-            let m3 = $mask_bits($eq($load[u8x64](view, i + 192), needle64))
+            let m0 = $mask_bits($eq($load[u8x64](data, i), needle64))
+            let m1 = $mask_bits($eq($load[u8x64](data, i + 64), needle64))
+            let m2 = $mask_bits($eq($load[u8x64](data, i + 128), needle64))
+            let m3 = $mask_bits($eq($load[u8x64](data, i + 192), needle64))
             if (m0 | m1 | m2 | m3) != 0 {
-                if m0 != 0 : return from + i + m0.trailing_zeros()
-                if m1 != 0 : return from + i + 64 + m1.trailing_zeros()
-                if m2 != 0 : return from + i + 128 + m2.trailing_zeros()
-                return from + i + 192 + m3.trailing_zeros()
+                if m0 != 0 : return i + m0.trailing_zeros()
+                if m1 != 0 : return i + 64 + m1.trailing_zeros()
+                if m2 != 0 : return i + 128 + m2.trailing_zeros()
+                return i + 192 + m3.trailing_zeros()
             }
             i += 256
         }
     }
 
-    while i + 64 <= len {
-        let m = $mask_bits($eq($load[u8x64](view, i), needle64))
-        if m != 0 : return from + i + m.trailing_zeros()
+    while i + 64 <= end {
+        let m = $mask_bits($eq($load[u8x64](data, i), needle64))
+        if m != 0 : return i + m.trailing_zeros()
         i += 64
     }
 
-    if len >= 64 && i < len {
-        let tail_base = len - 64
-        let m = $mask_bits($eq($load[u8x64](view, tail_base), needle64))
+    if end - from >= 64 && i < end {
+        let tail_base = end - 64
+        let m = $mask_bits($eq($load[u8x64](data, tail_base), needle64))
         let shifted = m >> (i - tail_base)
-        if shifted != 0 : return from + i + shifted.trailing_zeros()
+        if shifted != 0 : return i + shifted.trailing_zeros()
         return to
     }
 
     let needle16 = $splat[u8x16](ch)
-    while i + 16 <= len {
-        let m = $mask_bits($eq($load[u8x16](view, i), needle16))
-        if m != 0 : return from + i + m.trailing_zeros()
+    while i + 16 <= end {
+        let m = $mask_bits($eq($load[u8x16](data, i), needle16))
+        if m != 0 : return i + m.trailing_zeros()
         i += 16
     }
 
-    let base = data.@offset(from)
-    while i < len {
-        if @ptrv(base, u8, i) == ch : return from + i
+    while i < end {
+        if data[i] == ch : return i
         i++
     }
     return to
@@ -168,10 +163,10 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // 3. Backward single-byte search (find line start from match offset)
 // Returns offset of last `ch` in [from..to), or `to` if not found.
 // ============================================================================
-+ fn simd_rfind_byte(data: ptr, from: uint, to: uint, ch: u8) uint {
++ fn simd_rfind_byte(data: local &[u8], from: uint, to: uint, ch: u8) uint {
     if from >= to : return to
     let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
+    let view = data.view(from, len)
     let end = len
 
     let needle64 = $splat[u8x64](ch)
@@ -188,10 +183,9 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         if m != 0 : return from + end + (63 - m.leading_zeros())
     }
 
-    let base = data.@offset(from)
     while end > 0 {
         end--
-        if @ptrv(base, u8, end) == ch : return from + end
+        if view[end] == ch : return from + end
     }
     return to
 }
@@ -199,10 +193,10 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // ============================================================================
 // 4. Count occurrences of a single byte (256B/iter native u8x64 popcount)
 // ============================================================================
-+ fn simd_count_byte(data: ptr, from: uint, to: uint, ch: u8) uint {
++ fn simd_count_byte(data: local &[u8], from: uint, to: uint, ch: u8) uint {
     if from >= to : return 0
     let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
+    let view = data.view(from, len)
     let i: uint = 0
     let total: uint = 0
     let needle64 = $splat[u8x64](ch)
@@ -237,9 +231,8 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         i += 16
     }
 
-    let base = data.@offset(from)
     while i < len {
-        if @ptrv(base, u8, i) == ch : total++
+        if view[i] == ch : total++
         i++
     }
     return total
@@ -249,12 +242,12 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // 5. Carry-propagating bitmask line counting for 1-byte literal `-c` (u8x64)
 // Single 64-byte load -> one nl_mask + one m_mask -> branchless borrow math!
 // ============================================================================
-+ fn simd_count_lines_byte(data: ptr, len: uint, target: u8) uint {
++ fn simd_count_lines_byte(data: local &[u8], target: u8) uint {
+    let len = data.length
     if len == 0 : return 0
     if target == '\n' {
         return simd_count_byte(data, 0, len, '\n')
     }
-    let view = mem.view[u8](data, len)
     let vnl = $splat[u8x64]('\n')
     let vtg = $splat[u8x64](target)
     let i: uint = 0
@@ -262,7 +255,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     let borrow: uint = 0
 
     while i + 64 <= len {
-        let v = $load[u8x64](view, i)
+        let v = $load[u8x64](data, i)
         let nl_mask = $mask_bits($eq(v, vnl))
         let m_mask = $mask_bits($eq(v, vtg))
         let d1 = nl_mask - m_mask
@@ -276,7 +269,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if i < len {
         let in_matched_line = borrow != 0
         while i < len {
-            let b = @ptrv(data, u8, i)
+            let b = data[i]
             if b == '\n' {
                 in_matched_line = false
             } else if b == target && !in_matched_line {
@@ -292,46 +285,50 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // ============================================================================
 // 6. Rare-byte two-probe SIMD literal search (native u8x64, 128B/iter unrolled)
 // ============================================================================
-+ fn simd_find_literal(data: ptr, from: uint, to: uint, needle: ptr, nlen: uint, off1: uint, b1: u8, off2: uint, b2: u8) uint {
-    if nlen == 0 : return from <= to ? from : to
-    if to < from || to - from < nlen : return to
-    if nlen == 1 : return simd_find_byte(data, from, to, b1)
++ fn simd_find_literal(data: local &[u8], from: uint, to: uint, needle: local &[u8], off1: uint, b1: u8, off2: uint, b2: u8) uint {
+    let nlen = needle.length
+    let end = to <= data.length ? to : data.length
+    if nlen == 0 : return from <= end ? from : to
+    if end < from || end - from < nlen : return to
+    if nlen == 1 : return simd_find_byte(data, from, end, b1)
 
-    let last_start = to - nlen
-    let view = mem.view[u8](data, to)
+    let last_start = end - nlen
+    let v1_view = data.view(off1, end - off1)
+    let v2_view = data.view(off2, end - off2)
     let v1 = $splat[u8x64](b1)
     let v2 = $splat[u8x64](b2)
     let i = from
     let max_off = off1 > off2 ? off1 : off2
+    let min_vlen = end - max_off
 
     // 256-byte/iter unrolled loop (4 x u8x64) with combined OR mask -> 2x fewer branches!
-    if to >= 256 + max_off {
-        let simd256_end = to - 256 - max_off
+    if min_vlen >= 256 {
+        let simd256_end = min_vlen - 256
         if simd256_end > last_start : simd256_end = last_start
         while i <= simd256_end {
-            let m0 = $mask_bits($eq($load[u8x64](view, i + off1), v1) & $eq($load[u8x64](view, i + off2), v2))
-            let m1 = $mask_bits($eq($load[u8x64](view, i + 64 + off1), v1) & $eq($load[u8x64](view, i + 64 + off2), v2))
-            let m2 = $mask_bits($eq($load[u8x64](view, i + 128 + off1), v1) & $eq($load[u8x64](view, i + 128 + off2), v2))
-            let m3 = $mask_bits($eq($load[u8x64](view, i + 192 + off1), v1) & $eq($load[u8x64](view, i + 192 + off2), v2))
+            let m0 = $mask_bits($eq($load[u8x64](v1_view, i), v1) & $eq($load[u8x64](v2_view, i), v2))
+            let m1 = $mask_bits($eq($load[u8x64](v1_view, i + 64), v1) & $eq($load[u8x64](v2_view, i + 64), v2))
+            let m2 = $mask_bits($eq($load[u8x64](v1_view, i + 128), v1) & $eq($load[u8x64](v2_view, i + 128), v2))
+            let m3 = $mask_bits($eq($load[u8x64](v1_view, i + 192), v1) & $eq($load[u8x64](v2_view, i + 192), v2))
             if $unlikely((m0 | m1 | m2 | m3) != 0) {
                 while m0 != 0 {
                     let at = i + m0.trailing_zeros()
-                    if mem.equals_bytes(data.@offset(at), needle, nlen) : return at
+                    if mem.equals(data.view(at, nlen), needle) : return at
                     m0 = m0 & (m0 - 1)
                 }
                 while m1 != 0 {
                     let at = i + 64 + m1.trailing_zeros()
-                    if mem.equals_bytes(data.@offset(at), needle, nlen) : return at
+                    if mem.equals(data.view(at, nlen), needle) : return at
                     m1 = m1 & (m1 - 1)
                 }
                 while m2 != 0 {
                     let at = i + 128 + m2.trailing_zeros()
-                    if mem.equals_bytes(data.@offset(at), needle, nlen) : return at
+                    if mem.equals(data.view(at, nlen), needle) : return at
                     m2 = m2 & (m2 - 1)
                 }
                 while m3 != 0 {
                     let at = i + 192 + m3.trailing_zeros()
-                    if mem.equals_bytes(data.@offset(at), needle, nlen) : return at
+                    if mem.equals(data.view(at, nlen), needle) : return at
                     m3 = m3 & (m3 - 1)
                 }
             }
@@ -340,15 +337,15 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     }
 
     // 64-byte SIMD tail
-    if to >= 64 + max_off {
-        let simd64_end = to - 64 - max_off
+    if min_vlen >= 64 {
+        let simd64_end = min_vlen - 64
         if simd64_end > last_start : simd64_end = last_start
         while i <= simd64_end {
-            let m = $mask_bits($eq($load[u8x64](view, i + off1), v1) & $eq($load[u8x64](view, i + off2), v2))
+            let m = $mask_bits($eq($load[u8x64](v1_view, i), v1) & $eq($load[u8x64](v2_view, i), v2))
             if $unlikely(m != 0) {
                 while m != 0 {
                     let at = i + m.trailing_zeros()
-                    if mem.equals_bytes(data.@offset(at), needle, nlen) : return at
+                    if mem.equals(data.view(at, nlen), needle) : return at
                     m = m & (m - 1)
                 }
             }
@@ -357,17 +354,17 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     }
 
     // 16-byte SIMD tail
-    if to >= 16 + max_off {
+    if min_vlen >= 16 {
         let v1_16 = $splat[u8x16](b1)
         let v2_16 = $splat[u8x16](b2)
-        let simd16_end = to - 16 - max_off
+        let simd16_end = min_vlen - 16
         if simd16_end > last_start : simd16_end = last_start
         while i <= simd16_end {
-            let m = $mask_bits($eq($load[u8x16](view, i + off1), v1_16) & $eq($load[u8x16](view, i + off2), v2_16))
+            let m = $mask_bits($eq($load[u8x16](v1_view, i), v1_16) & $eq($load[u8x16](v2_view, i), v2_16))
             if $unlikely(m != 0) {
                 while m != 0 {
                     let at = i + m.trailing_zeros()
-                    if mem.equals_bytes(data.@offset(at), needle, nlen) : return at
+                    if mem.equals(data.view(at, nlen), needle) : return at
                     m = m & (m - 1)
                 }
             }
@@ -376,8 +373,8 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     }
 
     while i <= last_start {
-        if @ptrv(data, u8, i + off1) == b1 && @ptrv(data, u8, i + off2) == b2 {
-            if mem.equals_bytes(data.@offset(i), needle, nlen) : return i
+        if v1_view[i] == b1 && v2_view[i] == b2 {
+            if mem.equals(data.view(i, nlen), needle) : return i
         }
         i++
     }
@@ -387,11 +384,13 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // ============================================================================
 // 7. Rare-byte two-probe SIMD ASCII case-insensitive literal search (u8x64)
 // ============================================================================
-+ fn ascii_fold_equals(hay: ptr, needle_lo: ptr, nlen: uint) bool $inline {
++ fn ascii_fold_equals(hay: local &[u8], needle_lo: local &[u8]) bool $inline {
+    let nlen = needle_lo.length
+    if hay.length < nlen : return false
     let i: uint = 0
     while i < nlen {
-        let h = @ptrv(hay, u8, i)
-        let n = @ptrv(needle_lo, u8, i)
+        let h = hay[i]
+        let n = needle_lo[i]
         if n >= 'a' && n <= 'z' {
             if (h | 32) != n : return false
         } else {
@@ -402,11 +401,11 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     return true
 }
 
-+ fn simd_find_byte_fold(data: ptr, from: uint, to: uint, lo: u8, mask: u8) uint {
++ fn simd_find_byte_fold(data: local &[u8], from: uint, to: uint, lo: u8, mask: u8) uint {
     if mask == 0 : return simd_find_byte(data, from, to, lo)
     if from >= to : return to
     let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
+    let view = data.view(from, len)
     let vlo = $splat[u8x64](lo)
     let vmask = $splat[u8x64](mask)
     let i: uint = 0
@@ -425,56 +424,59 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         i += 16
     }
 
-    let base = data.@offset(from)
     while i < len {
-        if (@ptrv(base, u8, i) | mask) == lo : return from + i
+        if (view[i] | mask) == lo : return from + i
         i++
     }
     return to
 }
 
-+ fn simd_find_literal_fold(data: ptr, from: uint, to: uint, needle_lo: ptr, nlen: uint, off1: uint, b1: u8, m1: u8, off2: uint, b2: u8, m2: u8) uint {
-    if nlen == 0 : return from <= to ? from : to
-    if to < from || to - from < nlen : return to
-    if nlen == 1 : return simd_find_byte_fold(data, from, to, b1, m1)
++ fn simd_find_literal_fold(data: local &[u8], from: uint, to: uint, needle_lo: local &[u8], off1: uint, b1: u8, m1: u8, off2: uint, b2: u8, m2: u8) uint {
+    let nlen = needle_lo.length
+    let end = to <= data.length ? to : data.length
+    if nlen == 0 : return from <= end ? from : to
+    if end < from || end - from < nlen : return to
+    if nlen == 1 : return simd_find_byte_fold(data, from, end, b1, m1)
 
-    let last_start = to - nlen
-    let view = mem.view[u8](data, to)
+    let last_start = end - nlen
+    let v1_view = data.view(off1, end - off1)
+    let v2_view = data.view(off2, end - off2)
     let v1 = $splat[u8x64](b1)
     let vm1 = $splat[u8x64](m1)
     let v2 = $splat[u8x64](b2)
     let vm2 = $splat[u8x64](m2)
     let i = from
     let max_off = off1 > off2 ? off1 : off2
+    let min_vlen = end - max_off
 
     // 256-byte/iter unrolled loop (4 x u8x64)
-    if to >= 256 + max_off {
-        let simd256_end = to - 256 - max_off
+    if min_vlen >= 256 {
+        let simd256_end = min_vlen - 256
         if simd256_end > last_start : simd256_end = last_start
         while i <= simd256_end {
-            let k0 = $mask_bits($eq($load[u8x64](view, i + off1) | vm1, v1) & $eq($load[u8x64](view, i + off2) | vm2, v2))
-            let k1 = $mask_bits($eq($load[u8x64](view, i + 64 + off1) | vm1, v1) & $eq($load[u8x64](view, i + 64 + off2) | vm2, v2))
-            let k2 = $mask_bits($eq($load[u8x64](view, i + 128 + off1) | vm1, v1) & $eq($load[u8x64](view, i + 128 + off2) | vm2, v2))
-            let k3 = $mask_bits($eq($load[u8x64](view, i + 192 + off1) | vm1, v1) & $eq($load[u8x64](view, i + 192 + off2) | vm2, v2))
+            let k0 = $mask_bits($eq($load[u8x64](v1_view, i) | vm1, v1) & $eq($load[u8x64](v2_view, i) | vm2, v2))
+            let k1 = $mask_bits($eq($load[u8x64](v1_view, i + 64) | vm1, v1) & $eq($load[u8x64](v2_view, i + 64) | vm2, v2))
+            let k2 = $mask_bits($eq($load[u8x64](v1_view, i + 128) | vm1, v1) & $eq($load[u8x64](v2_view, i + 128) | vm2, v2))
+            let k3 = $mask_bits($eq($load[u8x64](v1_view, i + 192) | vm1, v1) & $eq($load[u8x64](v2_view, i + 192) | vm2, v2))
             if $unlikely((k0 | k1 | k2 | k3) != 0) {
                 while k0 != 0 {
                     let at = i + k0.trailing_zeros()
-                    if ascii_fold_equals(data.@offset(at), needle_lo, nlen) : return at
+                    if ascii_fold_equals(data.view(at, nlen), needle_lo) : return at
                     k0 = k0 & (k0 - 1)
                 }
                 while k1 != 0 {
                     let at = i + 64 + k1.trailing_zeros()
-                    if ascii_fold_equals(data.@offset(at), needle_lo, nlen) : return at
+                    if ascii_fold_equals(data.view(at, nlen), needle_lo) : return at
                     k1 = k1 & (k1 - 1)
                 }
                 while k2 != 0 {
                     let at = i + 128 + k2.trailing_zeros()
-                    if ascii_fold_equals(data.@offset(at), needle_lo, nlen) : return at
+                    if ascii_fold_equals(data.view(at, nlen), needle_lo) : return at
                     k2 = k2 & (k2 - 1)
                 }
                 while k3 != 0 {
                     let at = i + 192 + k3.trailing_zeros()
-                    if ascii_fold_equals(data.@offset(at), needle_lo, nlen) : return at
+                    if ascii_fold_equals(data.view(at, nlen), needle_lo) : return at
                     k3 = k3 & (k3 - 1)
                 }
             }
@@ -482,15 +484,15 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         }
     }
 
-    if to >= 64 + max_off {
-        let simd64_end = to - 64 - max_off
+    if min_vlen >= 64 {
+        let simd64_end = min_vlen - 64
         if simd64_end > last_start : simd64_end = last_start
         while i <= simd64_end {
-            let m = $mask_bits($eq($load[u8x64](view, i + off1) | vm1, v1) & $eq($load[u8x64](view, i + off2) | vm2, v2))
+            let m = $mask_bits($eq($load[u8x64](v1_view, i) | vm1, v1) & $eq($load[u8x64](v2_view, i) | vm2, v2))
             if $unlikely(m != 0) {
                 while m != 0 {
                     let at = i + m.trailing_zeros()
-                    if ascii_fold_equals(data.@offset(at), needle_lo, nlen) : return at
+                    if ascii_fold_equals(data.view(at, nlen), needle_lo) : return at
                     m = m & (m - 1)
                 }
             }
@@ -498,19 +500,19 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         }
     }
 
-    if to >= 16 + max_off {
+    if min_vlen >= 16 {
         let v1_16 = $splat[u8x16](b1)
         let vm1_16 = $splat[u8x16](m1)
         let v2_16 = $splat[u8x16](b2)
         let vm2_16 = $splat[u8x16](m2)
-        let simd16_end = to - 16 - max_off
+        let simd16_end = min_vlen - 16
         if simd16_end > last_start : simd16_end = last_start
         while i <= simd16_end {
-            let m = $mask_bits($eq($load[u8x16](view, i + off1) | vm1_16, v1_16) & $eq($load[u8x16](view, i + off2) | vm2_16, v2_16))
+            let m = $mask_bits($eq($load[u8x16](v1_view, i) | vm1_16, v1_16) & $eq($load[u8x16](v2_view, i) | vm2_16, v2_16))
             if $unlikely(m != 0) {
                 while m != 0 {
                     let at = i + m.trailing_zeros()
-                    if ascii_fold_equals(data.@offset(at), needle_lo, nlen) : return at
+                    if ascii_fold_equals(data.view(at, nlen), needle_lo) : return at
                     m = m & (m - 1)
                 }
             }
@@ -519,8 +521,8 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     }
 
     while i <= last_start {
-        if (@ptrv(data, u8, i + off1) | m1) == b1 && (@ptrv(data, u8, i + off2) | m2) == b2 {
-            if ascii_fold_equals(data.@offset(i), needle_lo, nlen) : return i
+        if (v1_view[i] | m1) == b1 && (v2_view[i] | m2) == b2 {
+            if ascii_fold_equals(data.view(i, nlen), needle_lo) : return i
         }
         i++
     }
@@ -530,10 +532,10 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // ============================================================================
 // 8. Multi-byte first-byte SIMD filter (2 or 3 candidate first bytes, u8x64)
 // ============================================================================
-+ fn simd_find_any2(data: ptr, from: uint, to: uint, c0: u8, c1: u8) uint {
++ fn simd_find_any2(data: local &[u8], from: uint, to: uint, c0: u8, c1: u8) uint {
     if from >= to : return to
     let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
+    let view = data.view(from, len)
     let v0 = $splat[u8x64](c0)
     let v1 = $splat[u8x64](c1)
     let i: uint = 0
@@ -543,19 +545,18 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         if m != 0 : return from + i + m.trailing_zeros()
         i += 64
     }
-    let base = data.@offset(from)
     while i < len {
-        let ch = @ptrv(base, u8, i)
+        let ch = view[i]
         if ch == c0 || ch == c1 : return from + i
         i++
     }
     return to
 }
 
-+ fn simd_find_any3(data: ptr, from: uint, to: uint, c0: u8, c1: u8, c2: u8) uint {
++ fn simd_find_any3(data: local &[u8], from: uint, to: uint, c0: u8, c1: u8, c2: u8) uint {
     if from >= to : return to
     let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
+    let view = data.view(from, len)
     let v0 = $splat[u8x64](c0)
     let v1 = $splat[u8x64](c1)
     let v2 = $splat[u8x64](c2)
@@ -566,9 +567,8 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         if m != 0 : return from + i + m.trailing_zeros()
         i += 64
     }
-    let base = data.@offset(from)
     while i < len {
-        let ch = @ptrv(base, u8, i)
+        let ch = view[i]
         if ch == c0 || ch == c1 || ch == c2 : return from + i
         i++
     }
@@ -579,11 +579,11 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // 8b. ASCII byte-range SIMD filter (`lo <= b <= hi`, e.g., `[0-9]` or `[A-Z]`)
 // Uses unsigned subtraction trick `(v - lo) <= (hi - lo)` in native u8x64!
 // ============================================================================
-+ fn simd_find_range(data: ptr, from: uint, to: uint, lo: u8, hi: u8) uint {
++ fn simd_find_range(data: local &[u8], from: uint, to: uint, lo: u8, hi: u8) uint {
     if from >= to : return to
     let len = to - from
     let span: u8 = hi - lo
-    let view = mem.view[u8](data.@offset(from), len)
+    let view = data.view(from, len)
     let vlo = $splat[u8x64](lo)
     let vspan = $splat[u8x64](span)
     let i: uint = 0
@@ -593,9 +593,8 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         if m != 0 : return from + i + m.trailing_zeros()
         i += 64
     }
-    let base = data.@offset(from)
     while i < len {
-        let ch = @ptrv(base, u8, i)
+        let ch = view[i]
         if ch >= lo && ch <= hi : return from + i
         i++
     }
@@ -606,7 +605,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // E.g. `[0-9]{4}_[a-z]{5}`: checks `(cur == '_') & (prev in '0'..'9') & (next in 'a'..'z')`
 // entirely in 64-byte vectors without exiting SIMD on false `snake_case` underscores!
 + fn simd_find_byte_guarded(
-    data: ptr,
+    data: local &[u8],
     from: uint,
     to: uint,
     ch: u8,
@@ -622,7 +621,7 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     let end = has_next ? (to > 0 ? to - 1 : 0) : to
     if start >= end : return to
 
-    let view = mem.view[u8](data, to)
+    let view = data.view(0, to)
     let vch = $splat[u8x64](ch)
     let vplo = $splat[u8x64](plo)
     let vpspan = $splat[u8x64](phi - plo)
@@ -692,14 +691,14 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     }
 
     while pos < end {
-        if @ptrv(data, u8, pos) == ch {
+        if view[pos] == ch {
             let ok = true
             if has_prev {
-                let b = @ptrv(data, u8, pos - 1)
+                let b = view[pos - 1]
                 if b < plo || b > phi : ok = false
             }
             if ok && has_next {
-                let b = @ptrv(data, u8, pos + 1)
+                let b = view[pos + 1]
                 if b < nlo || b > nhi : ok = false
             }
             if ok : return pos
@@ -710,74 +709,73 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 }
 
 // ============================================================================
-// 9. AVX2 2-byte & 1-byte Teddy nibble prefilters via `$lookup` (pshufb)
+// 9. AVX2 & AVX-512BW Teddy nibble prefilters via `$lookup` (pshufb)
+// Pass `eng: SearchEngine` directly (1 pointer register instead of 6 slice copies!)
 // ============================================================================
 #if ARCH == "x64"
-+ fn simd_teddy1_avx2(data: ptr, from: uint, to: uint, lo_tbl: ptr, hi_tbl: ptr) uint $target_avx2 {
-    if from >= to : return to
-    let len = to - from
-    let view = mem.view[u8](data.@offset(from), len)
-    let lo_view = mem.view[u8](lo_tbl, 32)
-    let hi_view = mem.view[u8](hi_tbl, 32)
-    let t_lo = $load[u8x32](lo_view, 0)
-    let t_hi = $load[u8x32](hi_view, 0)
++ fn simd_teddy1_avx2(data: local &[u8], from: uint, to: uint, eng: SearchEngine) uint $target_avx2 {
+    let end = to <= data.length ? to : data.length
+    if from >= end : return to
+    let lo0: local &[u8] = eng.teddy_lo
+    let hi0: local &[u8] = eng.teddy_hi
+    let t_lo = $load[u8x32](lo0, 0)
+    let t_hi = $load[u8x32](hi0, 0)
     let mask_0f = $splat[u8x32](0x0f)
     let zero = $splat[u8x32](0)
-    let i: uint = 0
+    let i = from
 
-    while i + 64 <= len {
-        let v0 = $load[u8x32](view, i)
+    while i + 64 <= end {
+        let v0 = $load[u8x32](data, i)
         let r0 = $lookup(t_lo, v0 & mask_0f) & $lookup(t_hi, (v0 >> 4) & mask_0f)
-        let v1 = $load[u8x32](view, i + 32)
+        let v1 = $load[u8x32](data, i + 32)
         let r1 = $lookup(t_lo, v1 & mask_0f) & $lookup(t_hi, (v1 >> 4) & mask_0f)
         let hits = $mask_bits($ne(r0, zero)) | ($mask_bits($ne(r1, zero)) << 32)
-        if $unlikely(hits != 0) : return from + i + hits.trailing_zeros()
+        if $unlikely(hits != 0) : return i + hits.trailing_zeros()
         i += 64
     }
 
-    while i + 32 <= len {
-        let v = $load[u8x32](view, i)
+    while i + 32 <= end {
+        let v = $load[u8x32](data, i)
         let res = $lookup(t_lo, v & mask_0f) & $lookup(t_hi, (v >> 4) & mask_0f)
         let hits = $mask_bits($ne(res, zero))
-        if $unlikely(hits != 0) : return from + i + hits.trailing_zeros()
+        if $unlikely(hits != 0) : return i + hits.trailing_zeros()
         i += 32
     }
 
-    let base = data.@offset(from)
-    while i < len {
-        let b = @ptrv(base, u8, i)
-        let r = @ptrv(lo_tbl, u8, (b & 0x0f).to(uint)) & @ptrv(hi_tbl, u8, (b >> 4).to(uint))
-        if r != 0 : return from + i
+    while i < end {
+        let b = data[i]
+        let r = eng.teddy_lo[(b & 0x0f).to(uint)] & eng.teddy_hi[(b >> 4).to(uint)]
+        if r != 0 : return i
         i++
     }
     return to
 }
 
-+ fn simd_teddy2_avx2(data: ptr, from: uint, limit: uint, total_end: uint, lo0_tbl: ptr, hi0_tbl: ptr, lo1_tbl: ptr, hi1_tbl: ptr) uint $target_avx2 {
++ fn simd_teddy2_avx2(data: local &[u8], from: uint, limit: uint, total_end: uint, eng: SearchEngine) uint $target_avx2 {
     if from >= limit : return limit
-    let view = mem.view[u8](data, total_end)
-    let lo0_v = mem.view[u8](lo0_tbl, 32)
-    let hi0_v = mem.view[u8](hi0_tbl, 32)
-    let lo1_v = mem.view[u8](lo1_tbl, 32)
-    let hi1_v = mem.view[u8](hi1_tbl, 32)
-    let t_lo0 = $load[u8x32](lo0_v, 0)
-    let t_hi0 = $load[u8x32](hi0_v, 0)
-    let t_lo1 = $load[u8x32](lo1_v, 0)
-    let t_hi1 = $load[u8x32](hi1_v, 0)
+    let end = total_end <= data.length ? total_end : data.length
+    let lo0: local &[u8] = eng.teddy_lo
+    let hi0: local &[u8] = eng.teddy_hi
+    let lo1: local &[u8] = eng.teddy2_lo
+    let hi1: local &[u8] = eng.teddy2_hi
+    let t_lo0 = $load[u8x32](lo0, 0)
+    let t_hi0 = $load[u8x32](hi0, 0)
+    let t_lo1 = $load[u8x32](lo1, 0)
+    let t_hi1 = $load[u8x32](hi1, 0)
     let mask_0f = $splat[u8x32](0x0f)
     let zero = $splat[u8x32](0)
     let i = from
 
-    if total_end >= 65 {
-        let end64 = total_end - 65
+    if end >= 65 {
+        let end64 = end - 65
         if end64 > limit : end64 = limit
         while i < end64 {
-            let a0 = $load[u8x32](view, i)
-            let a1 = $load[u8x32](view, i + 1)
+            let a0 = $load[u8x32](data, i)
+            let a1 = $load[u8x32](data, i + 1)
             let r0 = $lookup(t_lo0, a0 & mask_0f) & $lookup(t_hi0, (a0 >> 4) & mask_0f) & $lookup(t_lo1, a1 & mask_0f) & $lookup(t_hi1, (a1 >> 4) & mask_0f)
 
-            let b0 = $load[u8x32](view, i + 32)
-            let b1 = $load[u8x32](view, i + 33)
+            let b0 = $load[u8x32](data, i + 32)
+            let b1 = $load[u8x32](data, i + 33)
             let r1 = $lookup(t_lo0, b0 & mask_0f) & $lookup(t_hi0, (b0 >> 4) & mask_0f) & $lookup(t_lo1, b1 & mask_0f) & $lookup(t_hi1, (b1 >> 4) & mask_0f)
 
             let hits = $mask_bits($ne(r0, zero)) | ($mask_bits($ne(r1, zero)) << 32)
@@ -789,12 +787,12 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         }
     }
 
-    if total_end >= 33 {
-        let end32 = total_end - 33
+    if end >= 33 {
+        let end32 = end - 33
         if end32 > limit : end32 = limit
         while i < end32 {
-            let a0 = $load[u8x32](view, i)
-            let a1 = $load[u8x32](view, i + 1)
+            let a0 = $load[u8x32](data, i)
+            let a1 = $load[u8x32](data, i + 1)
             let r0 = $lookup(t_lo0, a0 & mask_0f) & $lookup(t_hi0, (a0 >> 4) & mask_0f) & $lookup(t_lo1, a1 & mask_0f) & $lookup(t_hi1, (a1 >> 4) & mask_0f)
             let hits = $mask_bits($ne(r0, zero))
             if $unlikely(hits != 0) {
@@ -806,10 +804,10 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     }
 
     while i < limit {
-        let b0 = @ptrv(data, u8, i)
-        let b1 = @ptrv(data, u8, i + 1)
-        let r0 = @ptrv(lo0_tbl, u8, (b0 & 0x0f).to(uint)) & @ptrv(hi0_tbl, u8, (b0 >> 4).to(uint))
-        let r1 = @ptrv(lo1_tbl, u8, (b1 & 0x0f).to(uint)) & @ptrv(hi1_tbl, u8, (b1 >> 4).to(uint))
+        let b0 = data[i]
+        let b1 = data[i + 1]
+        let r0 = eng.teddy_lo[(b0 & 0x0f).to(uint)] & eng.teddy_hi[(b0 >> 4).to(uint)]
+        let r1 = eng.teddy2_lo[(b1 & 0x0f).to(uint)] & eng.teddy2_hi[(b1 >> 4).to(uint)]
         if (r0 & r1) != 0 : return i
         i++
     }
@@ -819,52 +817,48 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // 3-byte rarest-offset AVX2 Teddy prefilter: checks bytes at (i + off), (i + off + 1), (i + off + 2)
 // simultaneously across 64 bytes/iter with zero YMM register spills -> ~30x fewer false positives than 2-byte!
 + fn simd_teddy3_avx2(
-    data: ptr,
+    data: local &[u8],
     from: uint,
     limit: uint,
     total_end: uint,
     off: uint,
-    lo0_tbl: ptr,
-    hi0_tbl: ptr,
-    lo1_tbl: ptr,
-    hi1_tbl: ptr,
-    lo2_tbl: ptr,
-    hi2_tbl: ptr
+    eng: SearchEngine
 ) uint $target_avx2 {
     if from >= limit : return limit
-    let view = mem.view[u8](data, total_end)
-    let lo0_v = mem.view[u8](lo0_tbl, 32)
-    let hi0_v = mem.view[u8](hi0_tbl, 32)
-    let lo1_v = mem.view[u8](lo1_tbl, 32)
-    let hi1_v = mem.view[u8](hi1_tbl, 32)
-    let lo2_v = mem.view[u8](lo2_tbl, 32)
-    let hi2_v = mem.view[u8](hi2_tbl, 32)
-    let t_lo0 = $load[u8x32](lo0_v, 0)
-    let t_hi0 = $load[u8x32](hi0_v, 0)
-    let t_lo1 = $load[u8x32](lo1_v, 0)
-    let t_hi1 = $load[u8x32](hi1_v, 0)
-    let t_lo2 = $load[u8x32](lo2_v, 0)
-    let t_hi2 = $load[u8x32](hi2_v, 0)
+    let end = total_end <= data.length ? total_end : data.length
+    if off >= end || from + off >= end : return limit
+    let view = data.view(off, end - off)
+    let vlen = view.length
+    let lo0: local &[u8] = eng.teddy_lo
+    let hi0: local &[u8] = eng.teddy_hi
+    let lo1: local &[u8] = eng.teddy2_lo
+    let hi1: local &[u8] = eng.teddy2_hi
+    let lo2: local &[u8] = eng.teddy3_lo
+    let hi2: local &[u8] = eng.teddy3_hi
+    let t_lo0 = $load[u8x32](lo0, 0)
+    let t_hi0 = $load[u8x32](hi0, 0)
+    let t_lo1 = $load[u8x32](lo1, 0)
+    let t_hi1 = $load[u8x32](hi1, 0)
+    let t_lo2 = $load[u8x32](lo2, 0)
+    let t_hi2 = $load[u8x32](hi2, 0)
     let mask_0f = $splat[u8x32](0x0f)
     let zero = $splat[u8x32](0)
     let i = from
 
-    if total_end >= 66 + off {
-        let end64 = total_end - (66 + off)
+    if vlen >= 66 {
+        let end64 = vlen - 66
         if end64 > limit : end64 = limit
         while i < end64 {
-            let p0 = i + off
-            let a0 = $load[u8x32](view, p0)
-            let a1 = $load[u8x32](view, p0 + 1)
-            let a2 = $load[u8x32](view, p0 + 2)
+            let a0 = $load[u8x32](view, i)
+            let a1 = $load[u8x32](view, i + 1)
+            let a2 = $load[u8x32](view, i + 2)
             let r0 = $lookup(t_lo0, a0 & mask_0f) & $lookup(t_hi0, (a0 >> 4) & mask_0f)
                    & $lookup(t_lo1, a1 & mask_0f) & $lookup(t_hi1, (a1 >> 4) & mask_0f)
                    & $lookup(t_lo2, a2 & mask_0f) & $lookup(t_hi2, (a2 >> 4) & mask_0f)
 
-            let p1 = p0 + 32
-            let b0 = $load[u8x32](view, p1)
-            let b1 = $load[u8x32](view, p1 + 1)
-            let b2 = $load[u8x32](view, p1 + 2)
+            let b0 = $load[u8x32](view, i + 32)
+            let b1 = $load[u8x32](view, i + 33)
+            let b2 = $load[u8x32](view, i + 34)
             let r1 = $lookup(t_lo0, b0 & mask_0f) & $lookup(t_hi0, (b0 >> 4) & mask_0f)
                    & $lookup(t_lo1, b1 & mask_0f) & $lookup(t_hi1, (b1 >> 4) & mask_0f)
                    & $lookup(t_lo2, b2 & mask_0f) & $lookup(t_hi2, (b2 >> 4) & mask_0f)
@@ -878,14 +872,13 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         }
     }
 
-    if total_end >= 34 + off {
-        let end32 = total_end - (34 + off)
+    if vlen >= 34 {
+        let end32 = vlen - 34
         if end32 > limit : end32 = limit
         while i < end32 {
-            let p0 = i + off
-            let a0 = $load[u8x32](view, p0)
-            let a1 = $load[u8x32](view, p0 + 1)
-            let a2 = $load[u8x32](view, p0 + 2)
+            let a0 = $load[u8x32](view, i)
+            let a1 = $load[u8x32](view, i + 1)
+            let a2 = $load[u8x32](view, i + 2)
             let r0 = $lookup(t_lo0, a0 & mask_0f) & $lookup(t_hi0, (a0 >> 4) & mask_0f)
                    & $lookup(t_lo1, a1 & mask_0f) & $lookup(t_hi1, (a1 >> 4) & mask_0f)
                    & $lookup(t_lo2, a2 & mask_0f) & $lookup(t_hi2, (a2 >> 4) & mask_0f)
@@ -898,13 +891,13 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         }
     }
 
-    while i < limit {
-        let b0 = @ptrv(data, u8, i + off)
-        let b1 = @ptrv(data, u8, i + off + 1)
-        let b2 = @ptrv(data, u8, i + off + 2)
-        let r0 = @ptrv(lo0_tbl, u8, (b0 & 0x0f).to(uint)) & @ptrv(hi0_tbl, u8, (b0 >> 4).to(uint))
-        let r1 = @ptrv(lo1_tbl, u8, (b1 & 0x0f).to(uint)) & @ptrv(hi1_tbl, u8, (b1 >> 4).to(uint))
-        let r2 = @ptrv(lo2_tbl, u8, (b2 & 0x0f).to(uint)) & @ptrv(hi2_tbl, u8, (b2 >> 4).to(uint))
+    while i < limit && i + 2 < vlen {
+        let b0 = view[i]
+        let b1 = view[i + 1]
+        let b2 = view[i + 2]
+        let r0 = eng.teddy_lo[(b0 & 0x0f).to(uint)] & eng.teddy_hi[(b0 >> 4).to(uint)]
+        let r1 = eng.teddy2_lo[(b1 & 0x0f).to(uint)] & eng.teddy2_hi[(b1 >> 4).to(uint)]
+        let r2 = eng.teddy3_lo[(b2 & 0x0f).to(uint)] & eng.teddy3_hi[(b2 >> 4).to(uint)]
         if (r0 & r1 & r2) != 0 : return i
         i++
     }
@@ -914,52 +907,48 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 // 3-byte rarest-offset AVX-512BW Teddy prefilter: 64-lane `vpshufb zmm` (128 bytes/iter,
 // 32 ZMM registers -> zero register spills, 2x wider than AVX2 Teddy3!)
 + fn simd_teddy3_avx512(
-    data: ptr,
+    data: local &[u8],
     from: uint,
     limit: uint,
     total_end: uint,
     off: uint,
-    lo0_tbl: ptr,
-    hi0_tbl: ptr,
-    lo1_tbl: ptr,
-    hi1_tbl: ptr,
-    lo2_tbl: ptr,
-    hi2_tbl: ptr
+    eng: SearchEngine
 ) uint $target_avx512bw {
     if from >= limit : return limit
-    let view = mem.view[u8](data, total_end)
-    let lo0_v = mem.view[u8](lo0_tbl, 64)
-    let hi0_v = mem.view[u8](hi0_tbl, 64)
-    let lo1_v = mem.view[u8](lo1_tbl, 64)
-    let hi1_v = mem.view[u8](hi1_tbl, 64)
-    let lo2_v = mem.view[u8](lo2_tbl, 64)
-    let hi2_v = mem.view[u8](hi2_tbl, 64)
-    let t_lo0 = $load[u8x64](lo0_v, 0)
-    let t_hi0 = $load[u8x64](hi0_v, 0)
-    let t_lo1 = $load[u8x64](lo1_v, 0)
-    let t_hi1 = $load[u8x64](hi1_v, 0)
-    let t_lo2 = $load[u8x64](lo2_v, 0)
-    let t_hi2 = $load[u8x64](hi2_v, 0)
+    let end = total_end <= data.length ? total_end : data.length
+    if off >= end || from + off >= end : return limit
+    let view = data.view(off, end - off)
+    let vlen = view.length
+    let lo0: local &[u8] = eng.teddy_lo
+    let hi0: local &[u8] = eng.teddy_hi
+    let lo1: local &[u8] = eng.teddy2_lo
+    let hi1: local &[u8] = eng.teddy2_hi
+    let lo2: local &[u8] = eng.teddy3_lo
+    let hi2: local &[u8] = eng.teddy3_hi
+    let t_lo0 = $load[u8x64](lo0, 0)
+    let t_hi0 = $load[u8x64](hi0, 0)
+    let t_lo1 = $load[u8x64](lo1, 0)
+    let t_hi1 = $load[u8x64](hi1, 0)
+    let t_lo2 = $load[u8x64](lo2, 0)
+    let t_hi2 = $load[u8x64](hi2, 0)
     let mask_0f = $splat[u8x64](0x0f)
     let zero = $splat[u8x64](0)
     let i = from
 
-    if total_end >= 130 + off {
-        let end128 = total_end - (130 + off)
+    if vlen >= 130 {
+        let end128 = vlen - 130
         if end128 > limit : end128 = limit
         while i < end128 {
-            let p0 = i + off
-            let a0 = $load[u8x64](view, p0)
-            let a1 = $load[u8x64](view, p0 + 1)
-            let a2 = $load[u8x64](view, p0 + 2)
+            let a0 = $load[u8x64](view, i)
+            let a1 = $load[u8x64](view, i + 1)
+            let a2 = $load[u8x64](view, i + 2)
             let r0 = $lookup(t_lo0, a0 & mask_0f) & $lookup(t_hi0, (a0 >> 4) & mask_0f)
                    & $lookup(t_lo1, a1 & mask_0f) & $lookup(t_hi1, (a1 >> 4) & mask_0f)
                    & $lookup(t_lo2, a2 & mask_0f) & $lookup(t_hi2, (a2 >> 4) & mask_0f)
 
-            let p1 = p0 + 64
-            let b0 = $load[u8x64](view, p1)
-            let b1 = $load[u8x64](view, p1 + 1)
-            let b2 = $load[u8x64](view, p1 + 2)
+            let b0 = $load[u8x64](view, i + 64)
+            let b1 = $load[u8x64](view, i + 65)
+            let b2 = $load[u8x64](view, i + 66)
             let r1 = $lookup(t_lo0, b0 & mask_0f) & $lookup(t_hi0, (b0 >> 4) & mask_0f)
                    & $lookup(t_lo1, b1 & mask_0f) & $lookup(t_hi1, (b1 >> 4) & mask_0f)
                    & $lookup(t_lo2, b2 & mask_0f) & $lookup(t_hi2, (b2 >> 4) & mask_0f)
@@ -978,14 +967,13 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         }
     }
 
-    if total_end >= 66 + off {
-        let end64 = total_end - (66 + off)
+    if vlen >= 66 {
+        let end64 = vlen - 66
         if end64 > limit : end64 = limit
         while i < end64 {
-            let p0 = i + off
-            let a0 = $load[u8x64](view, p0)
-            let a1 = $load[u8x64](view, p0 + 1)
-            let a2 = $load[u8x64](view, p0 + 2)
+            let a0 = $load[u8x64](view, i)
+            let a1 = $load[u8x64](view, i + 1)
+            let a2 = $load[u8x64](view, i + 2)
             let r0 = $lookup(t_lo0, a0 & mask_0f) & $lookup(t_hi0, (a0 >> 4) & mask_0f)
                    & $lookup(t_lo1, a1 & mask_0f) & $lookup(t_hi1, (a1 >> 4) & mask_0f)
                    & $lookup(t_lo2, a2 & mask_0f) & $lookup(t_hi2, (a2 >> 4) & mask_0f)
@@ -998,13 +986,13 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
         }
     }
 
-    while i < limit {
-        let b0 = @ptrv(data, u8, i + off)
-        let b1 = @ptrv(data, u8, i + off + 1)
-        let b2 = @ptrv(data, u8, i + off + 2)
-        let r0 = @ptrv(lo0_tbl, u8, (b0 & 0x0f).to(uint)) & @ptrv(hi0_tbl, u8, (b0 >> 4).to(uint))
-        let r1 = @ptrv(lo1_tbl, u8, (b1 & 0x0f).to(uint)) & @ptrv(hi1_tbl, u8, (b1 >> 4).to(uint))
-        let r2 = @ptrv(lo2_tbl, u8, (b2 & 0x0f).to(uint)) & @ptrv(hi2_tbl, u8, (b2 >> 4).to(uint))
+    while i < limit && i + 2 < vlen {
+        let b0 = view[i]
+        let b1 = view[i + 1]
+        let b2 = view[i + 2]
+        let r0 = eng.teddy_lo[(b0 & 0x0f).to(uint)] & eng.teddy_hi[(b0 >> 4).to(uint)]
+        let r1 = eng.teddy2_lo[(b1 & 0x0f).to(uint)] & eng.teddy2_hi[(b1 >> 4).to(uint)]
+        let r2 = eng.teddy3_lo[(b2 & 0x0f).to(uint)] & eng.teddy3_hi[(b2 >> 4).to(uint)]
         if (r0 & r1 & r2) != 0 : return i
         i++
     }
@@ -1012,11 +1000,11 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 }
 #end
 
-+ fn simd_teddy1_scalar(data: ptr, from: uint, to: uint, lo_tbl: ptr, hi_tbl: ptr) uint {
++ fn simd_teddy1_scalar(data: local &[u8], from: uint, to: uint, eng: SearchEngine) uint {
     let i = from
     while i < to {
-        let b = @ptrv(data, u8, i)
-        let r = @ptrv(lo_tbl, u8, (b & 0x0f).to(uint)) & @ptrv(hi_tbl, u8, (b >> 4).to(uint))
+        let b = data[i]
+        let r = eng.teddy_lo[(b & 0x0f).to(uint)] & eng.teddy_hi[(b >> 4).to(uint)]
         if r != 0 : return i
         i++
     }
