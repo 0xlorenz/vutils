@@ -1,0 +1,201 @@
+use valk.core
+use valk.fs
+
+value VJQ_VERSION ("0.1.0")
+
+enum ColorMode: u8 {
+    auto
+    always
+    never
+}
+
+class ArgVar {
+    + name: String
+    + val: String
+    + is_json: bool
+}
+
+class CliOptions {
+    + filter: String (".")
+    + has_filter: bool (false)
+    + files: Array[String] (.{})
+    + arg_vars: Array[ArgVar] (.{})
+    + compact: bool (false)
+    + raw_output: bool (false)
+    + join_output: bool (false)
+    + slurp: bool (false)
+    + null_input: bool (false)
+    + raw_input: bool (false)
+    + sort_keys: bool (false)
+    + exit_status: bool (false)
+    + indent_n: uint (2)
+    + use_tab: bool (false)
+    + threads: uint (0)
+    + color: ColorMode (ColorMode.auto)
+    + use_color: bool (false)
+    + show_help: bool (false)
+    + show_version: bool (false)
+    + parse_error: String ("")
+}
+
++ fn print_usage() {
+    let h = "vjq " + VJQ_VERSION + " - fast SIMD JSON processor\n\n"
+        + "USAGE:\n"
+        + "    vjq [OPTIONS] [FILTER] [FILES...]\n\n"
+        + "OPTIONS:\n"
+        + "    -c, --compact-output        Compact output instead of pretty-printed JSON\n"
+        + "    -r, --raw-output            Output raw strings without JSON quotes\n"
+        + "    -j, --join-output           Like -r without trailing newlines\n"
+        + "    -s, --slurp                 Read entire input stream into a single array\n"
+        + "    -n, --null-input            Use null as single input value\n"
+        + "    -R, --raw-input             Read each input line as a JSON string\n"
+        + "    -S, --sort-keys             Sort object keys alphabetically on output\n"
+        + "    -e, --exit-status           Set exit code based on output (1 for false/null, 4 for empty)\n"
+        + "    -C, --color-output          Force ANSI color output\n"
+        + "    -M, --monochrome-output     Disable ANSI color output\n"
+        + "        --tab                   Use tabs for indentation\n"
+        + "        --indent <N>            Use N spaces for indentation (default: 2)\n"
+        + "    -f, --from-file <FILE>      Read filter expression from file\n"
+        + "        --arg <NAME> <VAL>      Bind $NAME to string VAL\n"
+        + "        --argjson <NAME> <JSON> Bind $NAME to parsed JSON value\n"
+        + "        --threads <N>           Worker threads for large NDJSON files (0 = auto)\n"
+        + "    -h, --help                  Print help information\n"
+        + "    -V, --version               Print version information\n"
+    @unsafe { sys_write_all(1, h.data, h.bytes) }
+}
+
++ fn print_version() {
+    let v = "vjq " + VJQ_VERSION + "\n"
+    @unsafe { sys_write_all(1, v.data, v.bytes) }
+}
+
++ fn parse_cli(args: Array[String]) CliOptions {
+    let opts = CliOptions {}
+    let end_of_flags = false
+    let i: uint = 1
+
+    while i < args.length {
+        let a = args[i]
+        if end_of_flags || a.bytes == 0 || a.get(0) != '-' || a == "-" {
+            if !opts.has_filter {
+                opts.filter = a
+                opts.has_filter = true
+            } else {
+                opts.files.append(a)
+            }
+            i++
+            continue
+        }
+        if a == "--" {
+            end_of_flags = true
+            i++
+            continue
+        }
+
+        if a.starts_with("--") {
+            let key = a
+            let val = ""
+            let has_eq = false
+            let eq_idx = a.index_of("=") ! uint.$max
+            if eq_idx != uint.$max {
+                key = a.range(0, eq_idx)
+                val = a.range(eq_idx + 1, a.bytes - eq_idx - 1)
+                has_eq = true
+            }
+
+            if key == "--help" { opts.show_help = true; return opts }
+            if key == "--version" { opts.show_version = true; return opts }
+            if key == "--compact-output" { opts.compact = true; i++; continue }
+            if key == "--raw-output" { opts.raw_output = true; i++; continue }
+            if key == "--join-output" { opts.raw_output = true; opts.join_output = true; i++; continue }
+            if key == "--slurp" { opts.slurp = true; i++; continue }
+            if key == "--null-input" { opts.null_input = true; i++; continue }
+            if key == "--raw-input" { opts.raw_input = true; i++; continue }
+            if key == "--sort-keys" { opts.sort_keys = true; i++; continue }
+            if key == "--exit-status" { opts.exit_status = true; i++; continue }
+            if key == "--color-output" { opts.color = ColorMode.always; i++; continue }
+            if key == "--monochrome-output" || key == "--no-color" { opts.color = ColorMode.never; i++; continue }
+            if key == "--tab" { opts.use_tab = true; i++; continue }
+
+            if key == "--arg" || key == "--argjson" {
+                if i + 2 >= args.length {
+                    opts.parse_error = key + " requires NAME and VALUE"
+                    return opts
+                }
+                opts.arg_vars.append(ArgVar { name: args[i + 1], val: args[i + 2], is_json: key == "--argjson" })
+                i += 3
+                continue
+            }
+
+            if key == "--indent" || key == "--from-file" || key == "--threads" {
+                if !has_eq {
+                    if i + 1 >= args.length { opts.parse_error = "missing value for " + key; return opts }
+                    i++
+                    val = args[i]
+                }
+                if key == "--indent" {
+                    let n = val.to_uint() ! { opts.parse_error = "invalid --indent: " + val; return opts }
+                    opts.indent_n = n > 8 ? 8 : n
+                } else if key == "--from-file" {
+                    let content = fs.read(val) ! { opts.parse_error = "cannot read filter file: " + val; return opts }
+                    opts.filter = content
+                    opts.has_filter = true
+                } else if key == "--threads" {
+                    let t = val.to_uint() ! { opts.parse_error = "invalid --threads: " + val; return opts }
+                    opts.threads = t
+                }
+                i++
+                continue
+            }
+
+            opts.parse_error = "unknown option: " + key
+            return opts
+        }
+
+        // Short flags (bundleable, e.g. -crS)
+        let j: uint = 1
+        while j < a.bytes {
+            let ch = a.get(j)
+            if ch == 'h' { opts.show_help = true; return opts }
+            if ch == 'V' { opts.show_version = true; return opts }
+            if ch == 'c' { opts.compact = true; j++; continue }
+            if ch == 'r' { opts.raw_output = true; j++; continue }
+            if ch == 'j' { opts.raw_output = true; opts.join_output = true; j++; continue }
+            if ch == 's' { opts.slurp = true; j++; continue }
+            if ch == 'n' { opts.null_input = true; j++; continue }
+            if ch == 'R' { opts.raw_input = true; j++; continue }
+            if ch == 'S' { opts.sort_keys = true; j++; continue }
+            if ch == 'e' { opts.exit_status = true; j++; continue }
+            if ch == 'C' { opts.color = ColorMode.always; j++; continue }
+            if ch == 'M' { opts.color = ColorMode.never; j++; continue }
+            if ch == 'f' {
+                let val = ""
+                if j + 1 < a.bytes {
+                    val = a.range(j + 1, a.bytes - j - 1)
+                } else {
+                    if i + 1 >= args.length { opts.parse_error = "missing value for -f"; return opts }
+                    i++
+                    val = args[i]
+                }
+                let content = fs.read(val) ! { opts.parse_error = "cannot read filter file: " + val; return opts }
+                opts.filter = content
+                opts.has_filter = true
+                break
+            }
+            opts.parse_error = "unknown flag: -" + a.range(j, 1)
+            return opts
+        }
+        i++
+    }
+
+    let no_color_env = core.getenv("NO_COLOR") ! ""
+    if opts.color == ColorMode.always {
+        opts.use_color = true
+    } else if opts.color == ColorMode.never || no_color_env.bytes > 0 {
+        opts.use_color = false
+    } else {
+        opts.use_color = sys_is_tty(1)
+    }
+
+    return opts
+}

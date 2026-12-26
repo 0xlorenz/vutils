@@ -1,0 +1,803 @@
+enum ExprKind: u8 {
+    ident       // .
+    recurse_op  // ..
+    field       // .foo
+    index       // .[expr]
+    slice       // .[a:b]
+    iterate     // .[]
+    pipe        // a | b
+    comma       // a, b
+    array_lit   // [expr]
+    obj_lit     // { k: v, ... }
+    null_lit
+    bool_lit
+    int_lit
+    float_lit
+    str_lit
+    str_interp  // "a \(expr) b"
+    var_ref     // $x
+    bind_var    // expr as $x | body
+    unary_neg   // -x
+    bin_op      // + - * / % == != < <= > >= and or //
+    if_expr     // if c then t else f end
+    try_expr    // try a catch b
+    update_op   // path = val | path |= f | path += val | path -= val
+    call        // fn or fn(a) or fn(a; b)
+}
+
+enum BinOp: u8 {
+    add
+    sub
+    mul
+    div
+    mod
+    eq
+    ne
+    lt
+    le
+    gt
+    ge
+    land
+    lor
+    alt  // //
+}
+
+enum UpdateKind: u8 {
+    assign   // =
+    modify   // |=
+    add_eq   // +=
+    sub_eq   // -=
+}
+
+class ObjFieldExpr {
+    + key_expr: ?Expr (null) // null -> literal key_name
+    + key_name: String ("")
+    + val_expr: Expr
+}
+
+class Expr {
+    + kind: ExprKind
+    + optional: bool (false)
+    + bval: bool (false)
+    + ival: i64 (0)
+    + fval: f64 (0.0)
+    + sval: String ("")
+    + bin_op: BinOp (BinOp.add)
+    + upd_kind: UpdateKind (UpdateKind.assign)
+    + left: ?Expr (null)
+    + right: ?Expr (null)
+    + third: ?Expr (null)
+    + args: Array[Expr] (.{})
+    + obj_fields: Array[ObjFieldExpr] (.{})
+}
+
+// ============================================================================
+// Lexer for jq filter syntax
+// ============================================================================
+enum TokKind: u8 {
+    eof
+    dot         // .
+    dotdot      // ..
+    pipe        // |
+    comma       // ,
+    semi        // ;
+    colon       // :
+    question    // ?
+    lbrack      // [
+    rbrack      // ]
+    lbrace      // {
+    rbrace      // }
+    lparen      // (
+    rparen      // )
+    plus        // +
+    minus       // -
+    star        // *
+    slash       // /
+    percent     // %
+    alt         // //
+    eq          // ==
+    ne          // !=
+    lt          // <
+    le          // <=
+    gt          // >
+    ge          // >=
+    assign      // =
+    pipe_eq     // |=
+    plus_eq     // +=
+    minus_eq    // -=
+    ident       // foo, true, false, null, and, or, if, then, elif, else, end, as, try, catch
+    var_tok     // $foo
+    int_tok
+    float_tok
+    str_tok
+    interp_tok  // string containing \(...)
+}
+
+class Token {
+    + kind: TokKind
+    + text: String
+    + pos: uint
+}
+
+fn is_ident_start(b: u8) bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_cont(b: u8) bool {
+    return is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn lex_filter(src: String) (Array[Token], String) {
+    let toks = Array[Token]{}
+    let len = src.bytes
+    let i: uint = 0
+
+    while i < len {
+        let b = src.get(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i++; continue }
+        if b == '#' {
+            while i < len && src.get(i) != '\n' : i++
+            continue
+        }
+
+        let start = i
+        if b == '.' {
+            if i + 1 < len && src.get(i + 1) == '.' {
+                toks.append(Token { kind: TokKind.dotdot, text: "..", pos: start })
+                i += 2
+            } else {
+                toks.append(Token { kind: TokKind.dot, text: ".", pos: start })
+                i++
+            }
+            continue
+        }
+        if b == '|' {
+            if i + 1 < len && src.get(i + 1) == '=' {
+                toks.append(Token { kind: TokKind.pipe_eq, text: "|=", pos: start }); i += 2
+            } else {
+                toks.append(Token { kind: TokKind.pipe, text: "|", pos: start }); i++
+            }
+            continue
+        }
+        if b == ',' { toks.append(Token { kind: TokKind.comma, text: ",", pos: start }); i++; continue }
+        if b == ';' { toks.append(Token { kind: TokKind.semi, text: ";", pos: start }); i++; continue }
+        if b == ':' { toks.append(Token { kind: TokKind.colon, text: ":", pos: start }); i++; continue }
+        if b == '?' { toks.append(Token { kind: TokKind.question, text: "?", pos: start }); i++; continue }
+        if b == '[' { toks.append(Token { kind: TokKind.lbrack, text: "[", pos: start }); i++; continue }
+        if b == ']' { toks.append(Token { kind: TokKind.rbrack, text: "]", pos: start }); i++; continue }
+        if b == '{' { toks.append(Token { kind: TokKind.lbrace, text: "{", pos: start }); i++; continue }
+        if b == '}' { toks.append(Token { kind: TokKind.rbrace, text: "}", pos: start }); i++; continue }
+        if b == '(' { toks.append(Token { kind: TokKind.lparen, text: "(", pos: start }); i++; continue }
+        if b == ')' { toks.append(Token { kind: TokKind.rparen, text: ")", pos: start }); i++; continue }
+        if b == '*' { toks.append(Token { kind: TokKind.star, text: "*", pos: start }); i++; continue }
+        if b == '%' { toks.append(Token { kind: TokKind.percent, text: "%", pos: start }); i++; continue }
+        if b == '+' {
+            if i + 1 < len && src.get(i + 1) == '=' {
+                toks.append(Token { kind: TokKind.plus_eq, text: "+=", pos: start }); i += 2
+            } else {
+                toks.append(Token { kind: TokKind.plus, text: "+", pos: start }); i++
+            }
+            continue
+        }
+        if b == '-' {
+            if i + 1 < len && src.get(i + 1) == '=' {
+                toks.append(Token { kind: TokKind.minus_eq, text: "-=", pos: start }); i += 2
+            } else {
+                toks.append(Token { kind: TokKind.minus, text: "-", pos: start }); i++
+            }
+            continue
+        }
+        if b == '/' {
+            if i + 1 < len && src.get(i + 1) == '/' {
+                toks.append(Token { kind: TokKind.alt, text: "//", pos: start }); i += 2
+            } else {
+                toks.append(Token { kind: TokKind.slash, text: "/", pos: start }); i++
+            }
+            continue
+        }
+        if b == '=' {
+            if i + 1 < len && src.get(i + 1) == '=' {
+                toks.append(Token { kind: TokKind.eq, text: "==", pos: start }); i += 2
+            } else {
+                toks.append(Token { kind: TokKind.assign, text: "=", pos: start }); i++
+            }
+            continue
+        }
+        if b == '!' {
+            if i + 1 < len && src.get(i + 1) == '=' {
+                toks.append(Token { kind: TokKind.ne, text: "!=", pos: start }); i += 2; continue
+            }
+            return (toks, "unexpected '!' (use 'not' or '!=')")
+        }
+        if b == '<' {
+            if i + 1 < len && src.get(i + 1) == '=' {
+                toks.append(Token { kind: TokKind.le, text: "<=", pos: start }); i += 2
+            } else {
+                toks.append(Token { kind: TokKind.lt, text: "<", pos: start }); i++
+            }
+            continue
+        }
+        if b == '>' {
+            if i + 1 < len && src.get(i + 1) == '=' {
+                toks.append(Token { kind: TokKind.ge, text: ">=", pos: start }); i += 2
+            } else {
+                toks.append(Token { kind: TokKind.gt, text: ">", pos: start }); i++
+            }
+            continue
+        }
+        if b == '"' {
+            i++
+            let buf = ByteBuffer.new(32)
+            let has_interp = false
+            let closed = false
+            while i < len {
+                let c = src.get(i)
+                if c == '"' { closed = true; i++; break }
+                if c == '\\' {
+                    if i + 1 >= len : return (toks, "unterminated string escape")
+                    let e = src.get(i + 1)
+                    if e == '(' {
+                        // Interpolation: preserve raw string so parser splits it cleanly!
+                        has_interp = true
+                        // Scan balanced parens inside \(...)
+                        let depth: int = 1
+                        let k = i + 2
+                        while k < len && depth > 0 {
+                            let kc = src.get(k)
+                            if kc == '(' : depth++
+                            else if kc == ')' : depth--
+                            else if kc == '"' {
+                                k++
+                                while k < len && src.get(k) != '"' {
+                                    if src.get(k) == '\\' : k++
+                                    k++
+                                }
+                            }
+                            k++
+                        }
+                        if depth != 0 : return (toks, "unterminated string interpolation \\(...)")
+                        i = k
+                        continue
+                    }
+                    if !has_interp {
+                        if e == '"' : buf.write_byte('"')
+                        else if e == '\\' : buf.write_byte('\\')
+                        else if e == '/' : buf.write_byte('/')
+                        else if e == 'n' : buf.write_byte('\n')
+                        else if e == 'r' : buf.write_byte('\r')
+                        else if e == 't' : buf.write_byte('\t')
+                        else if e == 'b' : buf.write_byte(0x08)
+                        else if e == 'f' : buf.write_byte(0x0C)
+                        else : buf.write_byte(e)
+                    }
+                    i += 2
+                    continue
+                }
+                if !has_interp : buf.write_byte(c)
+                i++
+            }
+            if !closed : return (toks, "unterminated string literal in filter")
+            if has_interp {
+                toks.append(Token { kind: TokKind.interp_tok, text: src.range(start + 1, i - start - 2), pos: start })
+            } else {
+                toks.append(Token { kind: TokKind.str_tok, text: buf.into_string(), pos: start })
+            }
+            continue
+        }
+        if b == '$' {
+            i++
+            let nstart = i
+            while i < len && is_ident_cont(src.get(i)) : i++
+            if i == nstart : return (toks, "expected variable name after '$'")
+            toks.append(Token { kind: TokKind.var_tok, text: src.range(nstart, i - nstart), pos: start })
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let is_fl = false
+            while i < len && src.get(i) >= '0' && src.get(i) <= '9' : i++
+            if i < len && src.get(i) == '.' && i + 1 < len && src.get(i + 1) >= '0' && src.get(i + 1) <= '9' {
+                is_fl = true
+                i++
+                while i < len && src.get(i) >= '0' && src.get(i) <= '9' : i++
+            }
+            if i < len && (src.get(i) == 'e' || src.get(i) == 'E') {
+                is_fl = true
+                i++
+                if i < len && (src.get(i) == '+' || src.get(i) == '-') : i++
+                while i < len && src.get(i) >= '0' && src.get(i) <= '9' : i++
+            }
+            toks.append(Token { kind: is_fl ? TokKind.float_tok : TokKind.int_tok, text: src.range(start, i - start), pos: start })
+            continue
+        }
+        if is_ident_start(b) {
+            while i < len && is_ident_cont(src.get(i)) : i++
+            toks.append(Token { kind: TokKind.ident, text: src.range(start, i - start), pos: start })
+            continue
+        }
+        return (toks, "unexpected character in filter: " + src.range(i, 1))
+    }
+
+    toks.append(Token { kind: TokKind.eof, text: "", pos: len })
+    return (toks, "")
+}
+
+// ============================================================================
+// Recursive-Descent Parser
+// Precedence (lowest to highest):
+//   pipe (`|`, `as $x |`)
+//   comma (`,`)
+//   update (`=`, `|=`, `+=`, `-=`)
+//   alt (`//`)
+//   or (`or`)
+//   and (`and`)
+//   comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
+//   additive (`+`, `-`)
+//   multiplicative (`*`, `/`, `%`)
+//   unary (`-`)
+//   postfix (`.foo`, `[i]`, `[a:b]`, `[]`, `?`)
+// ============================================================================
+class FilterParser {
+    + toks: Array[Token]
+    + pos: uint (0)
+    + err: String ("")
+
+    fn cur() Token {
+        return this.toks[this.pos]
+    }
+
+    fn peek_next() Token {
+        return this.pos + 1 < this.toks.length ? this.toks[this.pos + 1] : this.toks[this.toks.length - 1]
+    }
+
+    fn advance() Token {
+        let t = this.toks[this.pos]
+        if this.pos + 1 < this.toks.length : this.pos++
+        return t
+    }
+
+    fn is_kw(kw: String) bool {
+        let t = this.cur()
+        return t.kind == TokKind.ident && t.text == kw
+    }
+
+    fn fail(msg: String) Expr {
+        if this.err.bytes == 0 : this.err = msg
+        return Expr { kind: ExprKind.ident }
+    }
+
+    fn parse_pipe() Expr {
+        let left = this.parse_comma()
+        if this.err.bytes > 0 : return left
+
+        // `expr as $var | body`
+        if this.is_kw("as") {
+            this.advance()
+            if this.cur().kind != TokKind.var_tok : return this.fail("expected $variable after 'as'")
+            let vname = this.advance().text
+            if this.cur().kind != TokKind.pipe : return this.fail("expected '|' after variable binding")
+            this.advance()
+            let body = this.parse_pipe()
+            return Expr { kind: ExprKind.bind_var, sval: vname, left: left, right: body }
+        }
+
+        while this.cur().kind == TokKind.pipe {
+            this.advance()
+            let right = this.parse_pipe()
+            return Expr { kind: ExprKind.pipe, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_comma() Expr {
+        let left = this.parse_update()
+        while this.err.bytes == 0 && this.cur().kind == TokKind.comma {
+            this.advance()
+            let right = this.parse_update()
+            left = Expr { kind: ExprKind.comma, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_no_comma() Expr {
+        return this.parse_update()
+    }
+
+    fn parse_update() Expr {
+        let left = this.parse_alt()
+        if this.err.bytes > 0 : return left
+        let k = this.cur().kind
+        if k == TokKind.assign || k == TokKind.pipe_eq || k == TokKind.plus_eq || k == TokKind.minus_eq {
+            this.advance()
+            let uk = UpdateKind.assign
+            if k == TokKind.pipe_eq : uk = UpdateKind.modify
+            else if k == TokKind.plus_eq : uk = UpdateKind.add_eq
+            else if k == TokKind.minus_eq : uk = UpdateKind.sub_eq
+            let right = this.parse_update()
+            return Expr { kind: ExprKind.update_op, upd_kind: uk, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_alt() Expr {
+        let left = this.parse_or()
+        while this.err.bytes == 0 && this.cur().kind == TokKind.alt {
+            this.advance()
+            let right = this.parse_or()
+            left = Expr { kind: ExprKind.bin_op, bin_op: BinOp.alt, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_or() Expr {
+        let left = this.parse_and()
+        while this.err.bytes == 0 && this.is_kw("or") {
+            this.advance()
+            let right = this.parse_and()
+            left = Expr { kind: ExprKind.bin_op, bin_op: BinOp.lor, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_and() Expr {
+        let left = this.parse_cmp()
+        while this.err.bytes == 0 && this.is_kw("and") {
+            this.advance()
+            let right = this.parse_cmp()
+            left = Expr { kind: ExprKind.bin_op, bin_op: BinOp.land, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_cmp() Expr {
+        let left = this.parse_add()
+        while this.err.bytes == 0 {
+            let k = this.cur().kind
+            let op = BinOp.eq
+            if k == TokKind.eq : op = BinOp.eq
+            else if k == TokKind.ne : op = BinOp.ne
+            else if k == TokKind.lt : op = BinOp.lt
+            else if k == TokKind.le : op = BinOp.le
+            else if k == TokKind.gt : op = BinOp.gt
+            else if k == TokKind.ge : op = BinOp.ge
+            else : break
+            this.advance()
+            let right = this.parse_add()
+            left = Expr { kind: ExprKind.bin_op, bin_op: op, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_add() Expr {
+        let left = this.parse_mul()
+        while this.err.bytes == 0 && (this.cur().kind == TokKind.plus || this.cur().kind == TokKind.minus) {
+            let op = this.advance().kind == TokKind.plus ? BinOp.add : BinOp.sub
+            let right = this.parse_mul()
+            left = Expr { kind: ExprKind.bin_op, bin_op: op, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_mul() Expr {
+        let left = this.parse_unary()
+        while this.err.bytes == 0 {
+            let k = this.cur().kind
+            if k != TokKind.star && k != TokKind.slash && k != TokKind.percent : break
+            this.advance()
+            let op = k == TokKind.star ? BinOp.mul : (k == TokKind.slash ? BinOp.div : BinOp.mod)
+            let right = this.parse_unary()
+            left = Expr { kind: ExprKind.bin_op, bin_op: op, left: left, right: right }
+        }
+        return left
+    }
+
+    fn parse_unary() Expr {
+        if this.cur().kind == TokKind.minus {
+            this.advance()
+            let sub = this.parse_unary()
+            return Expr { kind: ExprKind.unary_neg, left: sub }
+        }
+        return this.parse_postfix()
+    }
+
+    fn parse_postfix() Expr {
+        let base = this.parse_primary()
+        while this.err.bytes == 0 {
+            let k = this.cur().kind
+            if k == TokKind.dot {
+                this.advance()
+                if this.cur().kind == TokKind.ident || this.cur().kind == TokKind.str_tok {
+                    let fname = this.advance().text
+                    let opt = false
+                    if this.cur().kind == TokKind.question { this.advance(); opt = true }
+                    let fld = Expr { kind: ExprKind.field, sval: fname, optional: opt }
+                    base = Expr { kind: ExprKind.pipe, left: base, right: fld }
+                    continue
+                }
+                return this.fail("expected field name after '.'")
+            }
+            if k == TokKind.lbrack {
+                let step = this.parse_bracket_step()
+                if base.kind == ExprKind.ident {
+                    base = step
+                } else {
+                    base = Expr { kind: ExprKind.pipe, left: base, right: step }
+                }
+                continue
+            }
+            if k == TokKind.question {
+                this.advance()
+                base = Expr { kind: ExprKind.try_expr, left: base, right: null }
+                continue
+            }
+            break
+        }
+        return base
+    }
+
+    fn parse_bracket_step() Expr {
+        this.advance() // consume '['
+        if this.cur().kind == TokKind.rbrack {
+            this.advance()
+            let opt = false
+            if this.cur().kind == TokKind.question { this.advance(); opt = true }
+            return Expr { kind: ExprKind.iterate, optional: opt }
+        }
+        // Slice `[:b]`
+        if this.cur().kind == TokKind.colon {
+            this.advance()
+            let end_e: ?Expr = null
+            if this.cur().kind != TokKind.rbrack : end_e = this.parse_pipe()
+            if this.cur().kind != TokKind.rbrack : return this.fail("expected ']' after slice")
+            this.advance()
+            let opt = false
+            if this.cur().kind == TokKind.question { this.advance(); opt = true }
+            return Expr { kind: ExprKind.slice, left: null, right: end_e, optional: opt }
+        }
+        let first = this.parse_pipe()
+        if this.cur().kind == TokKind.colon {
+            this.advance()
+            let end_e: ?Expr = null
+            if this.cur().kind != TokKind.rbrack : end_e = this.parse_pipe()
+            if this.cur().kind != TokKind.rbrack : return this.fail("expected ']' after slice")
+            this.advance()
+            let opt = false
+            if this.cur().kind == TokKind.question { this.advance(); opt = true }
+            return Expr { kind: ExprKind.slice, left: first, right: end_e, optional: opt }
+        }
+        if this.cur().kind != TokKind.rbrack : return this.fail("expected ']' after index")
+        this.advance()
+        let opt = false
+        if this.cur().kind == TokKind.question { this.advance(); opt = true }
+        return Expr { kind: ExprKind.index, left: first, optional: opt }
+    }
+
+    fn parse_interp_string(raw: String) Expr {
+        let parts = Array[Expr]{}
+        let buf = ByteBuffer.new(32)
+        let len = raw.bytes
+        let i: uint = 0
+        while i < len {
+            let c = raw.get(i)
+            if c == '\\' && i + 1 < len {
+                let e = raw.get(i + 1)
+                if e == '(' {
+                    if buf.length > 0 {
+                        parts.append(Expr { kind: ExprKind.str_lit, sval: buf.into_string() })
+                        buf = ByteBuffer.new(32)
+                    }
+                    let depth: int = 1
+                    let k = i + 2
+                    while k < len && depth > 0 {
+                        let kc = raw.get(k)
+                        if kc == '(' : depth++
+                        else if kc == ')' : depth--
+                        else if kc == '"' {
+                            k++
+                            while k < len && raw.get(k) != '"' {
+                                if raw.get(k) == '\\' : k++
+                                k++
+                            }
+                        }
+                        k++
+                    }
+                    let sub_src = raw.range(i + 2, k - i - 3)
+                    let sub_expr, sub_err = parse_filter(sub_src)
+                    if sub_err.bytes > 0 : return this.fail("in string interpolation: " + sub_err)
+                    parts.append(sub_expr)
+                    i = k
+                    continue
+                }
+                if e == '"' : buf.write_byte('"')
+                else if e == '\\' : buf.write_byte('\\')
+                else if e == '/' : buf.write_byte('/')
+                else if e == 'n' : buf.write_byte('\n')
+                else if e == 'r' : buf.write_byte('\r')
+                else if e == 't' : buf.write_byte('\t')
+                else : buf.write_byte(e)
+                i += 2
+                continue
+            }
+            buf.write_byte(c)
+            i++
+        }
+        if buf.length > 0 : parts.append(Expr { kind: ExprKind.str_lit, sval: buf.into_string() })
+        return Expr { kind: ExprKind.str_interp, args: parts }
+    }
+
+    fn parse_if_tail() Expr {
+        let cond = this.parse_pipe()
+        if !this.is_kw("then") : return this.fail("expected 'then' in if expression")
+        this.advance()
+        let then_e = this.parse_pipe()
+        if this.is_kw("elif") {
+            this.advance()
+            let elif_e = this.parse_if_tail()
+            return Expr { kind: ExprKind.if_expr, left: cond, right: then_e, third: elif_e }
+        }
+        let else_e = Expr { kind: ExprKind.ident }
+        if this.is_kw("else") {
+            this.advance()
+            else_e = this.parse_pipe()
+        }
+        if !this.is_kw("end") : return this.fail("expected 'end' to close if expression")
+        this.advance()
+        return Expr { kind: ExprKind.if_expr, left: cond, right: then_e, third: else_e }
+    }
+
+    fn parse_primary() Expr {
+        let t = this.cur()
+        if t.kind == TokKind.dotdot {
+            this.advance()
+            return Expr { kind: ExprKind.recurse_op }
+        }
+        if t.kind == TokKind.dot {
+            this.advance()
+            if this.cur().kind == TokKind.ident || this.cur().kind == TokKind.str_tok {
+                let fname = this.advance().text
+                let opt = false
+                if this.cur().kind == TokKind.question { this.advance(); opt = true }
+                return Expr { kind: ExprKind.field, sval: fname, optional: opt }
+            }
+            return Expr { kind: ExprKind.ident }
+        }
+        if t.kind == TokKind.lparen {
+            this.advance()
+            let inner = this.parse_pipe()
+            if this.cur().kind != TokKind.rparen : return this.fail("expected ')'")
+            this.advance()
+            return inner
+        }
+        if t.kind == TokKind.lbrack {
+            this.advance()
+            if this.cur().kind == TokKind.rbrack {
+                this.advance()
+                return Expr { kind: ExprKind.array_lit, left: null }
+            }
+            let inner = this.parse_pipe()
+            if this.cur().kind != TokKind.rbrack : return this.fail("expected ']'")
+            this.advance()
+            return Expr { kind: ExprKind.array_lit, left: inner }
+        }
+        if t.kind == TokKind.lbrace {
+            this.advance()
+            let fields = Array[ObjFieldExpr]{}
+            if this.cur().kind != TokKind.rbrace {
+                while true {
+                    let kexpr: ?Expr = null
+                    let kname = ""
+                    let vexpr: ?Expr = null
+                    let kt = this.cur()
+                    if kt.kind == TokKind.lparen {
+                        this.advance()
+                        kexpr = this.parse_pipe()
+                        if this.cur().kind != TokKind.rparen : return this.fail("expected ')' after computed key")
+                        this.advance()
+                        if this.cur().kind != TokKind.colon : return this.fail("expected ':' after computed object key")
+                        this.advance()
+                        vexpr = this.parse_no_comma()
+                    } else if kt.kind == TokKind.ident || kt.kind == TokKind.str_tok {
+                        kname = this.advance().text
+                        if this.cur().kind == TokKind.colon {
+                            this.advance()
+                            vexpr = this.parse_no_comma()
+                        } else {
+                            // Shorthand `{foo}` == `{"foo": .foo}`
+                            vexpr = Expr { kind: ExprKind.field, sval: kname }
+                        }
+                    } else if kt.kind == TokKind.var_tok {
+                        kname = this.advance().text
+                        if this.cur().kind == TokKind.colon {
+                            this.advance()
+                            vexpr = this.parse_no_comma()
+                        } else {
+                            // Shorthand `{$foo}` == `{"foo": $foo}`
+                            vexpr = Expr { kind: ExprKind.var_ref, sval: kname }
+                        }
+                    } else {
+                        return this.fail("expected object field key")
+                    }
+                    fields.append(ObjFieldExpr { key_expr: kexpr, key_name: kname, val_expr: vexpr ?? Expr { kind: ExprKind.null_lit } })
+                    if this.cur().kind == TokKind.comma {
+                        this.advance()
+                        if this.cur().kind == TokKind.rbrace : break
+                        continue
+                    }
+                    break
+                }
+            }
+            if this.cur().kind != TokKind.rbrace : return this.fail("expected '}'")
+            this.advance()
+            return Expr { kind: ExprKind.obj_lit, obj_fields: fields }
+        }
+        if t.kind == TokKind.int_tok {
+            this.advance()
+            let iv = t.text.to_int() ! 0
+            return Expr { kind: ExprKind.int_lit, ival: iv.to(i64) }
+        }
+        if t.kind == TokKind.float_tok {
+            this.advance()
+            let fv: f64 = 0.0
+            @unsafe { fv = sys_parse_f64(t.text.data) }
+            return Expr { kind: ExprKind.float_lit, fval: fv }
+        }
+        if t.kind == TokKind.str_tok {
+            this.advance()
+            return Expr { kind: ExprKind.str_lit, sval: t.text }
+        }
+        if t.kind == TokKind.interp_tok {
+            this.advance()
+            return this.parse_interp_string(t.text)
+        }
+        if t.kind == TokKind.var_tok {
+            this.advance()
+            return Expr { kind: ExprKind.var_ref, sval: t.text }
+        }
+        if t.kind == TokKind.ident {
+            let name = this.advance().text
+            if name == "null" : return Expr { kind: ExprKind.null_lit }
+            if name == "true" : return Expr { kind: ExprKind.bool_lit, bval: true }
+            if name == "false" : return Expr { kind: ExprKind.bool_lit, bval: false }
+            if name == "if" : return this.parse_if_tail()
+            if name == "try" {
+                let body = this.parse_no_comma()
+                let handler: ?Expr = null
+                if this.is_kw("catch") {
+                    this.advance()
+                    handler = this.parse_no_comma()
+                }
+                return Expr { kind: ExprKind.try_expr, left: body, right: handler }
+            }
+            // Function call: `name` or `name(a; b; ...)`
+            let args = Array[Expr]{}
+            if this.cur().kind == TokKind.lparen {
+                this.advance()
+                if this.cur().kind != TokKind.rparen {
+                    while true {
+                        args.append(this.parse_pipe())
+                        if this.cur().kind == TokKind.semi {
+                            this.advance()
+                            continue
+                        }
+                        break
+                    }
+                }
+                if this.cur().kind != TokKind.rparen : return this.fail("expected ')' after function arguments")
+                this.advance()
+            }
+            return Expr { kind: ExprKind.call, sval: name, args: args }
+        }
+        return this.fail("unexpected token in filter: '" + t.text + "'")
+    }
+}
+
++ fn parse_filter(src: String) (Expr, String) {
+    let toks, lerr = lex_filter(src)
+    if lerr.bytes > 0 : return (Expr { kind: ExprKind.ident }, lerr)
+    let p = FilterParser { toks: toks }
+    let e = p.parse_pipe()
+    if p.err.bytes > 0 : return (e, p.err)
+    if p.cur().kind != TokKind.eof {
+        return (e, "unexpected trailing token: '" + p.cur().text + "'")
+    }
+    return (e, "")
+}

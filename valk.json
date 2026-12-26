@@ -52,11 +52,25 @@
             "dir": "vdu",
             "args": "--debug"
         },
+        "vjq": {
+            "dir": "vjq",
+            "args": "--release --cpu native",
+            "global": true
+        },
+        "vjq-portable": {
+            "dir": "vjq",
+            "args": "--release"
+        },
+        "vjq-debug": {
+            "dir": "vjq",
+            "args": "--debug"
+        },
         "test": [
             "valk build ./vgrep --test --run",
             "valk build ./vfind --test --run",
             "valk build ./vloc --test --run",
-            "valk build ./vdu --test --run"
+            "valk build ./vdu --test --run",
+            "valk build ./vjq --test --run"
         ]
     }
 }

@@ -1,0 +1,76 @@
+fn eval_json_str(json_src: String, filter_src: String, compact: bool, sort_keys: bool, raw: bool) String {
+    let expr, ferr = parse_filter(filter_src)
+    assert(ferr.bytes == 0)
+    let res = ""
+    @unsafe {
+        let doc = JsonDoc.new(256)
+        doc.reset(json_src.data, json_src.bytes)
+        let id, _ = json_parse_next(doc, 0)
+        assert(id != J_INVALID)
+        let ctx = EvalCtx { doc: doc }
+        let outs = Array[u32]{}
+        eval_expr(ctx, expr, id, outs)
+        assert(ctx.err.bytes == 0)
+        let buf = ByteBuffer.new(128)
+        let i: uint = 0
+        while i < outs.length {
+            if i > 0 : buf.write_byte('\n')
+            let rid = outs[i]
+            let n = doc.node_ptr(rid)
+            if raw && (n.tag == J_STR_RAW || n.tag == J_STR_OWNED) {
+                let sp, sl = doc.str_slice(rid)
+                write_raw(buf, sp, sl)
+            } else {
+                json_serialize(doc, rid, buf, compact, sort_keys, false, 2, false, 0)
+            }
+            i++
+        }
+        res = buf.into_string()
+        doc.free_doc()
+    }
+    return res
+}
+
+test "vjq: SIMD JSON parsing, escapes, UTF-16 surrogates, and serialization" {
+    let s = "{\"b\": 2, \"a\": \"hello\\n\\u0041\\uD83D\\uDE00\", \"nums\": [1, -42, 3.14, true, false, null]}"
+    assert(eval_json_str(s, ".a", true, false, true) == "hello\nA😀")
+    assert(eval_json_str(s, ".nums | length", true, false, false) == "6")
+    assert(eval_json_str(s, ".nums[1]", true, false, false) == "-42")
+    assert(eval_json_str(s, ".nums[-1]", true, false, false) == "null")
+    assert(eval_json_str(s, "keys", true, false, false) == "[\"a\",\"b\",\"nums\"]")
+    assert(eval_json_str("{\"z\":1,\"a\":2}", ".", true, true, false) == "{\"a\":2,\"z\":1}")
+}
+
+test "vjq: pipelines, select, map, object construction, interpolation" {
+    let data = "{\"users\":[{\"id\":1,\"name\":\"Alice\",\"active\":true,\"score\":95},{\"id\":2,\"name\":\"Bob\",\"active\":false,\"score\":60},{\"id\":3,\"name\":\"Cara\",\"active\":true,\"score\":88}]}"
+    assert(eval_json_str(data, ".users[] | select(.active) | .name", true, false, true) == "Alice\nCara")
+    assert(eval_json_str(data, "[.users[] | select(.score > 80) | {id, label: \"\\(.name):\\(.score)\"}]", true, false, false)
+        == "[{\"id\":1,\"label\":\"Alice:95\"},{\"id\":3,\"label\":\"Cara:88\"}]")
+    assert(eval_json_str(data, ".users | map(.score) | add", true, false, false) == "243")
+    assert(eval_json_str(data, ".users | sort_by(.score) | last | .name", true, false, true) == "Alice")
+    assert(eval_json_str(data, ".users | map(.active) | any", true, false, false) == "true")
+    assert(eval_json_str(data, ".users | map(.active) | all", true, false, false) == "false")
+}
+
+test "vjq: operators, conditionals, variables, updates, builtins" {
+    assert(eval_json_str("{\"a\":10,\"b\":3}", ".a + .b * 2", true, false, false) == "16")
+    assert(eval_json_str("{\"a\":null}", ".a // \"fallback\"", true, false, true) == "fallback")
+    assert(eval_json_str("{\"x\":5}", "if .x > 3 then \"big\" else \"small\" end", true, false, true) == "big")
+    assert(eval_json_str("{\"a\":1}", ".a as $v | {orig: $v, next: ($v + 1)}", true, false, false) == "{\"orig\":1,\"next\":2}")
+    assert(eval_json_str("{\"a\":1,\"b\":2}", ".a += 5 | del(.b)", true, false, false) == "{\"a\":6}")
+    assert(eval_json_str("[3,1,2,1]", "unique | reverse", true, false, false) == "[3,2,1]")
+    assert(eval_json_str("[[1,[2]],3]", "flatten", true, false, false) == "[1,2,3]")
+    assert(eval_json_str("[\"a\",\"b\",\"c\"]", "join(\"-\") | ascii_upcase", true, false, true) == "A-B-C")
+    assert(eval_json_str("{\"a\":1,\"b\":2}", "to_entries | map(.value += 10) | from_entries", true, false, false) == "{\"a\":11,\"b\":12}")
+    assert(eval_json_str("\"hello world\"", "test(\"^hello\")", true, false, false) == "true")
+    assert(eval_json_str("123", "try .foo catch \"caught\"", true, false, true) == "caught")
+}
+
+test "vjq: CLI option parsing" {
+    let opts = parse_cli(Array[String]{ "vjq", "-crS", "--arg", "k", "val", ".a", "f1.json" })
+    assert(opts.parse_error.bytes == 0)
+    assert(opts.compact && opts.raw_output && opts.sort_keys)
+    assert(opts.filter == ".a")
+    assert(opts.files.length == 1 && opts.files[0] == "f1.json")
+    assert(opts.arg_vars.length == 1 && opts.arg_vars[0].name == "k" && opts.arg_vars[0].val == "val")
+}

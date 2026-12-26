@@ -15,6 +15,10 @@ vdu-bin
 vdu-portable
 vdu-debug
 /vdu/vdu
+vjq-bin
+vjq-portable
+vjq-debug
+/vjq/vjq
 /bin/
 /out/
 *.o

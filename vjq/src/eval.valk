@@ -1,0 +1,1551 @@
+@unsafe
+
+use valk.mem
+use valk.regex
+
+class VarBinding {
+    + name: String
+    + val: u32
+}
+
++ class EvalCtx {
+    + doc: JsonDoc
+    + vars: Array[VarBinding] (.{})
+    + err: String ("")
+
+    + fn lookup_var(name: String) u32 {
+        let i = this.vars.length
+        while i > 0 {
+            i--
+            if this.vars[i].name == name : return this.vars[i].val
+        }
+        return J_INVALID
+    }
+
+    + fn push_var(name: String, val: u32) {
+        this.vars.append(VarBinding { name: name, val: val })
+    }
+
+    + fn pop_var() {
+        if this.vars.length > 0 : this.vars.pop_last() ! {}
+    }
+
+    + fn fail(msg: String) {
+        if this.err.bytes == 0 : this.err = msg
+    }
+}
+
+fn type_name(doc: JsonDoc, id: u32) String {
+    let t = doc.node_ptr(id).tag
+    if t == J_NULL : return "null"
+    if t == J_FALSE || t == J_TRUE : return "boolean"
+    if t == J_INT || t == J_FLOAT : return "number"
+    if t == J_STR_RAW || t == J_STR_OWNED : return "string"
+    if t == J_ARRAY : return "array"
+    return "object"
+}
+
+fn eval_add_vals(ctx: EvalCtx, a: u32, b: u32) u32 {
+    let doc = ctx.doc
+    let na = doc.node_ptr(a)
+    let nb = doc.node_ptr(b)
+    if na.tag == J_NULL : return b
+    if nb.tag == J_NULL : return a
+
+    if (na.tag == J_INT || na.tag == J_FLOAT) && (nb.tag == J_INT || nb.tag == J_FLOAT) {
+        if na.tag == J_INT && nb.tag == J_INT : return doc.make_int(na.val.@cast(i64) + nb.val.@cast(i64))
+        return doc.make_float(doc.node_as_f64(a) + doc.node_as_f64(b))
+    }
+    if (na.tag == J_STR_RAW || na.tag == J_STR_OWNED) && (nb.tag == J_STR_RAW || nb.tag == J_STR_OWNED) {
+        let pa, la = doc.str_slice(a)
+        let pb, lb = doc.str_slice(b)
+        let buf = ByteBuffer.new(la + lb)
+        write_raw(buf, pa, la)
+        write_raw(buf, pb, lb)
+        return doc.alloc_str_bytes(buf.data, buf.length)
+    }
+    if na.tag == J_ARRAY && nb.tag == J_ARRAY {
+        let ca = na.count.to(uint)
+        let cb = nb.count.to(uint)
+        let start = doc.alloc_children(ca + cb)
+        if ca > 0 : mem.copy_bytes(doc.children.@offset(na.val.to(uint) * size_of(u32)), doc.children.@offset(start * size_of(u32)), ca * size_of(u32))
+        if cb > 0 : mem.copy_bytes(doc.children.@offset(nb.val.to(uint) * size_of(u32)), doc.children.@offset((start + ca) * size_of(u32)), cb * size_of(u32))
+        return doc.alloc_node(J_ARRAY, (ca + cb).to(u32), start.to(u64), 0, 0)
+    }
+    if na.tag == J_OBJECT && nb.tag == J_OBJECT {
+        // Object merge: keys from b overwrite keys from a
+        let pairs = Array[u32]{}
+        let ca = na.count.to(uint)
+        let cb = nb.count.to(uint)
+        let i: uint = 0
+        while i < ca {
+            let ka = doc.obj_key_at(a, i)
+            let kp, kl = doc.str_slice(ka)
+            if doc.obj_get_bytes(b, kp, kl) == J_INVALID {
+                pairs.append(ka)
+                pairs.append(doc.obj_val_at(a, i))
+            }
+            i++
+        }
+        i = 0
+        while i < cb {
+            pairs.append(doc.obj_key_at(b, i))
+            pairs.append(doc.obj_val_at(b, i))
+            i++
+        }
+        return doc.make_object(pairs)
+    }
+    ctx.fail(type_name(doc, a) + " and " + type_name(doc, b) + " cannot be added")
+    return J_INVALID
+}
+
+fn eval_sub_vals(ctx: EvalCtx, a: u32, b: u32) u32 {
+    let doc = ctx.doc
+    let na = doc.node_ptr(a)
+    let nb = doc.node_ptr(b)
+    if (na.tag == J_INT || na.tag == J_FLOAT) && (nb.tag == J_INT || nb.tag == J_FLOAT) {
+        if na.tag == J_INT && nb.tag == J_INT : return doc.make_int(na.val.@cast(i64) - nb.val.@cast(i64))
+        return doc.make_float(doc.node_as_f64(a) - doc.node_as_f64(b))
+    }
+    if na.tag == J_ARRAY && nb.tag == J_ARRAY {
+        let out = Array[u32]{}
+        let ca = na.count.to(uint)
+        let cb = nb.count.to(uint)
+        let i: uint = 0
+        while i < ca {
+            let ea = doc.child_at(a, i)
+            let found = false
+            let j: uint = 0
+            while j < cb {
+                if json_compare(doc, ea, doc.child_at(b, j)) == 0 { found = true; break }
+                j++
+            }
+            if !found : out.append(ea)
+            i++
+        }
+        return doc.make_array(out)
+    }
+    ctx.fail(type_name(doc, a) + " and " + type_name(doc, b) + " cannot be subtracted")
+    return J_INVALID
+}
+
+fn eval_mul_vals(ctx: EvalCtx, a: u32, b: u32) u32 {
+    let doc = ctx.doc
+    let na = doc.node_ptr(a)
+    let nb = doc.node_ptr(b)
+    if (na.tag == J_INT || na.tag == J_FLOAT) && (nb.tag == J_INT || nb.tag == J_FLOAT) {
+        if na.tag == J_INT && nb.tag == J_INT : return doc.make_int(na.val.@cast(i64) * nb.val.@cast(i64))
+        return doc.make_float(doc.node_as_f64(a) * doc.node_as_f64(b))
+    }
+    // String repeat: "ab" * 3 == "ababab"
+    if (na.tag == J_STR_RAW || na.tag == J_STR_OWNED) && (nb.tag == J_INT || nb.tag == J_FLOAT) {
+        let reps = doc.node_as_f64(b).to(i64)
+        if reps <= 0 : return doc.make_null()
+        let sp, sl = doc.str_slice(a)
+        let buf = ByteBuffer.new(sl * reps.to(uint))
+        let r: i64 = 0
+        while r < reps { write_raw(buf, sp, sl); r++ }
+        return doc.alloc_str_bytes(buf.data, buf.length)
+    }
+    ctx.fail(type_name(doc, a) + " and " + type_name(doc, b) + " cannot be multiplied")
+    return J_INVALID
+}
+
+fn eval_div_vals(ctx: EvalCtx, a: u32, b: u32) u32 {
+    let doc = ctx.doc
+    let na = doc.node_ptr(a)
+    let nb = doc.node_ptr(b)
+    if (na.tag == J_INT || na.tag == J_FLOAT) && (nb.tag == J_INT || nb.tag == J_FLOAT) {
+        let fb = doc.node_as_f64(b)
+        if fb == 0.0 { ctx.fail("cannot divide by zero"); return J_INVALID }
+        let fa = doc.node_as_f64(a)
+        if na.tag == J_INT && nb.tag == J_INT {
+            let ia = na.val.@cast(i64)
+            let ib = nb.val.@cast(i64)
+            if ia % ib == 0 : return doc.make_int(ia / ib)
+        }
+        return doc.make_float(fa / fb)
+    }
+    // String split shorthand: "a,b" / ","
+    if (na.tag == J_STR_RAW || na.tag == J_STR_OWNED) && (nb.tag == J_STR_RAW || nb.tag == J_STR_OWNED) {
+        let s = doc.node_to_string(a)
+        let sep = doc.node_to_string(b)
+        let parts = s.split(sep)
+        let elems = Array[u32]{}
+        each parts as p : elems.append(doc.make_string(p))
+        return doc.make_array(elems)
+    }
+    ctx.fail(type_name(doc, a) + " and " + type_name(doc, b) + " cannot be divided")
+    return J_INVALID
+}
+
+fn eval_mod_vals(ctx: EvalCtx, a: u32, b: u32) u32 {
+    let doc = ctx.doc
+    let na = doc.node_ptr(a)
+    let nb = doc.node_ptr(b)
+    if (na.tag == J_INT || na.tag == J_FLOAT) && (nb.tag == J_INT || nb.tag == J_FLOAT) {
+        let ib = doc.node_as_f64(b).to(i64)
+        if ib == 0 { ctx.fail("cannot modulo by zero"); return J_INVALID }
+        let ia = doc.node_as_f64(a).to(i64)
+        return doc.make_int(ia % ib)
+    }
+    ctx.fail(type_name(doc, a) + " and " + type_name(doc, b) + " cannot be modulo'd")
+    return J_INVALID
+}
+
+fn eval_recurse(doc: JsonDoc, id: u32, out: Array[u32]) {
+    out.append(id)
+    let n = doc.node_ptr(id)
+    if n.tag == J_ARRAY {
+        let cnt = n.count.to(uint)
+        let i: uint = 0
+        while i < cnt { eval_recurse(doc, doc.child_at(id, i), out); i++ }
+    } else if n.tag == J_OBJECT {
+        let cnt = n.count.to(uint)
+        let i: uint = 0
+        while i < cnt { eval_recurse(doc, doc.obj_val_at(id, i), out); i++ }
+    }
+}
+
+fn json_contains(doc: JsonDoc, a: u32, b: u32) bool {
+    let na = doc.node_ptr(a)
+    let nb = doc.node_ptr(b)
+    if (na.tag == J_STR_RAW || na.tag == J_STR_OWNED) && (nb.tag == J_STR_RAW || nb.tag == J_STR_OWNED) {
+        let sa = doc.node_to_string(a)
+        let sb = doc.node_to_string(b)
+        return sa.contains(sb)
+    }
+    if na.tag == J_ARRAY && nb.tag == J_ARRAY {
+        let ca = na.count.to(uint)
+        let cb = nb.count.to(uint)
+        let j: uint = 0
+        while j < cb {
+            let eb = doc.child_at(b, j)
+            let ok = false
+            let i: uint = 0
+            while i < ca {
+                if json_contains(doc, doc.child_at(a, i), eb) { ok = true; break }
+                i++
+            }
+            if !ok : return false
+            j++
+        }
+        return true
+    }
+    if na.tag == J_OBJECT && nb.tag == J_OBJECT {
+        let cb = nb.count.to(uint)
+        let j: uint = 0
+        while j < cb {
+            let kb = doc.obj_key_at(b, j)
+            let kp, kl = doc.str_slice(kb)
+            let va = doc.obj_get_bytes(a, kp, kl)
+            if va == J_INVALID : return false
+            if !json_contains(doc, va, doc.obj_val_at(b, j)) : return false
+            j++
+        }
+        return true
+    }
+    return json_compare(doc, a, b) == 0
+}
+
+fn flatten_into(doc: JsonDoc, arr_id: u32, max_depth: int, out: Array[u32]) {
+    let n = doc.node_ptr(arr_id)
+    let cnt = n.count.to(uint)
+    let i: uint = 0
+    while i < cnt {
+        let el = doc.child_at(arr_id, i)
+        if doc.node_ptr(el).tag == J_ARRAY && max_depth != 0 {
+            flatten_into(doc, el, max_depth > 0 ? max_depth - 1 : -1, out)
+        } else {
+            out.append(el)
+        }
+        i++
+    }
+}
+
+fn sort_with_keys(doc: JsonDoc, elems: Array[u32], keys: Array[u32]) {
+    let n = elems.length
+    if n <= 1 : return
+    let gap = n / 2
+    while gap > 0 {
+        let i = gap
+        while i < n {
+            let te = elems[i]
+            let tk = keys[i]
+            let j = i
+            while j >= gap && json_compare(doc, tk, keys[j - gap]) < 0 {
+                elems[j] = elems[j - gap]
+                keys[j] = keys[j - gap]
+                j -= gap
+            }
+            elems[j] = te
+            keys[j] = tk
+            i++
+        }
+        gap = gap / 2
+    }
+}
+
+fn eval_single_key(ctx: EvalCtx, key_expr: Expr, elem: u32) u32 {
+    let res = Array[u32]{}
+    eval_expr(ctx, key_expr, elem, res)
+    if res.length == 0 : return ctx.doc.make_null()
+    if res.length == 1 : return res[0]
+    return ctx.doc.make_array(res)
+}
+
+fn set_obj_field(doc: JsonDoc, obj_id: u32, key_s: String, new_val: u32) u32 {
+    let n = doc.node_ptr(obj_id)
+    let pairs = Array[u32]{}
+    let replaced = false
+    if n.tag == J_OBJECT {
+        let cnt = n.count.to(uint)
+        let i: uint = 0
+        while i < cnt {
+            let kid = doc.obj_key_at(obj_id, i)
+            let kp, kl = doc.str_slice(kid)
+            if kl == key_s.bytes && mem.equals_bytes(kp, key_s.data, kl) {
+                if !replaced {
+                    pairs.append(kid)
+                    pairs.append(new_val)
+                    replaced = true
+                }
+            } else {
+                pairs.append(kid)
+                pairs.append(doc.obj_val_at(obj_id, i))
+            }
+            i++
+        }
+    }
+    if !replaced {
+        pairs.append(doc.make_string(key_s))
+        pairs.append(new_val)
+    }
+    return doc.make_object(pairs)
+}
+
+fn del_obj_field(doc: JsonDoc, obj_id: u32, key_s: String) u32 {
+    let n = doc.node_ptr(obj_id)
+    if n.tag != J_OBJECT : return obj_id
+    let pairs = Array[u32]{}
+    let cnt = n.count.to(uint)
+    let i: uint = 0
+    while i < cnt {
+        let kid = doc.obj_key_at(obj_id, i)
+        let kp, kl = doc.str_slice(kid)
+        if !(kl == key_s.bytes && mem.equals_bytes(kp, key_s.data, kl)) {
+            pairs.append(kid)
+            pairs.append(doc.obj_val_at(obj_id, i))
+        }
+        i++
+    }
+    return doc.make_object(pairs)
+}
+
+fn apply_update(ctx: EvalCtx, path_expr: Expr, val: u32, upd: UpdateKind, rhs: Expr) u32 {
+    let doc = ctx.doc
+    if path_expr.kind == ExprKind.field {
+        let kname = path_expr.sval
+        let cur_v = doc.obj_get_bytes(val, kname.data, kname.bytes)
+        if cur_v == J_INVALID : cur_v = doc.make_null()
+        let nv = cur_v
+        if upd == UpdateKind.assign {
+            let r = Array[u32]{}
+            eval_expr(ctx, rhs, val, r)
+            if ctx.err.bytes > 0 : return J_INVALID
+            nv = r.length > 0 ? r[0] : doc.make_null()
+        } else if upd == UpdateKind.modify {
+            let r = Array[u32]{}
+            eval_expr(ctx, rhs, cur_v, r)
+            if ctx.err.bytes > 0 : return J_INVALID
+            if r.length == 0 : return del_obj_field(doc, val, kname)
+            nv = r[0]
+        } else if upd == UpdateKind.add_eq {
+            let r = Array[u32]{}
+            eval_expr(ctx, rhs, val, r)
+            if ctx.err.bytes > 0 : return J_INVALID
+            nv = eval_add_vals(ctx, cur_v, r.length > 0 ? r[0] : doc.make_null())
+        } else if upd == UpdateKind.sub_eq {
+            let r = Array[u32]{}
+            eval_expr(ctx, rhs, val, r)
+            if ctx.err.bytes > 0 : return J_INVALID
+            nv = eval_sub_vals(ctx, cur_v, r.length > 0 ? r[0] : doc.make_null())
+        }
+        if ctx.err.bytes > 0 : return J_INVALID
+        return set_obj_field(doc, val, kname, nv)
+    }
+    if path_expr.kind == ExprKind.pipe {
+        let l = path_expr.left
+        let r = path_expr.right
+        if isset(l) && isset(r) && l.kind == ExprKind.field {
+            let kname = l.sval
+            let cur_v = doc.obj_get_bytes(val, kname.data, kname.bytes)
+            if cur_v == J_INVALID : cur_v = doc.make_null()
+            let updated = apply_update(ctx, r, cur_v, upd, rhs)
+            if ctx.err.bytes > 0 : return J_INVALID
+            return set_obj_field(doc, val, kname, updated)
+        }
+    }
+    if path_expr.kind == ExprKind.index {
+        let ie = path_expr.left
+        if isset(ie) && doc.node_ptr(val).tag == J_ARRAY {
+            let ir = Array[u32]{}
+            eval_expr(ctx, ie, val, ir)
+            if ir.length == 0 : return val
+            let idx = doc.node_as_f64(ir[0]).to(i64)
+            let cnt = doc.node_ptr(val).count.to(i64)
+            if idx < 0 : idx += cnt
+            if idx < 0 || idx >= cnt : return val
+            let cur_v = doc.child_at(val, idx.to(uint))
+            let nv = cur_v
+            if upd == UpdateKind.assign {
+                let rv = Array[u32]{}; eval_expr(ctx, rhs, val, rv)
+                nv = rv.length > 0 ? rv[0] : doc.make_null()
+            } else if upd == UpdateKind.modify {
+                let rv = Array[u32]{}; eval_expr(ctx, rhs, cur_v, rv)
+                nv = rv.length > 0 ? rv[0] : doc.make_null()
+            } else if upd == UpdateKind.add_eq {
+                let rv = Array[u32]{}; eval_expr(ctx, rhs, val, rv)
+                nv = eval_add_vals(ctx, cur_v, rv.length > 0 ? rv[0] : doc.make_null())
+            } else if upd == UpdateKind.sub_eq {
+                let rv = Array[u32]{}; eval_expr(ctx, rhs, val, rv)
+                nv = eval_sub_vals(ctx, cur_v, rv.length > 0 ? rv[0] : doc.make_null())
+            }
+            let elems = Array[u32]{}
+            let i: uint = 0
+            while i < cnt.to(uint) {
+                elems.append(i == idx.to(uint) ? nv : doc.child_at(val, i))
+                i++
+            }
+            return doc.make_array(elems)
+        }
+    }
+    ctx.fail("unsupported update path expression")
+    return J_INVALID
+}
+
+// Zero-allocation fast evaluator for single-value expressions (returns (handled, node_id))
+fn eval_one_fast(ctx: EvalCtx, e: Expr, val: u32) (bool, u32) $inline {
+    let doc = ctx.doc
+    let k = e.kind
+    if k == ExprKind.ident : return (true, val)
+    if k == ExprKind.null_lit : return (true, 0)
+    if k == ExprKind.bool_lit : return (true, e.bval ? 2 : 1)
+    if k == ExprKind.int_lit : return (true, doc.make_int(e.ival))
+    if k == ExprKind.float_lit : return (true, doc.make_float(e.fval))
+    if k == ExprKind.str_lit : return (true, doc.make_string(e.sval))
+    if k == ExprKind.var_ref {
+        let v = ctx.lookup_var(e.sval)
+        if v == J_INVALID : return (false, J_INVALID)
+        return (true, v)
+    }
+    if k == ExprKind.field {
+        let n = doc.node_ptr(val)
+        if n.tag == J_OBJECT {
+            let v = doc.obj_get_bytes(val, e.sval.data, e.sval.bytes)
+            return (true, v != J_INVALID ? v : 0)
+        }
+        if n.tag == J_NULL : return (true, 0)
+        return (false, J_INVALID)
+    }
+    return (false, J_INVALID)
+}
+
+// Zero-allocation fast boolean predicate evaluator for select(...) / if ...
+fn eval_bool_fast(ctx: EvalCtx, e: Expr, val: u32) (bool, bool) {
+    let doc = ctx.doc
+    let k = e.kind
+    if k == ExprKind.field {
+        let n = doc.node_ptr(val)
+        if n.tag == J_OBJECT {
+            let v = doc.obj_get_bytes(val, e.sval.data, e.sval.bytes)
+            return (true, v != J_INVALID && doc.is_truthy(v))
+        }
+        if n.tag == J_NULL : return (true, false)
+        return (false, false)
+    }
+    if k == ExprKind.bool_lit : return (true, e.bval)
+    if k == ExprKind.null_lit : return (true, false)
+    if k == ExprKind.bin_op {
+        let l = e.left
+        let r = e.right
+        if !isset(l) || !isset(r) : return (false, false)
+        let op = e.bin_op
+        if op == BinOp.land {
+            let ok1, b1 = eval_bool_fast(ctx, l, val)
+            if !ok1 : return (false, false)
+            if !b1 : return (true, false)
+            return eval_bool_fast(ctx, r, val)
+        }
+        if op == BinOp.lor {
+            let ok1, b1 = eval_bool_fast(ctx, l, val)
+            if !ok1 : return (false, false)
+            if b1 : return (true, true)
+            return eval_bool_fast(ctx, r, val)
+        }
+        if op == BinOp.eq || op == BinOp.ne || op == BinOp.lt || op == BinOp.le || op == BinOp.gt || op == BinOp.ge {
+            if l.kind == ExprKind.field && doc.node_ptr(val).tag == J_OBJECT {
+                let lv = doc.obj_get_bytes(val, l.sval.data, l.sval.bytes)
+                if lv == J_INVALID : lv = 0
+                let nl = doc.node_ptr(lv)
+                if r.kind == ExprKind.int_lit && nl.tag == J_INT {
+                    let a = nl.val.@cast(i64)
+                    let b = r.ival
+                    if op == BinOp.eq : return (true, a == b)
+                    if op == BinOp.ne : return (true, a != b)
+                    if op == BinOp.lt : return (true, a < b)
+                    if op == BinOp.le : return (true, a <= b)
+                    if op == BinOp.gt : return (true, a > b)
+                    return (true, a >= b)
+                }
+                if r.kind == ExprKind.str_lit && (nl.tag == J_STR_RAW || nl.tag == J_STR_OWNED) {
+                    let sp, sl = doc.str_slice(lv)
+                    let c = compare_bytes(sp, sl, r.sval.data, r.sval.bytes)
+                    if op == BinOp.eq : return (true, c == 0)
+                    if op == BinOp.ne : return (true, c != 0)
+                    if op == BinOp.lt : return (true, c < 0)
+                    if op == BinOp.le : return (true, c <= 0)
+                    if op == BinOp.gt : return (true, c > 0)
+                    return (true, c >= 0)
+                }
+            }
+            let ok1, lv = eval_one_fast(ctx, l, val)
+            if !ok1 : return (false, false)
+            let ok2, rv = eval_one_fast(ctx, r, val)
+            if !ok2 : return (false, false)
+            let c = json_compare(doc, lv, rv)
+            if op == BinOp.eq : return (true, c == 0)
+            if op == BinOp.ne : return (true, c != 0)
+            if op == BinOp.lt : return (true, c < 0)
+            if op == BinOp.le : return (true, c <= 0)
+            if op == BinOp.gt : return (true, c > 0)
+            return (true, c >= 0)
+        }
+    }
+    return (false, false)
+}
+
+fn eval_builtin(ctx: EvalCtx, name: String, args: Array[Expr], val: u32, out: Array[u32]) {
+    let doc = ctx.doc
+    let n = doc.node_ptr(val)
+
+    if name == "empty" : return
+    if name == "not" { out.append(doc.make_bool(!doc.is_truthy(val))); return }
+    if name == "type" { out.append(doc.make_string(type_name(doc, val))); return }
+
+    if name == "length" {
+        if n.tag == J_NULL { out.append(doc.make_int(0)); return }
+        if n.tag == J_ARRAY || n.tag == J_OBJECT { out.append(doc.make_int(n.count.to(i64))); return }
+        if n.tag == J_STR_RAW || n.tag == J_STR_OWNED {
+            // UTF-8 codepoint count (matches jq!)
+            let sp, sl = doc.str_slice(val)
+            let cp: i64 = 0
+            let i: uint = 0
+            while i < sl {
+                if (@ptrv(sp, u8, i) & 0xC0) != 0x80 : cp++
+                i++
+            }
+            out.append(doc.make_int(cp))
+            return
+        }
+        if n.tag == J_INT {
+            let v = n.val.@cast(i64)
+            out.append(doc.make_int(v < 0 ? -v : v))
+            return
+        }
+        if n.tag == J_FLOAT {
+            let f = doc.node_as_f64(val)
+            out.append(doc.make_float(f < 0.0 ? -f : f))
+            return
+        }
+        ctx.fail(type_name(doc, val) + " has no length")
+        return
+    }
+
+    if name == "keys" || name == "keys_unsorted" {
+        if n.tag == J_OBJECT {
+            let cnt = n.count.to(uint)
+            let ks = Array[u32]{}
+            let i: uint = 0
+            while i < cnt { ks.append(doc.obj_key_at(val, i)); i++ }
+            if name == "keys" : sort_u32_keys(doc, ks)
+            out.append(doc.make_array(ks))
+            return
+        }
+        if n.tag == J_ARRAY {
+            let cnt = n.count.to(uint)
+            let ks = Array[u32]{}
+            let i: uint = 0
+            while i < cnt { ks.append(doc.make_int(i.to(i64))); i++ }
+            out.append(doc.make_array(ks))
+            return
+        }
+        ctx.fail(type_name(doc, val) + " has no keys")
+        return
+    }
+
+    if name == "values" {
+        if n.tag != J_NULL : out.append(val)
+        return
+    }
+
+    if name == "select" {
+        if args.length != 1 { ctx.fail("select expects 1 argument"); return }
+        let fast, truthy = eval_bool_fast(ctx, args[0], val)
+        if fast {
+            if truthy : out.append(val)
+            return
+        }
+        let conds = Array[u32]{}
+        eval_expr(ctx, args[0], val, conds)
+        if ctx.err.bytes > 0 : return
+        each conds as c {
+            if doc.is_truthy(c) : out.append(val)
+        }
+        return
+    }
+
+    if name == "map" {
+        if args.length != 1 { ctx.fail("map expects 1 argument"); return }
+        let res = Array[u32]{}
+        if n.tag == J_ARRAY {
+            let cnt = n.count.to(uint)
+            let i: uint = 0
+            while i < cnt {
+                eval_expr(ctx, args[0], doc.child_at(val, i), res)
+                if ctx.err.bytes > 0 : return
+                i++
+            }
+        } else if n.tag == J_OBJECT {
+            let cnt = n.count.to(uint)
+            let i: uint = 0
+            while i < cnt {
+                eval_expr(ctx, args[0], doc.obj_val_at(val, i), res)
+                if ctx.err.bytes > 0 : return
+                i++
+            }
+        } else {
+            ctx.fail("Cannot iterate over " + type_name(doc, val))
+            return
+        }
+        out.append(doc.make_array(res))
+        return
+    }
+
+    if name == "map_values" {
+        if args.length != 1 { ctx.fail("map_values expects 1 argument"); return }
+        if n.tag == J_OBJECT {
+            let pairs = Array[u32]{}
+            let cnt = n.count.to(uint)
+            let i: uint = 0
+            while i < cnt {
+                let r = Array[u32]{}
+                eval_expr(ctx, args[0], doc.obj_val_at(val, i), r)
+                if ctx.err.bytes > 0 : return
+                if r.length > 0 {
+                    pairs.append(doc.obj_key_at(val, i))
+                    pairs.append(r[0])
+                }
+                i++
+            }
+            out.append(doc.make_object(pairs))
+            return
+        }
+        if n.tag == J_ARRAY {
+            let res = Array[u32]{}
+            let cnt = n.count.to(uint)
+            let i: uint = 0
+            while i < cnt {
+                eval_expr(ctx, args[0], doc.child_at(val, i), res)
+                if ctx.err.bytes > 0 : return
+                i++
+            }
+            out.append(doc.make_array(res))
+            return
+        }
+        ctx.fail("Cannot iterate over " + type_name(doc, val))
+        return
+    }
+
+    if name == "has" {
+        if args.length != 1 { ctx.fail("has expects 1 argument"); return }
+        let ks = Array[u32]{}
+        eval_expr(ctx, args[0], val, ks)
+        if ctx.err.bytes > 0 : return
+        each ks as k {
+            if n.tag == J_OBJECT && (doc.node_ptr(k).tag == J_STR_RAW || doc.node_ptr(k).tag == J_STR_OWNED) {
+                let kp, kl = doc.str_slice(k)
+                out.append(doc.make_bool(doc.obj_get_bytes(val, kp, kl) != J_INVALID))
+            } else if n.tag == J_ARRAY && (doc.node_ptr(k).tag == J_INT || doc.node_ptr(k).tag == J_FLOAT) {
+                let idx = doc.node_as_f64(k).to(i64)
+                out.append(doc.make_bool(idx >= 0 && idx < n.count.to(i64)))
+            } else {
+                out.append(doc.make_bool(false))
+            }
+        }
+        return
+    }
+
+    if name == "contains" {
+        if args.length != 1 { ctx.fail("contains expects 1 argument"); return }
+        let bs = Array[u32]{}
+        eval_expr(ctx, args[0], val, bs)
+        each bs as b : out.append(doc.make_bool(json_contains(doc, val, b)))
+        return
+    }
+
+    if name == "add" {
+        if n.tag != J_ARRAY { ctx.fail("add requires an array"); return }
+        let cnt = n.count.to(uint)
+        if cnt == 0 { out.append(doc.make_null()); return }
+        let acc = doc.child_at(val, 0)
+        let i: uint = 1
+        while i < cnt {
+            acc = eval_add_vals(ctx, acc, doc.child_at(val, i))
+            if ctx.err.bytes > 0 : return
+            i++
+        }
+        out.append(acc)
+        return
+    }
+
+    if name == "any" || name == "all" {
+        let is_any = name == "any"
+        if n.tag != J_ARRAY { ctx.fail(name + " requires an array"); return }
+        let cnt = n.count.to(uint)
+        let res = !is_any
+        let i: uint = 0
+        while i < cnt {
+            let el = doc.child_at(val, i)
+            let truthy = false
+            if args.length == 1 {
+                let cs = Array[u32]{}
+                eval_expr(ctx, args[0], el, cs)
+                each cs as c { if doc.is_truthy(c) : truthy = true }
+            } else {
+                truthy = doc.is_truthy(el)
+            }
+            if is_any && truthy { res = true; break }
+            if !is_any && !truthy { res = false; break }
+            i++
+        }
+        out.append(doc.make_bool(res))
+        return
+    }
+
+    if name == "reverse" {
+        if n.tag == J_ARRAY {
+            let cnt = n.count.to(uint)
+            let elems = Array[u32]{}
+            let i = cnt
+            while i > 0 { i--; elems.append(doc.child_at(val, i)) }
+            out.append(doc.make_array(elems))
+            return
+        }
+        ctx.fail("reverse requires an array")
+        return
+    }
+
+    if name == "sort" || name == "sort_by" {
+        if n.tag != J_ARRAY { ctx.fail(name + " requires an array"); return }
+        let cnt = n.count.to(uint)
+        let elems = Array[u32]{}
+        let keys = Array[u32]{}
+        let i: uint = 0
+        while i < cnt {
+            let el = doc.child_at(val, i)
+            elems.append(el)
+            keys.append(args.length == 1 ? eval_single_key(ctx, args[0], el) : el)
+            if ctx.err.bytes > 0 : return
+            i++
+        }
+        sort_with_keys(doc, elems, keys)
+        out.append(doc.make_array(elems))
+        return
+    }
+
+    if name == "unique" || name == "unique_by" {
+        if n.tag != J_ARRAY { ctx.fail(name + " requires an array"); return }
+        let cnt = n.count.to(uint)
+        let elems = Array[u32]{}
+        let keys = Array[u32]{}
+        let i: uint = 0
+        while i < cnt {
+            let el = doc.child_at(val, i)
+            elems.append(el)
+            keys.append(args.length == 1 ? eval_single_key(ctx, args[0], el) : el)
+            if ctx.err.bytes > 0 : return
+            i++
+        }
+        sort_with_keys(doc, elems, keys)
+        let uniq = Array[u32]{}
+        i = 0
+        while i < cnt {
+            if i == 0 || json_compare(doc, keys[i], keys[i - 1]) != 0 : uniq.append(elems[i])
+            i++
+        }
+        out.append(doc.make_array(uniq))
+        return
+    }
+
+    if name == "group_by" {
+        if n.tag != J_ARRAY || args.length != 1 { ctx.fail("group_by(f) requires an array"); return }
+        let cnt = n.count.to(uint)
+        let elems = Array[u32]{}
+        let keys = Array[u32]{}
+        let i: uint = 0
+        while i < cnt {
+            let el = doc.child_at(val, i)
+            elems.append(el)
+            keys.append(eval_single_key(ctx, args[0], el))
+            if ctx.err.bytes > 0 : return
+            i++
+        }
+        sort_with_keys(doc, elems, keys)
+        let groups = Array[u32]{}
+        i = 0
+        while i < cnt {
+            let g = Array[u32]{ elems[i] }
+            let j = i + 1
+            while j < cnt && json_compare(doc, keys[j], keys[i]) == 0 {
+                g.append(elems[j])
+                j++
+            }
+            groups.append(doc.make_array(g))
+            i = j
+        }
+        out.append(doc.make_array(groups))
+        return
+    }
+
+    if name == "min" || name == "max" || name == "min_by" || name == "max_by" {
+        if n.tag != J_ARRAY { ctx.fail(name + " requires an array"); return }
+        let cnt = n.count.to(uint)
+        if cnt == 0 { out.append(doc.make_null()); return }
+        let want_max = name == "max" || name == "max_by"
+        let has_key = args.length == 1
+        let best = doc.child_at(val, 0)
+        let best_k = has_key ? eval_single_key(ctx, args[0], best) : best
+        let i: uint = 1
+        while i < cnt {
+            let el = doc.child_at(val, i)
+            let ek = has_key ? eval_single_key(ctx, args[0], el) : el
+            let c = json_compare(doc, ek, best_k)
+            if (want_max && c > 0) || (!want_max && c < 0) {
+                best = el; best_k = ek
+            }
+            i++
+        }
+        out.append(best)
+        return
+    }
+
+    if name == "flatten" {
+        if n.tag != J_ARRAY { ctx.fail("flatten requires an array"); return }
+        let depth: int = -1
+        if args.length == 1 {
+            let ds = Array[u32]{}; eval_expr(ctx, args[0], val, ds)
+            if ds.length > 0 : depth = doc.node_as_f64(ds[0]).to(int)
+        }
+        let flat = Array[u32]{}
+        flatten_into(doc, val, depth, flat)
+        out.append(doc.make_array(flat))
+        return
+    }
+
+    if name == "first" || name == "last" {
+        if args.length == 1 {
+            let r = Array[u32]{}; eval_expr(ctx, args[0], val, r)
+            if r.length > 0 : out.append(name == "first" ? r[0] : r[r.length - 1])
+            return
+        }
+        if n.tag == J_ARRAY && n.count > 0 {
+            out.append(doc.child_at(val, name == "first" ? 0 : (n.count.to(uint) - 1)))
+        } else {
+            out.append(doc.make_null())
+        }
+        return
+    }
+
+    if name == "nth" && args.length == 1 {
+        let ns = Array[u32]{}; eval_expr(ctx, args[0], val, ns)
+        if ns.length > 0 && n.tag == J_ARRAY {
+            let idx = doc.node_as_f64(ns[0]).to(i64)
+            if idx >= 0 && idx < n.count.to(i64) : out.append(doc.child_at(val, idx.to(uint)))
+            else : out.append(doc.make_null())
+        }
+        return
+    }
+
+    if name == "limit" && args.length == 2 {
+        let ns = Array[u32]{}; eval_expr(ctx, args[0], val, ns)
+        let lim = ns.length > 0 ? doc.node_as_f64(ns[0]).to(i64) : 0
+        if lim <= 0 : return
+        let r = Array[u32]{}; eval_expr(ctx, args[1], val, r)
+        let i: uint = 0
+        while i < r.length && i.to(i64) < lim { out.append(r[i]); i++ }
+        return
+    }
+
+    if name == "range" {
+        if args.length == 1 {
+            let ns = Array[u32]{}; eval_expr(ctx, args[0], val, ns)
+            if ns.length > 0 {
+                let lim = doc.node_as_f64(ns[0]).to(i64)
+                let i: i64 = 0
+                while i < lim { out.append(doc.make_int(i)); i++ }
+            }
+            return
+        }
+        if args.length == 2 {
+            let a = Array[u32]{}; eval_expr(ctx, args[0], val, a)
+            let b = Array[u32]{}; eval_expr(ctx, args[1], val, b)
+            if a.length > 0 && b.length > 0 {
+                let s = doc.node_as_f64(a[0]).to(i64)
+                let e = doc.node_as_f64(b[0]).to(i64)
+                let i = s
+                while i < e { out.append(doc.make_int(i)); i++ }
+            }
+            return
+        }
+    }
+
+    if name == "to_entries" {
+        if n.tag == J_OBJECT {
+            let cnt = n.count.to(uint)
+            let res = Array[u32]{}
+            let k_key = doc.make_string("key")
+            let k_val = doc.make_string("value")
+            let i: uint = 0
+            while i < cnt {
+                res.append(doc.make_object(Array[u32]{ k_key, doc.obj_key_at(val, i), k_val, doc.obj_val_at(val, i) }))
+                i++
+            }
+            out.append(doc.make_array(res))
+            return
+        }
+        if n.tag == J_ARRAY {
+            let cnt = n.count.to(uint)
+            let res = Array[u32]{}
+            let k_key = doc.make_string("key")
+            let k_val = doc.make_string("value")
+            let i: uint = 0
+            while i < cnt {
+                res.append(doc.make_object(Array[u32]{ k_key, doc.make_int(i.to(i64)), k_val, doc.child_at(val, i) }))
+                i++
+            }
+            out.append(doc.make_array(res))
+            return
+        }
+        ctx.fail("to_entries requires object or array")
+        return
+    }
+
+    if name == "from_entries" {
+        if n.tag != J_ARRAY { ctx.fail("from_entries requires an array"); return }
+        let pairs = Array[u32]{}
+        let cnt = n.count.to(uint)
+        let i: uint = 0
+        while i < cnt {
+            let el = doc.child_at(val, i)
+            let k = doc.obj_get_bytes(el, "key".data, 3)
+            if k == J_INVALID : k = doc.obj_get_bytes(el, "Key".data, 3)
+            if k == J_INVALID : k = doc.obj_get_bytes(el, "name".data, 4)
+            let v = doc.obj_get_bytes(el, "value".data, 5)
+            if v == J_INVALID : v = doc.obj_get_bytes(el, "Value".data, 5)
+            if v == J_INVALID : v = doc.make_null()
+            if k != J_INVALID { pairs.append(k); pairs.append(v) }
+            i++
+        }
+        out.append(doc.make_object(pairs))
+        return
+    }
+
+    if name == "with_entries" && args.length == 1 {
+        let te = Array[u32]{}
+        eval_builtin(ctx, "to_entries", Array[Expr]{}, val, te)
+        if ctx.err.bytes > 0 || te.length == 0 : return
+        let mapped = Array[u32]{}
+        eval_builtin(ctx, "map", args, te[0], mapped)
+        if ctx.err.bytes > 0 || mapped.length == 0 : return
+        eval_builtin(ctx, "from_entries", Array[Expr]{}, mapped[0], out)
+        return
+    }
+
+    if name == "del" && args.length == 1 {
+        if args[0].kind == ExprKind.field {
+            out.append(del_obj_field(doc, val, args[0].sval))
+            return
+        }
+        ctx.fail("del currently supports field paths like del(.foo)")
+        return
+    }
+
+    if name == "tostring" {
+        if n.tag == J_STR_RAW || n.tag == J_STR_OWNED { out.append(val); return }
+        let buf = ByteBuffer.new(32)
+        json_serialize(doc, val, buf, true, false, false, 0, false, 0)
+        out.append(doc.alloc_str_bytes(buf.data, buf.length))
+        return
+    }
+
+    if name == "tojson" {
+        let buf = ByteBuffer.new(64)
+        json_serialize(doc, val, buf, true, false, false, 0, false, 0)
+        out.append(doc.alloc_str_bytes(buf.data, buf.length))
+        return
+    }
+
+    if name == "fromjson" {
+        if n.tag != J_STR_RAW && n.tag != J_STR_OWNED { ctx.fail("fromjson requires a string"); return }
+        let sp, sl = doc.str_slice(val)
+        // Parse sub-JSON using a temporary sub-doc or re-point src carefully?
+        // Safer: copy into doc.str_pool? Even cleaner: parse via temporary JsonDoc? Wait: we need node IDs in `doc`!
+        let saved_src = doc.src
+        let saved_len = doc.src_len
+        doc.src = sp
+        doc.src_len = sl
+        let sub_id, _ = json_parse_next(doc, 0)
+        doc.src = saved_src
+        doc.src_len = saved_len
+        if sub_id == J_INVALID { ctx.fail("fromjson parse error: " + doc.err_msg); return }
+        out.append(sub_id)
+        return
+    }
+
+    if name == "tonumber" {
+        if n.tag == J_INT || n.tag == J_FLOAT { out.append(val); return }
+        if n.tag == J_STR_RAW || n.tag == J_STR_OWNED {
+            let s = doc.node_to_string(val).trim(" ")
+            let iv = s.to_int() ! {
+                let fv = sys_parse_f64(s.data)
+                out.append(doc.make_float(fv))
+                return
+            }
+            out.append(doc.make_int(iv.to(i64)))
+            return
+        }
+        ctx.fail("cannot convert " + type_name(doc, val) + " to number")
+        return
+    }
+
+    if name == "ascii_downcase" || name == "ascii_upcase" {
+        if n.tag != J_STR_RAW && n.tag != J_STR_OWNED { ctx.fail(name + " requires a string"); return }
+        let s = doc.node_to_string(val)
+        out.append(doc.make_string(name == "ascii_downcase" ? s.lower() : s.upper()))
+        return
+    }
+
+    if name == "startswith" || name == "endswith" || name == "ltrimstr" || name == "rtrimstr" || name == "split" {
+        if args.length != 1 { ctx.fail(name + " expects 1 argument"); return }
+        let ps = Array[u32]{}; eval_expr(ctx, args[0], val, ps)
+        if ps.length == 0 : return
+        let s = doc.node_to_string(val)
+        let arg = doc.node_to_string(ps[0])
+        if name == "startswith" { out.append(doc.make_bool(s.starts_with(arg))); return }
+        if name == "endswith" { out.append(doc.make_bool(s.ends_with(arg))); return }
+        if name == "ltrimstr" {
+            out.append(doc.make_string(s.starts_with(arg) ? s.range(arg.bytes, s.bytes - arg.bytes) : s))
+            return
+        }
+        if name == "rtrimstr" {
+            out.append(doc.make_string(s.ends_with(arg) ? s.range(0, s.bytes - arg.bytes) : s))
+            return
+        }
+        let parts = s.split(arg)
+        let elems = Array[u32]{}
+        each parts as p : elems.append(doc.make_string(p))
+        out.append(doc.make_array(elems))
+        return
+    }
+
+    if name == "join" && args.length == 1 {
+        if n.tag != J_ARRAY { ctx.fail("join requires an array"); return }
+        let seps = Array[u32]{}; eval_expr(ctx, args[0], val, seps)
+        if seps.length == 0 : return
+        let sep_p, sep_l = doc.str_slice(seps[0])
+        let buf = ByteBuffer.new(128)
+        let cnt = n.count.to(uint)
+        let i: uint = 0
+        while i < cnt {
+            if i > 0 : write_raw(buf, sep_p, sep_l)
+            let el = doc.child_at(val, i)
+            let et = doc.node_ptr(el).tag
+            if et == J_STR_RAW || et == J_STR_OWNED {
+                let ep, elen = doc.str_slice(el)
+                write_raw(buf, ep, elen)
+            } else if et != J_NULL {
+                json_serialize(doc, el, buf, true, false, false, 0, false, 0)
+            }
+            i++
+        }
+        out.append(doc.alloc_str_bytes(buf.data, buf.length))
+        return
+    }
+
+    if name == "test" && args.length >= 1 {
+        let pats = Array[u32]{}; eval_expr(ctx, args[0], val, pats)
+        if pats.length == 0 : return
+        let flags = ""
+        if args.length >= 2 {
+            let fs_arr = Array[u32]{}; eval_expr(ctx, args[1], val, fs_arr)
+            if fs_arr.length > 0 : flags = doc.node_to_string(fs_arr[0])
+        }
+        let sp, sl = doc.str_slice(val)
+        let pat = doc.node_to_string(pats[0])
+        let rx = regex.Regex.new(pat, flags) ! { ctx.fail("invalid regex in test(): " + pat); return }
+        let view: local &[u8] = [u8]{ owner: null, data: sp.@cast(*[u8]), length: sl }
+        let m = rx.is_match(view)
+        out.append(doc.make_bool(m))
+        return
+    }
+
+    if name == "floor" || name == "ceil" || name == "round" || name == "fabs" {
+        if n.tag == J_INT {
+            let v = n.val.@cast(i64)
+            out.append(name == "fabs" && v < 0 ? doc.make_int(-v) : val)
+            return
+        }
+        if n.tag == J_FLOAT {
+            let f = doc.node_as_f64(val)
+            if name == "fabs" { out.append(doc.make_float(f < 0.0 ? -f : f)); return }
+            let iv = f.to(i64)
+            if name == "floor" {
+                if f < iv.to(f64) : iv--
+                out.append(doc.make_int(iv))
+                return
+            }
+            if name == "ceil" {
+                if f > iv.to(f64) : iv++
+                out.append(doc.make_int(iv))
+                return
+            }
+            // round
+            let r = f >= 0.0 ? (f + 0.5).to(i64) : (f - 0.5).to(i64)
+            out.append(doc.make_int(r))
+            return
+        }
+        ctx.fail(name + " requires a number")
+        return
+    }
+
+    if name == "error" {
+        if args.length == 1 {
+            let ms = Array[u32]{}; eval_expr(ctx, args[0], val, ms)
+            if ms.length > 0 : ctx.fail(doc.node_to_string(ms[0]))
+            else : ctx.fail("error")
+        } else {
+            ctx.fail("error")
+        }
+        return
+    }
+
+    ctx.fail("unknown function: " + name)
+}
+
++ fn eval_expr(ctx: EvalCtx, e: Expr, val: u32, out: Array[u32]) {
+    if ctx.err.bytes > 0 : return
+    let doc = ctx.doc
+    let k = e.kind
+
+    if k == ExprKind.ident {
+        out.append(val)
+        return
+    }
+    if k == ExprKind.recurse_op {
+        eval_recurse(doc, val, out)
+        return
+    }
+    if k == ExprKind.null_lit { out.append(doc.make_null()); return }
+    if k == ExprKind.bool_lit { out.append(doc.make_bool(e.bval)); return }
+    if k == ExprKind.int_lit { out.append(doc.make_int(e.ival)); return }
+    if k == ExprKind.float_lit { out.append(doc.make_float(e.fval)); return }
+    if k == ExprKind.str_lit { out.append(doc.make_string(e.sval)); return }
+
+    if k == ExprKind.str_interp {
+        let buf = ByteBuffer.new(64)
+        each e.args as part {
+            if part.kind == ExprKind.str_lit {
+                buf.write_string(part.sval)
+            } else {
+                let r = Array[u32]{}
+                eval_expr(ctx, part, val, r)
+                if ctx.err.bytes > 0 : return
+                if r.length > 0 {
+                    let pt = doc.node_ptr(r[0]).tag
+                    if pt == J_STR_RAW || pt == J_STR_OWNED {
+                        let sp, sl = doc.str_slice(r[0])
+                        write_raw(buf, sp, sl)
+                    } else {
+                        json_serialize(doc, r[0], buf, true, false, false, 0, false, 0)
+                    }
+                }
+            }
+        }
+        out.append(doc.alloc_str_bytes(buf.data, buf.length))
+        return
+    }
+
+    if k == ExprKind.var_ref {
+        let v = ctx.lookup_var(e.sval)
+        if v == J_INVALID { ctx.fail("undefined variable: $" + e.sval); return }
+        out.append(v)
+        return
+    }
+
+    if k == ExprKind.bind_var {
+        let l = e.left
+        let r = e.right
+        if !isset(l) || !isset(r) : return
+        let vals = Array[u32]{}
+        eval_expr(ctx, l, val, vals)
+        if ctx.err.bytes > 0 : return
+        each vals as bv {
+            ctx.push_var(e.sval, bv)
+            eval_expr(ctx, r, val, out)
+            ctx.pop_var()
+            if ctx.err.bytes > 0 : return
+        }
+        return
+    }
+
+    if k == ExprKind.field {
+        let n = doc.node_ptr(val)
+        if n.tag == J_OBJECT {
+            let v = doc.obj_get_bytes(val, e.sval.data, e.sval.bytes)
+            out.append(v != J_INVALID ? v : doc.make_null())
+            return
+        }
+        if n.tag == J_NULL {
+            out.append(doc.make_null())
+            return
+        }
+        if !e.optional : ctx.fail("Cannot index " + type_name(doc, val) + " with string \"" + e.sval + "\"")
+        return
+    }
+
+    if k == ExprKind.iterate {
+        let n = doc.node_ptr(val)
+        if n.tag == J_ARRAY {
+            let cnt = n.count.to(uint)
+            let base = n.val.to(uint)
+            let kids = doc.children
+            let i: uint = 0
+            while i < cnt { out.append(@ptrv(kids, u32, base + i)); i++ }
+            return
+        }
+        if n.tag == J_OBJECT {
+            let cnt = n.count.to(uint)
+            let base = n.val.to(uint)
+            let kids = doc.children
+            let i: uint = 0
+            while i < cnt { out.append(@ptrv(kids, u32, base + i * 2 + 1)); i++ }
+            return
+        }
+        if !e.optional : ctx.fail("Cannot iterate over " + type_name(doc, val))
+        return
+    }
+
+    if k == ExprKind.index {
+        let ie = e.left
+        if !isset(ie) : return
+        let idxs = Array[u32]{}
+        eval_expr(ctx, ie, val, idxs)
+        if ctx.err.bytes > 0 : return
+        let n = doc.node_ptr(val)
+        each idxs as idx_id {
+            let it = doc.node_ptr(idx_id).tag
+            if n.tag == J_ARRAY && (it == J_INT || it == J_FLOAT) {
+                let idx = doc.node_as_f64(idx_id).to(i64)
+                let cnt = n.count.to(i64)
+                if idx < 0 : idx += cnt
+                if idx >= 0 && idx < cnt : out.append(doc.child_at(val, idx.to(uint)))
+                else : out.append(doc.make_null())
+            } else if n.tag == J_OBJECT && (it == J_STR_RAW || it == J_STR_OWNED) {
+                let kp, kl = doc.str_slice(idx_id)
+                let v = doc.obj_get_bytes(val, kp, kl)
+                out.append(v != J_INVALID ? v : doc.make_null())
+            } else if n.tag == J_NULL {
+                out.append(doc.make_null())
+            } else if !e.optional {
+                ctx.fail("Cannot index " + type_name(doc, val) + " with " + type_name(doc, idx_id))
+                return
+            }
+        }
+        return
+    }
+
+    if k == ExprKind.slice {
+        let n = doc.node_ptr(val)
+        if n.tag != J_ARRAY && n.tag != J_STR_RAW && n.tag != J_STR_OWNED {
+            if n.tag == J_NULL { out.append(doc.make_null()); return }
+            if !e.optional : ctx.fail("Cannot slice " + type_name(doc, val))
+            return
+        }
+        let total: i64 = n.count.to(i64)
+        let s: i64 = 0
+        let en: i64 = total
+        let le = e.left
+        let re = e.right
+        if isset(le) {
+            let sr = Array[u32]{}; eval_expr(ctx, le, val, sr)
+            if sr.length > 0 && doc.node_ptr(sr[0]).tag != J_NULL : s = doc.node_as_f64(sr[0]).to(i64)
+        }
+        if isset(re) {
+            let er = Array[u32]{}; eval_expr(ctx, re, val, er)
+            if er.length > 0 && doc.node_ptr(er[0]).tag != J_NULL : en = doc.node_as_f64(er[0]).to(i64)
+        }
+        if s < 0 : s += total
+        if en < 0 : en += total
+        if s < 0 : s = 0
+        if en > total : en = total
+        if en < s : en = s
+        if n.tag == J_ARRAY {
+            let elems = Array[u32]{}
+            let i = s
+            while i < en { elems.append(doc.child_at(val, i.to(uint))); i++ }
+            out.append(doc.make_array(elems))
+        } else {
+            let sp, _ = doc.str_slice(val)
+            out.append(doc.alloc_str_bytes(sp.@offset(s.to(uint)), (en - s).to(uint)))
+        }
+        return
+    }
+
+    if k == ExprKind.pipe {
+        let l = e.left
+        let r = e.right
+        if !isset(l) || !isset(r) : return
+        // Fast path: `.[] | .field` or `.[] | select(...)` avoids giant intermediate arrays when l is iterate!
+        if l.kind == ExprKind.iterate {
+            let n = doc.node_ptr(val)
+            if n.tag == J_ARRAY {
+                let cnt = n.count.to(uint)
+                let base = n.val.to(uint)
+                let kids = doc.children
+                let i: uint = 0
+                while i < cnt {
+                    eval_expr(ctx, r, @ptrv(kids, u32, base + i), out)
+                    if ctx.err.bytes > 0 : return
+                    i++
+                }
+                return
+            }
+            if n.tag == J_OBJECT {
+                let cnt = n.count.to(uint)
+                let base = n.val.to(uint)
+                let kids = doc.children
+                let i: uint = 0
+                while i < cnt {
+                    eval_expr(ctx, r, @ptrv(kids, u32, base + i * 2 + 1), out)
+                    if ctx.err.bytes > 0 : return
+                    i++
+                }
+                return
+            }
+            if !l.optional : ctx.fail("Cannot iterate over " + type_name(doc, val))
+            return
+        }
+        // Zero-alloc pipe fast paths: `select(cond) | r` and `scalar_expr | r`
+        if l.kind == ExprKind.call && l.sval == "select" && l.args.length == 1 {
+            let fast, truthy = eval_bool_fast(ctx, l.args[0], val)
+            if fast {
+                if truthy : eval_expr(ctx, r, val, out)
+                return
+            }
+        }
+        let ok_l, lv = eval_one_fast(ctx, l, val)
+        if ok_l {
+            eval_expr(ctx, r, lv, out)
+            return
+        }
+        let mid = Array[u32]{}
+        eval_expr(ctx, l, val, mid)
+        if ctx.err.bytes > 0 : return
+        each mid as m {
+            eval_expr(ctx, r, m, out)
+            if ctx.err.bytes > 0 : return
+        }
+        return
+    }
+
+    if k == ExprKind.comma {
+        let l = e.left
+        let r = e.right
+        if isset(l) : eval_expr(ctx, l, val, out)
+        if ctx.err.bytes > 0 : return
+        if isset(r) : eval_expr(ctx, r, val, out)
+        return
+    }
+
+    if k == ExprKind.array_lit {
+        let l = e.left
+        if !isset(l) {
+            out.append(doc.make_array(Array[u32]{}))
+            return
+        }
+        let elems = Array[u32]{}
+        eval_expr(ctx, l, val, elems)
+        if ctx.err.bytes > 0 : return
+        out.append(doc.make_array(elems))
+        return
+    }
+
+    if k == ExprKind.obj_lit {
+        let pairs = Array[u32]{}
+        each e.obj_fields as f {
+            let kid: u32 = J_INVALID
+            let ke = f.key_expr
+            if isset(ke) {
+                let kr = Array[u32]{}; eval_expr(ctx, ke, val, kr)
+                if ctx.err.bytes > 0 : return
+                if kr.length == 0 : return
+                kid = kr[0]
+            } else {
+                kid = doc.make_string(f.key_name)
+            }
+            let ok_v, vv = eval_one_fast(ctx, f.val_expr, val)
+            if ok_v {
+                pairs.append(kid)
+                pairs.append(vv)
+            } else {
+                let vr = Array[u32]{}; eval_expr(ctx, f.val_expr, val, vr)
+                if ctx.err.bytes > 0 : return
+                if vr.length == 0 : return
+                pairs.append(kid)
+                pairs.append(vr[0])
+            }
+        }
+        out.append(doc.make_object(pairs))
+        return
+    }
+
+    if k == ExprKind.unary_neg {
+        let l = e.left
+        if !isset(l) : return
+        let rs = Array[u32]{}; eval_expr(ctx, l, val, rs)
+        each rs as r {
+            let nr = doc.node_ptr(r)
+            if nr.tag == J_INT : out.append(doc.make_int(-(nr.val.@cast(i64))))
+            else if nr.tag == J_FLOAT : out.append(doc.make_float(-doc.node_as_f64(r)))
+            else : ctx.fail(type_name(doc, r) + " cannot be negated")
+        }
+        return
+    }
+
+    if k == ExprKind.bin_op {
+        let l = e.left
+        let r = e.right
+        if !isset(l) || !isset(r) : return
+
+        if e.bin_op == BinOp.alt {
+            let ls = Array[u32]{}; eval_expr(ctx, l, val, ls)
+            if ctx.err.bytes > 0 : return
+            let emitted = false
+            each ls as lv {
+                if doc.is_truthy(lv) { out.append(lv); emitted = true }
+            }
+            if !emitted : eval_expr(ctx, r, val, out)
+            return
+        }
+
+        let ls = Array[u32]{}; eval_expr(ctx, l, val, ls)
+        if ctx.err.bytes > 0 : return
+
+        if e.bin_op == BinOp.land {
+            each ls as lv {
+                if !doc.is_truthy(lv) {
+                    out.append(doc.make_bool(false))
+                } else {
+                    let rs = Array[u32]{}; eval_expr(ctx, r, val, rs)
+                    each rs as rv : out.append(doc.make_bool(doc.is_truthy(rv)))
+                }
+            }
+            return
+        }
+        if e.bin_op == BinOp.lor {
+            each ls as lv {
+                if doc.is_truthy(lv) {
+                    out.append(doc.make_bool(true))
+                } else {
+                    let rs = Array[u32]{}; eval_expr(ctx, r, val, rs)
+                    each rs as rv : out.append(doc.make_bool(doc.is_truthy(rv)))
+                }
+            }
+            return
+        }
+
+        let rs = Array[u32]{}; eval_expr(ctx, r, val, rs)
+        if ctx.err.bytes > 0 : return
+
+        each ls as lv {
+            each rs as rv {
+                let op = e.bin_op
+                if op == BinOp.add { let v = eval_add_vals(ctx, lv, rv); if ctx.err.bytes == 0 : out.append(v) }
+                else if op == BinOp.sub { let v = eval_sub_vals(ctx, lv, rv); if ctx.err.bytes == 0 : out.append(v) }
+                else if op == BinOp.mul { let v = eval_mul_vals(ctx, lv, rv); if ctx.err.bytes == 0 : out.append(v) }
+                else if op == BinOp.div { let v = eval_div_vals(ctx, lv, rv); if ctx.err.bytes == 0 : out.append(v) }
+                else if op == BinOp.mod { let v = eval_mod_vals(ctx, lv, rv); if ctx.err.bytes == 0 : out.append(v) }
+                else {
+                    let c = json_compare(doc, lv, rv)
+                    let ok = false
+                    if op == BinOp.eq : ok = c == 0
+                    else if op == BinOp.ne : ok = c != 0
+                    else if op == BinOp.lt : ok = c < 0
+                    else if op == BinOp.le : ok = c <= 0
+                    else if op == BinOp.gt : ok = c > 0
+                    else if op == BinOp.ge : ok = c >= 0
+                    out.append(doc.make_bool(ok))
+                }
+                if ctx.err.bytes > 0 : return
+            }
+        }
+        return
+    }
+
+    if k == ExprKind.if_expr {
+        let c = e.left
+        let t = e.right
+        let f = e.third
+        if !isset(c) || !isset(t) || !isset(f) : return
+        let cs = Array[u32]{}; eval_expr(ctx, c, val, cs)
+        if ctx.err.bytes > 0 : return
+        each cs as cv {
+            eval_expr(ctx, doc.is_truthy(cv) ? t : f, val, out)
+            if ctx.err.bytes > 0 : return
+        }
+        return
+    }
+
+    if k == ExprKind.try_expr {
+        let body = e.left
+        if !isset(body) : return
+        let tmp = Array[u32]{}
+        eval_expr(ctx, body, val, tmp)
+        if ctx.err.bytes > 0 {
+            let emsg = ctx.err
+            ctx.err = ""
+            let handler = e.right
+            if isset(handler) {
+                eval_expr(ctx, handler, doc.make_string(emsg), out)
+            }
+            return
+        }
+        each tmp as x : out.append(x)
+        return
+    }
+
+    if k == ExprKind.update_op {
+        let l = e.left
+        let r = e.right
+        if !isset(l) || !isset(r) : return
+        let nv = apply_update(ctx, l, val, e.upd_kind, r)
+        if ctx.err.bytes == 0 : out.append(nv)
+        return
+    }
+
+    if k == ExprKind.call {
+        eval_builtin(ctx, e.sval, e.args, val, out)
+        return
+    }
+}
