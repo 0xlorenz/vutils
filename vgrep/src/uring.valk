@@ -1,4 +1,4 @@
-#if OS == "linux"
+#if OS == "linux" && URING
 @unsafe
 #end
 
@@ -10,12 +10,12 @@ use valk.mem
 // Linux io_uring batched small-file openat + read + close with direct files!
 //
 // For every batch of up to 16 regular files in a directory:
-//   - Submits 16 linked chains: OPENAT(direct slot) -> READ(fixed slot) -> CLOSE(direct slot)
-//   - Executes all 48 operations in ONE SINGLE `io_uring_enter` syscall!
+//   - Submits unlinked phases: OPENAT(direct slot) -> READ(fixed slot) -> CLOSE(direct slot)
 //   - Uses a per-worker registered sparse direct file table (Linux 5.19+),
-//     avoiding ALL contention on the process-wide `files_struct->file_lock`!
-//   - Automatically falls back cleanly to synchronous openat/read/close if
-//     io_uring or direct files are unavailable (sandbox, container, older kernel).
+//     avoiding contention on the process-wide `files_struct->file_lock`!
+//   - Exposes a safe slice-based `read_batch` boundary so `walk.valk` stays 100% safe.
+//   - Automatically falls back cleanly to synchronous reads if io_uring or direct
+//     files are unavailable (sandbox, container, older kernel, non-Linux OS).
 // ============================================================================
 
 value URING_BATCH (16)
@@ -24,6 +24,7 @@ value URING_MIN_BATCH (4)         // Only batch when >= 4 files in dir/batch
 
 #if OS == "linux" && URING
 
+value URING_O_NOCTTY (0c400)
 value SYS_IO_URING_REGISTER (427)
 value IORING_REGISTER_FILES2 (13)
 value IORING_RSRC_REGISTER_SPARSE (1)
@@ -38,12 +39,14 @@ value OP_CLOSE (19)
 value OP_READ (22)
 
 value SQE_FIXED_FILE (1)
-value SQE_IO_LINK (4)
 
 value MAP_PRIVATE (2)
 value MAP_ANONYMOUS (0x20)
 value PROT_RW (3)
 
+extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
+extern fn close(fd: i32) i32;
+extern fn syscall(number: int, ...) int;
 extern fn mmap(address: ?ptr, length: uint, prot: i32, flags: i32, fd: i32, offset: int) ptr;
 extern fn munmap(address: ptr, length: uint) i32;
 extern fn io_uring_queue_init(entries: u32, ring: *ext.io_uring, flags: u32) i32;
@@ -86,7 +89,6 @@ class UringBatcher {
         }
 
         // Register sparse direct file table of 32 slots (Linux 5.19+)
-        // struct io_uring_rsrc_register { u32 nr, flags; u64 resv2, data, tags }
         let reg: [u64 x 4] = .{ 0... }
         reg[0] = (32).to(u64) | (IORING_RSRC_REGISTER_SPARSE.to(u64) << 32)
         let reg_res = syscall(SYS_IO_URING_REGISTER, r.ring_fd.to(int), IORING_REGISTER_FILES2, @ref(reg).@cast(int), 32)
@@ -129,24 +131,100 @@ class UringBatcher {
         this.ready = false
     }
 
-    + fn slot_buf(slot: uint) ptr $inline {
-        let b = this.bufs
-        if !isset(b) : return (0).@cast(ptr)
-        return b.@offset(slot * URING_SLOT_SIZE)
+    fn _on_free() {
+        this.close()
     }
 
-    // Submit a batch of `count` (1..=16) files under `dirfd` using UNLINKED
-    // phases (OPENAT batch -> READ batch -> CLOSE batch) so Linux executes
-    // cached READs 100% inline without linked-chain task_work/io-wq bounces!
-    + fn exec_batch(dirfd: i32, name_ptrs: *[ptr x 16], count: uint, open_res: *[i32 x 16], read_res: *[i32 x 16]) bool {
+    // Safe-facing batched reader: opens `dir_path`, executes up to 16 files per io_uring round,
+    // and passes each slot's `(file_index, open_res, read_res, data_slice)` to `on_slot`.
+    + fn read_dir_batch(
+        dir_path: local &[u8],
+        names_buf: local &[u8],
+        offs: local &[u32],
+        lens: local &[u32],
+        count: uint,
+        on_slot: local fn(uint, i32, i32, local &[u8])(bool)
+    ) bool {
+        if count < URING_MIN_BATCH || !this.init_lazy() : return false
+        let dlen = dir_path.length
+        let dirfd: i32 = -1
+        if dlen < 512 {
+            let dbuf: [u8 x 512] = @undefined
+            mem.copy_bytes(dir_path.data.@cast(ptr), @ref(dbuf).@cast(ptr), dlen)
+            dbuf[dlen] = 0
+            dirfd = openat(ext.AT_FDCWD, @ref(dbuf).@cast(ptr), ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC)
+        } else {
+            let dbuf = mem.alloc(dlen + 1)
+            mem.copy_bytes(dir_path.data.@cast(ptr), dbuf, dlen)
+            @ptrv(dbuf, u8, dlen) = 0
+            dirfd = openat(ext.AT_FDCWD, dbuf, ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC)
+            mem.free(dbuf)
+        }
+        if dirfd < 0 : return false
+
+        let cnames = ByteBuffer.new(512)
+        let name_ptrs: [ptr x 16] = @undefined
+        let open_res: [i32 x 16] = @undefined
+        let read_res: [i32 x 16] = @undefined
+        let b = this.bufs
+        if !isset(b) {
+            close(dirfd)
+            return false
+        }
+
+        let fi: uint = 0
+        while fi < count {
+            let rem = count - fi
+            let bcount = rem < URING_BATCH ? rem : URING_BATCH
+            cnames.clear()
+            let c_offs: [uint x 16] = @undefined
+            let s: uint = 0
+            while s < bcount {
+                c_offs[s] = cnames.length
+                let off = offs[fi + s].to(uint)
+                let len = lens[fi + s].to(uint)
+                cnames.write(names_buf.view(off, len))
+                cnames.write_byte(0)
+                s++
+            }
+            let base = cnames.data.@cast(ptr)
+            s = 0
+            while s < bcount {
+                name_ptrs[s] = base.@offset(c_offs[s])
+                s++
+            }
+            if !this.exec_batch(dirfd, @ref(name_ptrs), bcount, @ref(open_res), @ref(read_res)) {
+                close(dirfd)
+                return false
+            }
+            s = 0
+            let stop = false
+            while s < bcount {
+                let ores = open_res[s]
+                let rres = read_res[s]
+                let got: uint = rres > 0 ? rres.to(uint) : 0
+                let view = mem.view[u8](b.@offset(s * URING_SLOT_SIZE), got)
+                if !on_slot(fi + s, ores, rres, view) {
+                    stop = true
+                    break
+                }
+                s++
+            }
+            if stop : break
+            fi += bcount
+        }
+
+        close(dirfd)
+        return true
+    }
+
+    fn exec_batch(dirfd: i32, name_ptrs: *[ptr x 16], count: uint, open_res: *[i32 x 16], read_res: *[i32 x 16]) bool {
         let r = this.ring
         let b = this.bufs
         if !isset(r) || !isset(b) : return false
 
-        // Direct descriptors live outside the process fd table; Linux rejects O_CLOEXEC with -EINVAL
-        let open_flags: u32 = (ext.O_RDONLY | O_NOCTTY).to(u32)
+        let open_flags: u32 = (ext.O_RDONLY | URING_O_NOCTTY).to(u32)
 
-        // Phase 1: submit all OPENATs in 1 io_uring_enter (unlinked!)
         let slot: uint = 0
         while slot < count {
             @ptrv(open_res, i32, slot) = -1
@@ -166,7 +244,6 @@ class UringBatcher {
         }
         if !this.reap_into(r, count.to(u32), open_res) : return false
 
-        // Phase 2: submit READs for every opened slot in 1 io_uring_enter (executes inline on page cache!)
         let opened: u32 = 0
         slot = 0
         while slot < count {
@@ -188,7 +265,6 @@ class UringBatcher {
         if opened > 0 {
             if !this.reap_into(r, opened, read_res) : return false
 
-            // Phase 3: batch-close all opened direct slots in 1 io_uring_enter
             let dummy: [i32 x 16] = @undefined
             slot = 0
             while slot < count {
@@ -243,9 +319,18 @@ class UringBatcher {
     + ready: bool (false)
     + failed: bool (true)
 
-    + fn init_lazy() bool { return false }
     + fn close() {}
-    + fn slot_buf(slot: uint) ptr { return (0).@cast(ptr) }
+
+    + fn read_dir_batch(
+        dir_path: local &[u8],
+        names_buf: local &[u8],
+        offs: local &[u32],
+        lens: local &[u32],
+        count: uint,
+        on_slot: local fn(uint, i32, i32, local &[u8])(bool)
+    ) bool {
+        return false
+    }
 }
 
 #end

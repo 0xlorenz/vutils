@@ -90,7 +90,7 @@ class IgnoreRule {
 }
 
 class IgnoreNode {
-    + parent: ?IgnoreNode (null)
+    + parent: ?imut IgnoreNode (null)
     + base_rel_len: uint (0)
     + has_rules: bool (false)
     + next_order: u32 (0)
@@ -109,7 +109,7 @@ class IgnoreNode {
         return IgnoreNode {}
     }
 
-    + static fn child(parent: IgnoreNode, base_rel_len: uint) IgnoreNode {
+    + static fn child(parent: imut IgnoreNode, base_rel_len: uint) IgnoreNode {
         return IgnoreNode { parent: parent, base_rel_len: base_rel_len }
     }
 
@@ -284,7 +284,7 @@ class IgnoreNode {
         let has_ext = ext_start < leaf_len && ext_start > 0
         let ext = has_ext ? leaf.view(ext_start, leaf_len - ext_start) : leaf.view(0, 0)
 
-        let cur: ?IgnoreNode = this
+        let cur: ?imut IgnoreNode = this
         while isset(cur) {
             let node = cur
             cur = node.parent

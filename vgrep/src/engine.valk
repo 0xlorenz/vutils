@@ -36,13 +36,13 @@ class SearchEngine {
     + crlf: bool (false)
 
     // Single literal fast path
-    + lit: ?LiteralNeedle (null)
+    + lit: ?imut LiteralNeedle (null)
 
     // Multi-literal fast path (up to N literals)
-    + alts: Array[LiteralNeedle] (.{})
+    + alts: imut Array[LiteralNeedle] (.{})
     + alt_min_len: uint (0)
-    + alt_common_pref: ?LiteralNeedle (null)
-    + alt_common_suf: ?LiteralNeedle (null)
+    + alt_common_pref: ?imut LiteralNeedle (null)
+    + alt_common_suf: ?imut LiteralNeedle (null)
     + alt_first_count: uint (0)
     + alt_first0: u8 (0)
     + alt_first1: u8 (0)
@@ -63,7 +63,7 @@ class SearchEngine {
     // Regex path
     + regex_pattern: String ("")
     + regex_flags: String ("")
-    + regex_prefilter: ?LiteralNeedle (null)
+    + regex_prefilter: ?imut LiteralNeedle (null)
     + regex_prev_guard: bool (false)
     + regex_prev_lo: u8 (0)
     + regex_prev_hi: u8 (0)
@@ -76,7 +76,7 @@ class SearchEngine {
     + regex_range_lo: u8 (0)
     + regex_range_hi: u8 (0)
     + base_regex: ?regex.Regex (null)
-    + shared_regex: ?regex.Regex (null)
+    + shared_regex: ?imut regex.Regex (null)
 
     + static fn build(opts: imut CliOptions) (SearchEngine, ?String) {
         let eng = SearchEngine {
@@ -159,7 +159,7 @@ class SearchEngine {
         }
         eng.regex_pattern = combined
         eng.regex_flags = flags
-        eng.base_regex = re
+        eng.shared_regex = re
 
         // Try extracting a literal prefilter (including rare 1-byte literals like `_` or `:`,
         // with optional neighbor-byte range guards like `[0-9]` before `_` and `[a-z]` after `_`)
@@ -371,51 +371,51 @@ class SearchEngine {
 
     // Create a lightweight thread-local shell for a worker thread (clones Regex DFA lazily
     // ONLY if this worker actually encounters a line that passes SIMD prefiltering!)
-    + fn clone_for_worker() SearchEngine {
+    + static fn for_worker(src: imut SearchEngine) SearchEngine {
         return SearchEngine {
-            kind: this.kind
-            ignore_case: this.ignore_case
-            word_regexp: this.word_regexp
-            line_regexp: this.line_regexp
-            invert_match: this.invert_match
-            crlf: this.crlf
-            lit: this.lit
-            alts: this.alts
-            alt_min_len: this.alt_min_len
-            alt_common_pref: this.alt_common_pref
-            alt_common_suf: this.alt_common_suf
-            alt_first_count: this.alt_first_count
-            alt_first0: this.alt_first0
-            alt_first1: this.alt_first1
-            alt_first2: this.alt_first2
-            alt_has_teddy: this.alt_has_teddy
-            alt_has_teddy2: this.alt_has_teddy2
-            alt_has_teddy3: this.alt_has_teddy3
-            alt_teddy_off: this.alt_teddy_off
-            teddy_lo: this.teddy_lo
-            teddy_hi: this.teddy_hi
-            teddy2_lo: this.teddy2_lo
-            teddy2_hi: this.teddy2_hi
-            teddy3_lo: this.teddy3_lo
-            teddy3_hi: this.teddy3_hi
-            has_avx2: this.has_avx2
-            has_avx512bw: this.has_avx512bw
-            regex_pattern: this.regex_pattern
-            regex_flags: this.regex_flags
-            regex_prefilter: this.regex_prefilter
-            regex_prev_guard: this.regex_prev_guard
-            regex_prev_lo: this.regex_prev_lo
-            regex_prev_hi: this.regex_prev_hi
-            regex_prev_count: this.regex_prev_count
-            regex_next_guard: this.regex_next_guard
-            regex_next_lo: this.regex_next_lo
-            regex_next_hi: this.regex_next_hi
-            regex_next_count: this.regex_next_count
-            regex_range_active: this.regex_range_active
-            regex_range_lo: this.regex_range_lo
-            regex_range_hi: this.regex_range_hi
+            kind: src.kind
+            ignore_case: src.ignore_case
+            word_regexp: src.word_regexp
+            line_regexp: src.line_regexp
+            invert_match: src.invert_match
+            crlf: src.crlf
+            lit: src.lit
+            alts: src.alts
+            alt_min_len: src.alt_min_len
+            alt_common_pref: src.alt_common_pref
+            alt_common_suf: src.alt_common_suf
+            alt_first_count: src.alt_first_count
+            alt_first0: src.alt_first0
+            alt_first1: src.alt_first1
+            alt_first2: src.alt_first2
+            alt_has_teddy: src.alt_has_teddy
+            alt_has_teddy2: src.alt_has_teddy2
+            alt_has_teddy3: src.alt_has_teddy3
+            alt_teddy_off: src.alt_teddy_off
+            teddy_lo: src.teddy_lo
+            teddy_hi: src.teddy_hi
+            teddy2_lo: src.teddy2_lo
+            teddy2_hi: src.teddy2_hi
+            teddy3_lo: src.teddy3_lo
+            teddy3_hi: src.teddy3_hi
+            has_avx2: src.has_avx2
+            has_avx512bw: src.has_avx512bw
+            regex_pattern: src.regex_pattern
+            regex_flags: src.regex_flags
+            regex_prefilter: src.regex_prefilter
+            regex_prev_guard: src.regex_prev_guard
+            regex_prev_lo: src.regex_prev_lo
+            regex_prev_hi: src.regex_prev_hi
+            regex_prev_count: src.regex_prev_count
+            regex_next_guard: src.regex_next_guard
+            regex_next_lo: src.regex_next_lo
+            regex_next_hi: src.regex_next_hi
+            regex_next_count: src.regex_next_count
+            regex_range_active: src.regex_range_active
+            regex_range_lo: src.regex_range_lo
+            regex_range_hi: src.regex_range_hi
             base_regex: null
-            shared_regex: isset(this.base_regex) ? this.base_regex : this.shared_regex
+            shared_regex: src.shared_regex
         }
     }
 
@@ -882,7 +882,7 @@ fn word_ok(data: local &[u8], line_start: uint, line_end: uint, mstart: uint, me
 // Core match primitive: find next candidate hit in data[from..to]
 // Returns (match_start, match_end). If no match, match_start == to.
 // ============================================================================
-fn find_needle_in(nd: LiteralNeedle, ignore_case: bool, data: local &[u8], from: uint, to: uint) uint $inline {
+fn find_needle_in(nd: imut LiteralNeedle, ignore_case: bool, data: local &[u8], from: uint, to: uint) uint $inline {
     if ignore_case {
         return simd_find_literal_fold(data, from, to, nd.lo, nd.off1, nd.b1, nd.m1, nd.off2, nd.b2, nd.m2)
     }
@@ -1091,7 +1091,7 @@ fn line_has_match(eng: SearchEngine, data: local &[u8], ls: uint, le: uint) bool
 // backtracking for -c, -l, -q!)
 // ============================================================================
 
-fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: local &[u8], pos: uint, len: uint) uint $inline {
+fn find_prefilter_candidate(eng: SearchEngine, pref: imut LiteralNeedle, data: local &[u8], pos: uint, len: uint) uint $inline {
     let cur = pos
     let has_prev = eng.regex_prev_guard
     let has_next = eng.regex_next_guard

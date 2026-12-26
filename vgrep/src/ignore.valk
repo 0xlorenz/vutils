@@ -112,7 +112,7 @@ fn bloom256_masks(h: u64) (u64, u64, u64, u64) $inline {
 }
 
 class IgnoreNode {
-    + parent: ?IgnoreNode (null)
+    + parent: ?imut IgnoreNode (null)
     + base_rel_len: uint (0) // byte length of directory's rel path prefix (0 for root)
     + exact_rules: Array[IgnoreRule] (.{})
     + ext_rules: Array[IgnoreRule] (.{})
@@ -133,33 +133,11 @@ class IgnoreNode {
         return IgnoreNode {}
     }
 
-    + static fn child(parent: IgnoreNode, base_rel_len: uint) IgnoreNode {
+    + static fn child(parent: imut IgnoreNode, base_rel_len: uint) IgnoreNode {
         return IgnoreNode {
             parent: parent
             base_rel_len: base_rel_len
             chain_has_general: parent.chain_has_general
-        }
-    }
-
-    + fn clone_chain() IgnoreNode {
-        let p = this.parent
-        return IgnoreNode {
-            parent: isset(p) ? p.clone_chain() : null
-            base_rel_len: this.base_rel_len
-            exact_rules: this.exact_rules.copy()
-            ext_rules: this.ext_rules.copy()
-            path_leaf_rules: this.path_leaf_rules.copy()
-            root_rules: this.root_rules.copy()
-            general_dir_rules: this.general_dir_rules.copy()
-            general_rules: this.general_rules.copy()
-            rule_count: this.rule_count
-            exact_bloom: this.exact_bloom
-            ext_bloom: this.ext_bloom
-            path_leaf_bloom: this.path_leaf_bloom
-            has_general: this.has_general
-            chain_has_general: this.chain_has_general
-            has_negated: this.has_negated
-            has_rules: this.has_rules
         }
     }
 
@@ -437,7 +415,7 @@ class IgnoreNode {
         let best_verdict: u8 = 0
         let depth_rank: uint = 10000
 
-        let cur: ?IgnoreNode = this
+        let cur: ?imut IgnoreNode = this
         while isset(cur) {
             if cur.has_rules {
                 // 1. Exact leaf bucket (guarded by 256-bit Bloom filter!)
@@ -629,7 +607,7 @@ class IgnoreNode {
     }
 }
 
-fn match_leaf_general_rule(r: IgnoreRule, leaf: local &[u8]) bool $inline {
+fn match_leaf_general_rule(r: imut IgnoreRule, leaf: local &[u8]) bool $inline {
     let leaf_len = leaf.length
     let k = r.kind
     if k == RuleKind.suffix_leaf {

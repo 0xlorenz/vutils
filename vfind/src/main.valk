@@ -34,14 +34,15 @@ fn main(args: Array[String]) i32 {
         }
     }
 
-    let matcher, merr = FindMatcher.build(opts)
+    let raw_matcher, merr = FindMatcher.build(opts)
     if isset(merr) {
         let msg = merr + "\n"
         io.write_all(io.stderr(), msg) _
         return 1
     }
+    let shared_matcher: imut FindMatcher = raw_matcher
 
-    let w = FindWorker.new(opts, matcher, null)
+    let w = FindWorker.new(opts, FindMatcher.for_worker(shared_matcher), null)
     let single_fast = opts.paths.length == 1 && opts.exec_mode == 0
 
     each opts.paths as p {
@@ -58,11 +59,7 @@ fn main(args: Array[String]) i32 {
             w.had_error = true
             continue
         }
-        #if OS == "linux"
-        walk_find_root(p, opts, matcher, w, single_fast)
-        #else
-        walk_find_root(p, opts, matcher, w, false)
-        #end
+        walk_find_root(p, opts, shared_matcher, w, single_fast)
     }
 
     w.flush_out(true)
@@ -75,7 +72,6 @@ fn main(args: Array[String]) i32 {
     #if OS == "linux"
     core.exit_fast(code)
     #else
-    w.free_buffers()
     return code
     #end
 }

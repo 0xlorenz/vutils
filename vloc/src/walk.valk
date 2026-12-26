@@ -1,5 +1,3 @@
-@unsafe
-
 use valk.core
 use valk.fs
 use valk.io
@@ -36,127 +34,68 @@ class FileRecord {
     + bytes: uint
 }
 
-struct RawFileChunk {
-    + data: ptr
-    + len: uint
-}
-
 class LocResults {
-    + totals: ptr
-    + chunks: ptr
-    + chunks_len: uint (0)
-    + chunks_cap: uint (0)
+    + totals: Array[LangTotals]
     + files: Array[FileRecord] (.{})
     + had_error: bool (false)
 
     + static fn new() LocResults {
-        let sz = MAX_LANGS * size_of(LangTotals)
-        let p = mem.calloc(sz)
-        return LocResults { totals: p, chunks: null.@cast(ptr) }
-    }
-
-    + fn add_raw_file_chunk(data: ptr, len: uint) {
-        if len == 0 : return
-        if this.chunks_len == this.chunks_cap {
-            let ncap = this.chunks_cap == 0 ? 16 : (this.chunks_cap * 2)
-            let nsz = ncap * size_of(RawFileChunk)
-            if this.chunks_cap == 0 {
-                this.chunks = mem.alloc(nsz)
-            } else {
-                this.chunks = mem.resize(this.chunks, this.chunks_cap * size_of(RawFileChunk), nsz)
-            }
-            this.chunks_cap = ncap
-        }
-        let slot = this.chunks.@offset(this.chunks_len * size_of(RawFileChunk)).@cast(*RawFileChunk)
-        slot.data = data
-        slot.len = len
-        this.chunks_len++
-    }
-
-    + fn materialize_files() {
-        let ci: uint = 0
-        while ci < this.chunks_len {
-            let slot = this.chunks.@offset(ci * size_of(RawFileChunk)).@cast(*RawFileChunk)
-            let p = slot.data
-            let end = slot.len
-            let off: uint = 0
-            while off < end {
-                let lid = @ptrv(p.@offset(off), u32, 0).to(uint)
-                let plen = @ptrv(p.@offset(off + 4), u32, 0).to(uint)
-                let bl = @ptrv(p.@offset(off + 8), uint, 0)
-                let cm = @ptrv(p.@offset(off + 16), uint, 0)
-                let cd = @ptrv(p.@offset(off + 24), uint, 0)
-                let by = @ptrv(p.@offset(off + 32), uint, 0)
-                let path = String.copy_from_ptr(p.@offset(off + 40), plen)
-                this.files.append(FileRecord {
-                    lang_id: lid
-                    path: path
-                    blanks: bl
-                    comments: cm
-                    code: cd
-                    bytes: by
-                })
-                off += 40 + plen
-            }
-            mem.free(p)
-            ci++
-        }
-        if this.chunks_cap > 0 {
-            mem.free(this.chunks)
-            this.chunks = null.@cast(ptr)
-            this.chunks_len = 0
-            this.chunks_cap = 0
+        return LocResults {
+            totals: Array[LangTotals].fill(LangTotals {}, MAX_LANGS)
         }
     }
 
-    + fn merge_totals(src: ptr) {
+    + fn merge_totals(src: local &[LangTotals]) {
         let i: uint = 0
-        while i < MAX_LANGS {
-            let off = i * size_of(LangTotals)
-            let s = src.@offset(off).@cast(*LangTotals)
+        while i < MAX_LANGS && i < src.length {
+            let s = &src[i]
             if s.files > 0 {
-                let d = this.totals.@offset(off).@cast(*LangTotals)
-                d.files += s.files
-                d.blanks += s.blanks
-                d.comments += s.comments
-                d.code += s.code
-                d.bytes += s.bytes
+                let d = this.totals[i]
+                this.totals.set(i, LangTotals {
+                    files: d.files + s.files
+                    blanks: d.blanks + s.blanks
+                    comments: d.comments + s.comments
+                    code: d.code + s.code
+                    bytes: d.bytes + s.bytes
+                }) _
             }
             i++
         }
     }
 
-    + fn free_totals() {
-        mem.free(this.totals)
+    + fn merge_files(src: Array[FileRecord]) {
+        each src as f {
+            this.files.append(FileRecord {
+                lang_id: f.lang_id
+                path: f.path
+                blanks: f.blanks
+                comments: f.comments
+                code: f.code
+                bytes: f.bytes
+            })
+        }
     }
 }
 
-// Job kind tags packed in RawJobHeader.kind
 value JOB_DIR (0)
 value JOB_FILE_BATCH (1)
 
-struct RawDirJob {
-    kind: u8
-    in_repo: u8
-    _p1: u16
-    path_len: u32
-    disp_len: u32
-    rel_len: u32
-    depth: uint
-    ig_addr: uint
+struct DirEntrySpan {
+    + off: u32
+    + len: u32
+    + kind: fs.DirEntryKind
 }
 
-struct RawFileBatchJob {
-    kind: u8
-    _p0: u8
-    _p1: u16
-    dir_path_len: u32
-    disp_len: u32
-    file_count: u32
-    // Followed by:
-    //   dir_path\0 (dir_path_len + 1)
-    //   disp (disp_len)
-    //   repeated file_count times: u16 name_len, u8 lang_id, name_bytes\0
+class LocJob {
+    + kind: u8
+    + in_repo: bool (false)
+    + depth: uint (0)
+    + path_len: u32 (0)
+    + disp_len: u32 (0)
+    // For JOB_DIR: packed "path" + "disp" + "rel" in one String
+    // For JOB_FILE_BATCH: packed "path" + "disp" + repeated [u8 lang_id, name..., 0]
+    + payload: String
+    + ig: ?imut IgnoreNode (null)
 }
 
 class AtomicLocStats {
@@ -175,54 +114,46 @@ class AtomicLocStats {
 class LocWorker {
     + opts: imut CliOptions
     + langs: imut Array[LangInfo]
-    + dent_buf: ptr
-    + read_buf: ptr
-    + read_cap: uint
-    + totals: ptr
+    + dent_buf: Array[u8]
+    + read_chunk: Array[u8]
+    + read_accum: ByteBuffer
+    + totals: Array[LangTotals]
     + rel_buf: ByteBuffer
-    + raw_files: ptr
-    + raw_files_len: uint (0)
-    + raw_files_cap: uint (0)
+    + scratch_buf: ByteBuffer
+    + dir_names: ByteBuffer
+    + dir_entries: Array[DirEntrySpan]
+    + file_offs: Array[u32]
+    + file_lens: Array[u32]
+    + file_lids: Array[u8]
+    + batch_buf: ByteBuffer
+    + local_files: Array[FileRecord]
+    + has_git_entry: bool (false)
+    + has_ignore_entry: bool (false)
     + had_error: bool (false)
 
     + static fn new(opts: imut CliOptions, langs: imut Array[LangInfo]) LocWorker {
-        let tsz = MAX_LANGS * size_of(LangTotals)
-        let tp = mem.calloc(tsz)
         return LocWorker {
             opts: opts
             langs: langs
-            dent_buf: mem.alloc(DENT_BUF_SIZE)
-            read_buf: mem.alloc(READ_BUF_INIT)
-            read_cap: READ_BUF_INIT
-            totals: tp
+            dent_buf: Array[u8].fill(0, DENT_BUF_SIZE)
+            read_chunk: Array[u8].fill(0, READ_BUF_INIT)
+            read_accum: ByteBuffer.new(4096)
+            totals: Array[LangTotals].fill(LangTotals {}, MAX_LANGS)
             rel_buf: ByteBuffer.new(256)
-            raw_files: null.@cast(ptr)
+            scratch_buf: ByteBuffer.new(512)
+            dir_names: ByteBuffer.new(4096)
+            dir_entries: Array[DirEntrySpan].new(128)
+            file_offs: Array[u32].new(64)
+            file_lens: Array[u32].new(64)
+            file_lids: Array[u8].new(64)
+            batch_buf: ByteBuffer.new(1024)
+            local_files: Array[FileRecord]{}
         }
     }
 
-    + fn free_buffers() {
-        mem.free(this.dent_buf)
-        mem.free(this.read_buf)
-        mem.free(this.totals)
-        if this.raw_files_cap > 0 {
-            mem.free(this.raw_files)
-            this.raw_files_cap = 0
-            this.raw_files_len = 0
-        }
-    }
-
-    + fn detach_raw_files() (ptr, uint) {
-        let p = this.raw_files
-        let l = this.raw_files_len
-        this.raw_files = null.@cast(ptr)
-        this.raw_files_len = 0
-        this.raw_files_cap = 0
-        return (p, l)
-    }
-
-    + fn record_counts(lang_id: uint, fc: FileCounts, disp_p: ptr, disp_len: uint, leaf_p: ptr, leaf_len: uint) $inline {
+    + fn record_counts(lang_id: uint, fc: FileCounts, disp: local &[u8], leaf: local &[u8]) $inline {
         if fc.is_binary : return
-        let slot = this.totals.@offset(lang_id * size_of(LangTotals)).@cast(*LangTotals)
+        let slot = &this.totals[lang_id]
         slot.files++
         slot.blanks += fc.blanks
         slot.comments += fc.comments
@@ -230,95 +161,96 @@ class LocWorker {
         slot.bytes += fc.bytes
 
         if this.opts.show_files {
-            let plen = disp_len + leaf_len
-            let need = this.raw_files_len + 40 + plen
-            if need > this.raw_files_cap {
-                let ncap = this.raw_files_cap == 0 ? 4096 : (this.raw_files_cap * 2)
-                while ncap < need : ncap = ncap * 2
-                if this.raw_files_cap == 0 {
-                    this.raw_files = mem.alloc(ncap)
-                } else {
-                    this.raw_files = mem.resize(this.raw_files, this.raw_files_cap, ncap)
-                }
-                this.raw_files_cap = ncap
-            }
-            let dst = this.raw_files.@offset(this.raw_files_len)
-            @ptrv(dst, u32, 0) = lang_id.to(u32)
-            @ptrv(dst.@offset(4), u32, 0) = plen.to(u32)
-            @ptrv(dst.@offset(8), uint, 0) = fc.blanks
-            @ptrv(dst.@offset(16), uint, 0) = fc.comments
-            @ptrv(dst.@offset(24), uint, 0) = fc.code
-            @ptrv(dst.@offset(32), uint, 0) = fc.bytes
-            if disp_len > 0 : mem.copy_bytes(disp_p, dst.@offset(40), disp_len)
-            if leaf_len > 0 : mem.copy_bytes(leaf_p, dst.@offset(40 + disp_len), leaf_len)
-            this.raw_files_len = need
+            this.scratch_buf.clear()
+            if disp.length > 0 : this.scratch_buf.write(disp)
+            if leaf.length > 0 : this.scratch_buf.write(leaf)
+            this.local_files.append(FileRecord {
+                lang_id: lang_id
+                path: this.scratch_buf.to_string()
+                blanks: fc.blanks
+                comments: fc.comments
+                code: fc.code
+                bytes: fc.bytes
+            })
         }
     }
 
-    + fn ensure_read_cap(need: uint) {
-        if need <= this.read_cap : return
-        let ncap = this.read_cap * 2
-        while ncap < need : ncap = ncap * 2
-        this.read_buf = mem.resize(this.read_buf, this.read_cap, ncap)
-        this.read_cap = ncap
+    + fn read_dir_entries(dir: fs.Dir) {
+        this.dir_names.clear()
+        this.dir_entries.clear()
+        this.has_git_entry = false
+        this.has_ignore_entry = false
+        let hidden = this.opts.hidden
+
+        dir.each_entry_in(this.dent_buf, fn(name: local &[u8], kind: fs.DirEntryKind) bool {
+            let nlen = name.length
+            if nlen == 0 : return true
+            if name[0] == '.' {
+                if nlen == 4 && mem.equals(name, ".git") {
+                    this.has_git_entry = true
+                    return true
+                }
+                if (nlen == 10 && mem.equals(name, ".gitignore"))
+                    || (nlen == 7 && mem.equals(name, ".ignore"))
+                    || (nlen == 11 && mem.equals(name, ".vlocignore")) {
+                    this.has_ignore_entry = true
+                }
+                if !hidden : return true
+            }
+            let off = this.dir_names.length
+            this.dir_names.write(name)
+            this.dir_entries.append(DirEntrySpan {
+                off: off.to(u32)
+                len: nlen.to(u32)
+                kind: kind
+            })
+            return true
+        }) _
     }
 }
 
-fn alloc_dir_job_child(
-    parent_path_p: ptr,
-    parent_path_len: uint,
-    parent_disp_p: ptr,
-    parent_disp_len: uint,
-    parent_rel_p: ptr,
-    parent_rel_len: uint,
-    leaf_p: ptr,
-    leaf_len: uint,
+fn make_child_dir_job(
+    w: LocWorker,
+    parent_path: local &[u8],
+    parent_disp: local &[u8],
+    parent_rel: local &[u8],
+    leaf: local &[u8],
     depth: uint,
     in_repo: bool,
-    ig_addr: uint
-) uint {
-    let is_slash_root = parent_path_len == 1 && @ptrv(parent_path_p, u8, 0) == '/'
-    let path_len = is_slash_root ? (1 + leaf_len) : (parent_path_len + 1 + leaf_len)
-    let disp_len = parent_disp_len + leaf_len + 1
-    let rel_len = parent_rel_len > 0 ? (parent_rel_len + 1 + leaf_len) : leaf_len
-
-    let hdr = size_of(RawDirJob)
-    let p = mem.alloc(hdr + path_len + 1 + disp_len + rel_len)
-    let j = p.@cast(*RawDirJob)
-    j.kind = JOB_DIR
-    j.in_repo = in_repo ? 1 : 0
-    j._p1 = 0
-    j.path_len = path_len.to(u32)
-    j.disp_len = disp_len.to(u32)
-    j.rel_len = rel_len.to(u32)
-    j.depth = depth
-    j.ig_addr = ig_addr
-
-    let dst = p.@offset(hdr)
-    if is_slash_root {
-        @ptrv(dst, u8, 0) = '/'
-        mem.copy_bytes(leaf_p, dst.@offset(1), leaf_len)
+    ig: imut IgnoreNode
+) imut LocJob {
+    w.scratch_buf.clear()
+    let is_slash = parent_path.length == 1 && parent_path[0] == '/'
+    if is_slash {
+        w.scratch_buf.write_byte('/')
+        w.scratch_buf.write(leaf)
     } else {
-        mem.copy_bytes(parent_path_p, dst, parent_path_len)
-        @ptrv(dst, u8, parent_path_len) = '/'
-        mem.copy_bytes(leaf_p, dst.@offset(parent_path_len + 1), leaf_len)
+        w.scratch_buf.write(parent_path)
+        w.scratch_buf.write_byte('/')
+        w.scratch_buf.write(leaf)
     }
-    @ptrv(dst, u8, path_len) = 0
+    let path_len = w.scratch_buf.length
 
-    let dd = dst.@offset(path_len + 1)
-    if parent_disp_len > 0 : mem.copy_bytes(parent_disp_p, dd, parent_disp_len)
-    mem.copy_bytes(leaf_p, dd.@offset(parent_disp_len), leaf_len)
-    @ptrv(dd, u8, parent_disp_len + leaf_len) = '/'
+    if parent_disp.length > 0 : w.scratch_buf.write(parent_disp)
+    w.scratch_buf.write(leaf)
+    w.scratch_buf.write_byte('/')
+    let disp_len = w.scratch_buf.length - path_len
 
-    let rd = dd.@offset(disp_len)
-    if parent_rel_len > 0 {
-        mem.copy_bytes(parent_rel_p, rd, parent_rel_len)
-        @ptrv(rd, u8, parent_rel_len) = '/'
-        mem.copy_bytes(leaf_p, rd.@offset(parent_rel_len + 1), leaf_len)
-    } else {
-        mem.copy_bytes(leaf_p, rd, leaf_len)
+    if parent_rel.length > 0 {
+        w.scratch_buf.write(parent_rel)
+        w.scratch_buf.write_byte('/')
     }
-    return p.@cast(uint)
+    w.scratch_buf.write(leaf)
+
+    return LocJob {
+        kind: JOB_DIR
+        in_repo: in_repo
+        depth: depth
+        path_len: path_len.to(u32)
+        disp_len: disp_len.to(u32)
+        payload: w.scratch_buf.to_string()
+        ig: ig
+    }
 }
 
 fn make_display_prefix(root_path: String) String {
@@ -329,6 +261,48 @@ fn make_display_prefix(root_path: String) String {
     return p + "/"
 }
 
+fn count_from_fd(w: LocWorker, fd: io.Fd, full_path: ?String, lang_id: uint, disp: local &[u8], leaf: local &[u8]) bool {
+    let cap = w.read_chunk.length
+    let total: uint = 0
+    while total < cap {
+        let n = io.read_sync(fd, w.read_chunk.view(total, cap - total)) ! return false
+        if n == 0 {
+            let fc = count_buffer_lines(w.read_chunk.view(0, total), w.langs[lang_id].style)
+            w.record_counts(lang_id, fc, disp, leaf)
+            return true
+        }
+        total += n
+    }
+    // Fast-reject binary files using the first 64 KiB already read
+    let chk = total < 8192 ? total : 8192
+    if simd_has_nul(w.read_chunk.view(0, chk)) : return true
+
+    // Large file (>= 64 KiB): zero-copy mmap avoids allocating/faulting multi-MB heap buffers
+    if isset(full_path) {
+        let mf = fs.mmap(full_path) ! null
+        if isset(mf) {
+            let fc = count_buffer_lines(mf, w.langs[lang_id].style)
+            mf.close() _
+            w.record_counts(lang_id, fc, disp, leaf)
+            return true
+        }
+    }
+
+    // Fallback when mmap is unavailable: pre-reserve exact size from fstat
+    w.read_accum.clear()
+    let st = fs.stat_fd(fd) ! fs.FileInfo { size: 0, kind: .other, permissions: 0, modified_time: 0 }
+    if st.size > 0 : w.read_accum.reserve(st.size)
+    w.read_accum.write(w.read_chunk)
+    while true {
+        let n = io.read_sync(fd, w.read_chunk) ! return false
+        if n == 0 : break
+        w.read_accum.write(w.read_chunk.view(0, n))
+    }
+    let fc = count_buffer_lines(w.read_accum, w.langs[lang_id].style)
+    w.record_counts(lang_id, fc, disp, leaf)
+    return true
+}
+
 fn count_single_file_path(w: LocWorker, path: String) {
     let sl = last_slash_idx(path)
     let leaf_v: local &[u8] = path
@@ -337,298 +311,243 @@ fn count_single_file_path(w: LocWorker, path: String) {
     if lid < 0 : return
     if w.opts.lang_mask != 0 && (w.opts.lang_mask & ((1).to(u64) << lid.to(u64))) == 0 : return
 
-    #if OS == "linux"
-    let fd = sys_open_file(path.data)
-    if fd < 0 { w.had_error = true; return }
+    let fd = fs.open(path) ! { w.had_error = true; return }
+    let ok = count_from_fd(w, fd, path, lid.to(uint), "", path)
+    io.close(fd) _
+    if !ok : w.had_error = true
+}
+
+fn read_and_count_at(w: LocWorker, dir: fs.Dir, dir_path: local &[u8], leaf: local &[u8], lang_id: uint, disp: local &[u8]) {
+    let fd = dir.open(leaf) ! return
+    let cap = w.read_chunk.length
     let total: uint = 0
+    while total < cap {
+        let n = io.read_sync(fd, w.read_chunk.view(total, cap - total)) ! {
+            io.close(fd) _
+            return
+        }
+        if n == 0 {
+            io.close(fd) _
+            let fc = count_buffer_lines(w.read_chunk.view(0, total), w.langs[lang_id].style)
+            w.record_counts(lang_id, fc, disp, leaf)
+            return
+        }
+        total += n
+    }
+    // Large file (>= 64 KiB): check binary first, then zero-copy mmap
+    let chk = total < 8192 ? total : 8192
+    if simd_has_nul(w.read_chunk.view(0, chk)) {
+        io.close(fd) _
+        return
+    }
+    w.scratch_buf.clear()
+    let is_slash = dir_path.length == 1 && dir_path[0] == '/'
+    if is_slash {
+        w.scratch_buf.write_byte('/')
+        w.scratch_buf.write(leaf)
+    } else {
+        w.scratch_buf.write(dir_path)
+        w.scratch_buf.write_byte('/')
+        w.scratch_buf.write(leaf)
+    }
+    let full = w.scratch_buf.to_string()
+    let mf = fs.mmap(full) ! null
+    if isset(mf) {
+        io.close(fd) _
+        let fc = count_buffer_lines(mf, w.langs[lang_id].style)
+        mf.close() _
+        w.record_counts(lang_id, fc, disp, leaf)
+        return
+    }
+    w.read_accum.clear()
+    let st = fs.stat_fd(fd) ! fs.FileInfo { size: 0, kind: .other, permissions: 0, modified_time: 0 }
+    if st.size > 0 : w.read_accum.reserve(st.size)
+    w.read_accum.write(w.read_chunk)
     while true {
-        if total + 4096 > w.read_cap : w.ensure_read_cap(total + 65536)
-        let n = sys_read(fd, w.read_buf.@offset(total), w.read_cap - total)
-        if n < 0 { sys_close(fd); w.had_error = true; return }
+        let n = io.read_sync(fd, w.read_chunk) ! {
+            io.close(fd) _
+            return
+        }
         if n == 0 : break
-        total += n.to(uint)
+        w.read_accum.write(w.read_chunk.view(0, n))
     }
-    sys_close(fd)
-    let fc = count_buffer_lines(mem.view[u8](w.read_buf, total), w.langs[lid.to(uint)].style)
-    w.record_counts(lid.to(uint), fc, path.data, 0, path.data, path.bytes)
-    #else
-    let data = fs.read(path) ! { w.had_error = true; return }
-    let fc = count_buffer_lines(data, w.langs[lid.to(uint)].style)
-    w.record_counts(lid.to(uint), fc, path.data, 0, path.data, path.bytes)
-    #end
+    io.close(fd) _
+    let fc = count_buffer_lines(w.read_accum, w.langs[lang_id].style)
+    w.record_counts(lang_id, fc, disp, leaf)
 }
 
-#if OS == "linux"
-
-fn read_and_count_at(w: LocWorker, dirfd: i32, leaf_p: ptr, leaf_len: uint, lang_id: uint, disp_p: ptr, disp_len: uint) {
-    let fd = sys_open_file_at(dirfd, leaf_p)
-    if fd < 0 : return
-    let total: uint = 0
-    while true {
-        if total == w.read_cap : w.ensure_read_cap(w.read_cap * 2)
-        let n = sys_read(fd, w.read_buf.@offset(total), w.read_cap - total)
-        if n <= 0 : break
-        total += n.to(uint)
-        // Fast path: on regular local Linux files, a short read < remaining cap hits EOF
-        // Still loop once more to be 100% POSIX-compliant (costs ~150ns in L1)
-    }
-    sys_close(fd)
-    let fc = count_buffer_lines(mem.view[u8](w.read_buf, total), w.langs[lang_id].style)
-    w.record_counts(lang_id, fc, disp_p, disp_len, leaf_p, leaf_len)
-}
-
-fn load_dir_ignore_linux(dirfd: i32, parent_ig: IgnoreNode, base_rel_len: uint, in_repo: bool, opts: imut CliOptions, read_buf: ptr) IgnoreNode {
+fn load_dir_ignore(dir: fs.Dir, parent_ig: imut IgnoreNode, base_rel_len: uint, in_repo: bool, opts: imut CliOptions, read_buf: Array[u8]) imut IgnoreNode {
     if opts.no_ignore : return parent_ig
     let node: ?IgnoreNode = null
 
     if !opts.no_ignore_vcs && in_repo {
-        let fd = sys_open_file_at(dirfd, ".gitignore".data)
-        if fd >= 0 {
-            let n = sys_read(fd, read_buf, READ_BUF_INIT)
-            sys_close(fd)
-            if n > 0 {
-                let c = IgnoreNode.child(parent_ig, base_rel_len)
-                c.add_bytes(mem.view[u8](read_buf, n.to(uint)), TIER_GITIGNORE)
-                node = c
-            }
-        }
-    }
-
-    let fd2 = sys_open_file_at(dirfd, ".ignore".data)
-    if fd2 >= 0 {
-        let n = sys_read(fd2, read_buf, READ_BUF_INIT)
-        sys_close(fd2)
+        let n = dir.read_file_into(".gitignore", read_buf) ! 0
         if n > 0 {
-            let c = node ?? IgnoreNode.child(parent_ig, base_rel_len)
-            c.add_bytes(mem.view[u8](read_buf, n.to(uint)), TIER_IGNORE)
+            let c = IgnoreNode.child(parent_ig, base_rel_len)
+            c.add_bytes(read_buf.view(0, n), TIER_GITIGNORE)
             node = c
         }
     }
 
-    let fd3 = sys_open_file_at(dirfd, ".vlocignore".data)
-    if fd3 >= 0 {
-        let n = sys_read(fd3, read_buf, READ_BUF_INIT)
-        sys_close(fd3)
-        if n > 0 {
-            let c = node ?? IgnoreNode.child(parent_ig, base_rel_len)
-            c.add_bytes(mem.view[u8](read_buf, n.to(uint)), TIER_VLOCIGNORE)
-            node = c
-        }
+    let n2 = dir.read_file_into(".ignore", read_buf) ! 0
+    if n2 > 0 {
+        let c = node ?? IgnoreNode.child(parent_ig, base_rel_len)
+        c.add_bytes(read_buf.view(0, n2), TIER_IGNORE)
+        node = c
     }
 
-    return node ?? parent_ig
+    let n3 = dir.read_file_into(".vlocignore", read_buf) ! 0
+    if n3 > 0 {
+        let c = node ?? IgnoreNode.child(parent_ig, base_rel_len)
+        c.add_bytes(read_buf.view(0, n3), TIER_VLOCIGNORE)
+        node = c
+    }
+
+    if isset(node) {
+        let published: imut IgnoreNode = node
+        return published
+    }
+    return parent_ig
 }
 
-fn process_file_batch_linux(w: LocWorker, job_addr: uint) {
-    let p = job_addr.@cast(ptr)
-    let j = p.@cast(*RawFileBatchJob)
-    let dir_path_len = j.dir_path_len.to(uint)
+fn process_file_batch(w: LocWorker, j: imut LocJob) {
+    let payload: local &[u8] = j.payload
+    let path_len = j.path_len.to(uint)
     let disp_len = j.disp_len.to(uint)
-    let count = j.file_count.to(uint)
-    let dir_path_p = p.@offset(size_of(RawFileBatchJob))
-    let disp_p = dir_path_p.@offset(dir_path_len + 1)
-    let cur = disp_p.@offset(disp_len)
-
-    let dirfd = sys_open_dir(dir_path_p)
-    if dirfd >= 0 {
-        let i: uint = 0
-        while i < count {
-            let nlen = @ptrv(cur, u16, 0).to(uint)
-            let lid = @ptrv(cur, u8, 2).to(uint)
-            let name_p = cur.@offset(3)
-            read_and_count_at(w, dirfd, name_p, nlen, lid, disp_p, disp_len)
-            cur = cur.@offset(3 + nlen + 1)
-            i++
+    let files_off = path_len + disp_len
+    if files_off >= payload.length : return
+    let path_v = payload.view(0, path_len)
+    let dir = fs.open_dir(path_v) ! return
+    let disp = payload.view(path_len, disp_len)
+    let plen = payload.length
+    let pos = files_off
+    while pos + 1 < plen {
+        let lid = payload[pos].to(uint)
+        let start = pos + 1
+        let end = start
+        while end < plen && payload[end] != 0 : end++
+        if end > start {
+            read_and_count_at(w, dir, path_v, payload.view(start, end - start), lid, disp)
         }
-        sys_close(dirfd)
+        pos = end + 1
     }
-    mem.free(p)
+    dir.close() _
 }
 
 fn push_job(
-    my_deque: sync.WorkDeque[uint],
-    overflow_lock: Lock[Array[uint]],
+    my_deque: sync.WorkDeque[imut LocJob],
+    overflow_lock: Lock[Array[imut LocJob]],
     stats: imut AtomicLocStats,
-    job_addr: uint
+    job: imut LocJob
 ) $inline {
     atomic(stats.active_jobs + 1)
-    my_deque.push(job_addr) ! {
-        lock overflow_lock as ov : ov.append(job_addr)
+    my_deque.push(job) ! {
+        lock overflow_lock as ov : ov.append(job)
         atomic(stats.overflow_count + 1)
     }
 }
 
-fn process_dir_job_linux(
+fn process_dir_job(
     w: LocWorker,
-    job_addr: uint,
-    my_deque: sync.WorkDeque[uint],
-    overflow_lock: Lock[Array[uint]],
+    j: imut LocJob,
+    my_deque: sync.WorkDeque[imut LocJob],
+    overflow_lock: Lock[Array[imut LocJob]],
     stats: imut AtomicLocStats,
-    ig_keep_lock: Lock[Array[IgnoreNode]],
     parallel: bool
 ) {
-    let jp = job_addr.@cast(ptr)
-    let j = jp.@cast(*RawDirJob)
+    let parent_ig = j.ig ?? return
+    let opts = w.opts
+    let payload: local &[u8] = j.payload
     let path_len = j.path_len.to(uint)
     let disp_len = j.disp_len.to(uint)
-    let rel_len = j.rel_len.to(uint)
-    let depth = j.depth
-    let in_repo = j.in_repo != 0
-    let parent_ig = j.ig_addr.@cast(IgnoreNode)
-    let path_p = jp.@offset(size_of(RawDirJob))
-    let disp_p = path_p.@offset(path_len + 1)
-    let rel_p = disp_p.@offset(disp_len)
+    let path_v = payload.view(0, path_len)
+    let disp_v = payload.view(path_len, disp_len)
+    let rel_v = payload.view(path_len + disp_len, payload.length - path_len - disp_len)
 
-    let opts = w.opts
-    let dirfd = sys_open_dir(path_p)
-    if dirfd < 0 {
-        mem.free(jp)
-        return
-    }
+    let dir = fs.open_dir(path_v) ! return
 
-    let has_git_entry = false
-    let has_ignore_entry = false
-    let dent_total: uint = 0
-    let dent_cap: uint = DENT_BUF_SIZE
-    let dents = w.dent_buf
-    let heap_dents = false
+    w.read_dir_entries(dir)
 
-    while true {
-        if dent_total + 4096 > dent_cap {
-            let ncap = dent_cap * 2
-            let nbuf = mem.alloc(ncap)
-            mem.copy_bytes(dents, nbuf, dent_total)
-            if heap_dents : mem.free(dents)
-            dents = nbuf
-            dent_cap = ncap
-            heap_dents = true
-        }
-        let n = sys_getdents64(dirfd, dents.@offset(dent_total), dent_cap - dent_total)
-        if n <= 0 : break
-        dent_total += n.to(uint)
-    }
-
-    let pos: uint = 0
-    while pos < dent_total {
-        let reclen = @ptrv(dents.@offset(pos + 16), u16, 0).to(uint)
-        if reclen == 0 : break
-        let name_p = dents.@offset(pos + 19)
-        if @ptrv(name_p, u8, 0) == '.' {
-            let nlen: uint = 0
-            while @ptrv(name_p, u8, nlen) != 0 : nlen++
-            if nlen == 4 && mem.equals_bytes(name_p, ".git".data, 4) : has_git_entry = true
-            else if (nlen == 10 && mem.equals_bytes(name_p, ".gitignore".data, 10))
-                || (nlen == 7 && mem.equals_bytes(name_p, ".ignore".data, 7))
-                || (nlen == 11 && mem.equals_bytes(name_p, ".vlocignore".data, 11)) {
-                has_ignore_entry = true
-            }
-        }
-        pos += reclen
-    }
-
-    let child_in_repo = in_repo || has_git_entry
+    let child_in_repo = j.in_repo || w.has_git_entry
     let cur_ig = parent_ig
-    if has_ignore_entry && !opts.no_ignore {
-        cur_ig = load_dir_ignore_linux(dirfd, parent_ig, rel_len, child_in_repo, opts, w.read_buf)
-        if cur_ig != parent_ig {
-            lock ig_keep_lock as keep : keep.append(cur_ig)
-        }
+    if w.has_ignore_entry && !opts.no_ignore {
+        cur_ig = load_dir_ignore(dir, parent_ig, rel_v.length, child_in_repo, opts, w.read_chunk)
     }
-    let cur_ig_addr = cur_ig.@cast(uint)
-    let can_descend = depth + 1 < MAX_WALK_DEPTH && (!opts.has_max_depth || depth + 1 < opts.max_depth)
+
+    let can_descend = j.depth + 1 < MAX_WALK_DEPTH && (!opts.has_max_depth || j.depth + 1 < opts.max_depth)
     let lang_mask = opts.lang_mask
+    let names_v: local &[u8] = w.dir_names
 
-    let file_offs = Array[uint]{}
-    let file_lens = Array[uint]{}
-    let file_lids = Array[u8]{}
+    w.file_offs.clear()
+    w.file_lens.clear()
+    w.file_lids.clear()
 
-    pos = 0
-    while pos < dent_total {
-        let reclen = @ptrv(dents.@offset(pos + 16), u16, 0).to(uint)
-        if reclen == 0 : break
-        let d_type = @ptrv(dents.@offset(pos + 18), u8, 0)
-        let name_p = dents.@offset(pos + 19)
-        let b0 = @ptrv(name_p, u8, 0)
+    let ei: uint = 0
+    let ecount = w.dir_entries.length
+    while ei < ecount {
+        let ent = &w.dir_entries[ei]
+        let name_v = names_v.view(ent.off.to(uint), ent.len.to(uint))
+        let kind = ent.kind
 
-        if b0 == '.' {
-            let b1 = @ptrv(name_p, u8, 1)
-            if b1 == 0 || (b1 == '.' && @ptrv(name_p, u8, 2) == 0) {
-                pos += reclen
+        let is_dir = false
+        if kind == .dir {
+            is_dir = true
+        } else if kind == .file {
+            is_dir = false
+        } else if kind == .unknown || (kind == .link && opts.follow_links) {
+            let st = dir.stat(name_v, opts.follow_links) ! { ei++; continue }
+            if st.kind == .directory {
+                is_dir = true
+            } else if st.kind == .file {
+                is_dir = false
+            } else {
+                ei++
                 continue
             }
-            if !opts.hidden {
-                pos += reclen
-                continue
-            }
-        }
-
-        let nlen: uint = 0
-        while @ptrv(name_p, u8, nlen) != 0 : nlen++
-
-        if nlen == 4 && b0 == '.' && mem.equals_bytes(name_p, ".git".data, 4) {
-            pos += reclen
+        } else {
+            ei++
             continue
         }
 
-        let kind = sys_dt_to_kind(d_type)
-        if kind == KIND_UNKNOWN || (kind == KIND_LNK && opts.follow_links) {
-            let ok, k, _ = sys_fstatat_kind(dirfd, name_p, opts.follow_links)
-            if !ok { pos += reclen; continue }
-            kind = k
-        }
-
-        if kind != KIND_REG && kind != KIND_DIR {
-            pos += reclen
-            continue
-        }
-
-        let is_dir = kind == KIND_DIR
-
-        let name_v = mem.view[u8](name_p, nlen)
-        let rel_v = mem.view[u8](rel_p, rel_len)
         let lid: i32 = -1
         if !is_dir {
             lid = detect_language(name_v)
-            if lid < 0 { pos += reclen; continue }
+            if lid < 0 { ei++; continue }
             if lang_mask != 0 && (lang_mask & ((1).to(u64) << lid.to(u64))) == 0 {
-                pos += reclen
+                ei++
                 continue
             }
         }
 
         if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_v, name_v, w.rel_buf) {
-            pos += reclen
+            ei++
             continue
         }
 
         if !opts.no_ignore && cur_ig.check_lazy(rel_v, name_v, is_dir, w.rel_buf) == 1 {
-            pos += reclen
+            ei++
             continue
         }
 
         if is_dir {
             if can_descend {
-                let child_job = alloc_dir_job_child(
-                    path_p, path_len, disp_p, disp_len, rel_p, rel_len,
-                    name_p, nlen, depth + 1, child_in_repo, cur_ig_addr
-                )
+                let child_job = make_child_dir_job(w, path_v, disp_v, rel_v, name_v, j.depth + 1, child_in_repo, cur_ig)
                 push_job(my_deque, overflow_lock, stats, child_job)
             }
         } else {
-            file_offs.append(pos + 19)
-            file_lens.append(nlen)
-            file_lids.append(lid.to(u8))
+            w.file_offs.append(ent.off)
+            w.file_lens.append(ent.len)
+            w.file_lids.append(lid.to(u8))
         }
-
-        pos += reclen
+        ei++
     }
 
-    let fcount = file_offs.length
+    let fcount = w.file_offs.length
     if !parallel || fcount <= PAR_BATCH_FILES {
         let fi: uint = 0
         while fi < fcount {
-            let np = dents.@offset(file_offs[fi])
-            read_and_count_at(w, dirfd, np, file_lens[fi], file_lids[fi].to(uint), disp_p, disp_len)
+            let name_v = names_v.view(w.file_offs[fi].to(uint), w.file_lens[fi].to(uint))
+            read_and_count_at(w, dir, path_v, name_v, w.file_lids[fi].to(uint), disp_v)
             fi++
         }
     } else {
@@ -636,52 +555,34 @@ fn process_dir_job_linux(
         while start < fcount {
             let end = start + PAR_BATCH_FILES
             if end > fcount : end = fcount
-            let bcount = end - start
-            let payload: uint = 0
+            w.batch_buf.clear()
+            w.batch_buf.write(path_v)
+            w.batch_buf.write(disp_v)
             let bi = start
             while bi < end {
-                payload += 3 + file_lens[bi] + 1
+                w.batch_buf.write_byte(w.file_lids[bi])
+                w.batch_buf.write(names_v.view(w.file_offs[bi].to(uint), w.file_lens[bi].to(uint)))
+                w.batch_buf.write_byte(0)
                 bi++
             }
-            let hdr = size_of(RawFileBatchJob)
-            let bp = mem.alloc(hdr + path_len + 1 + disp_len + payload)
-            let bj = bp.@cast(*RawFileBatchJob)
-            bj.kind = JOB_FILE_BATCH
-            bj._p0 = 0
-            bj._p1 = 0
-            bj.dir_path_len = path_len.to(u32)
-            bj.disp_len = disp_len.to(u32)
-            bj.file_count = bcount.to(u32)
-
-            let dst = bp.@offset(hdr)
-            mem.copy_bytes(path_p, dst, path_len)
-            @ptrv(dst, u8, path_len) = 0
-            if disp_len > 0 : mem.copy_bytes(disp_p, dst.@offset(path_len + 1), disp_len)
-            let cur = dst.@offset(path_len + 1 + disp_len)
-            bi = start
-            while bi < end {
-                let nl = file_lens[bi]
-                @ptrv(cur, u16, 0) = nl.to(u16)
-                @ptrv(cur, u8, 2) = file_lids[bi]
-                mem.copy_bytes(dents.@offset(file_offs[bi]), cur.@offset(3), nl)
-                @ptrv(cur, u8, 3 + nl) = 0
-                cur = cur.@offset(3 + nl + 1)
-                bi++
+            let bjob: imut LocJob = LocJob {
+                kind: JOB_FILE_BATCH
+                path_len: path_len.to(u32)
+                disp_len: disp_len.to(u32)
+                payload: w.batch_buf.to_string()
             }
-            push_job(my_deque, overflow_lock, stats, bp.@cast(uint))
+            push_job(my_deque, overflow_lock, stats, bjob)
             start = end
         }
         let fi: uint = 0
         while fi < PAR_BATCH_FILES {
-            let np = dents.@offset(file_offs[fi])
-            read_and_count_at(w, dirfd, np, file_lens[fi], file_lids[fi].to(uint), disp_p, disp_len)
+            let name_v = names_v.view(w.file_offs[fi].to(uint), w.file_lens[fi].to(uint))
+            read_and_count_at(w, dir, path_v, name_v, w.file_lids[fi].to(uint), disp_v)
             fi++
         }
     }
 
-    sys_close(dirfd)
-    if heap_dents : mem.free(dents)
-    mem.free(jp)
+    dir.close() _
 }
 
 fn loc_worker_loop(
@@ -689,10 +590,9 @@ fn loc_worker_loop(
     num_workers: uint,
     opts: imut CliOptions,
     langs: imut Array[LangInfo],
-    deques: imut Array[sync.WorkDeque[uint]],
-    overflow_lock: Lock[Array[uint]],
+    deques: imut Array[sync.WorkDeque[imut LocJob]],
+    overflow_lock: Lock[Array[imut LocJob]],
     stats: imut AtomicLocStats,
-    ig_keep_lock: Lock[Array[IgnoreNode]],
     results_lock: Lock[LocResults]
 ) {
     let w = LocWorker.new(opts, langs)
@@ -703,42 +603,41 @@ fn loc_worker_loop(
     let spin: uint = 0
 
     while true {
-        let job_addr = my_deque.pop() ! 0
+        let job: ?imut LocJob = my_deque.pop() ! null
 
-        if job_addr == 0 && atomic_load(stats.overflow_count) > 0 {
+        if !isset(job) && atomic_load(stats.overflow_count) > 0 {
             lock overflow_lock as ov {
                 if ov.length > 0 {
-                    job_addr = ov.pop_last() ! 0
-                    if job_addr != 0 : atomic(stats.overflow_count - 1)
+                    job = ov.pop_last() ! null
+                    if isset(job) : atomic(stats.overflow_count - 1)
                 }
             }
         }
 
-        if job_addr == 0 && num_workers > 1 {
+        if !isset(job) && num_workers > 1 {
             let tries: uint = 0
             while tries < num_workers {
                 let victim = steal_cursor
                 steal_cursor = (steal_cursor + 1) % num_workers
                 if victim != wid {
-                    job_addr = deques[victim].steal() ! 0
-                    if job_addr != 0 : break
+                    job = deques[victim].steal() ! null
+                    if isset(job) : break
                 }
                 tries++
             }
         }
 
-        if job_addr != 0 {
+        if isset(job) {
             if is_idle {
                 atomic(stats.idle_workers - 1)
                 is_idle = false
             }
             spin = 0
 
-            let kind = @ptrv(job_addr.@cast(ptr), u8, 0)
-            if kind == JOB_DIR {
-                process_dir_job_linux(w, job_addr, my_deque, overflow_lock, stats, ig_keep_lock, parallel)
+            if job.kind == JOB_DIR {
+                process_dir_job(w, job, my_deque, overflow_lock, stats, parallel)
             } else {
-                process_file_batch_linux(w, job_addr)
+                process_file_batch(w, job)
             }
 
             let prev = atomic(stats.active_jobs - 1)
@@ -761,18 +660,16 @@ fn loc_worker_loop(
 
     if is_idle : atomic(stats.idle_workers - 1)
 
-    let rf_p, rf_len = w.detach_raw_files()
     lock results_lock as res {
         res.merge_totals(w.totals)
-        if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
+        if w.local_files.length > 0 : res.merge_files(w.local_files)
         if w.had_error : res.had_error = true
     }
 
-    w.free_buffers()
     atomic(stats.finished_workers + 1)
 }
 
-fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[LangInfo], results_lock: Lock[LocResults]) {
+fn walk_root(root_path: String, opts: imut CliOptions, langs: imut Array[LangInfo], results_lock: Lock[LocResults]) {
     let st = fs.stat(root_path) ! {
         let msg = "vloc: cannot access '" + root_path + "'\n"
         io.write_all(io.stderr(), msg) _
@@ -782,18 +679,17 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
     if st.kind == fs.FileKind.file {
         let w = LocWorker.new(opts, langs)
         count_single_file_path(w, root_path)
-        let rf_p, rf_len = w.detach_raw_files()
         lock results_lock as res {
             res.merge_totals(w.totals)
-            if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
+            if w.local_files.length > 0 : res.merge_files(w.local_files)
             if w.had_error : res.had_error = true
         }
-        w.free_buffers()
         return
     }
     if st.kind != fs.FileKind.directory : return
 
-    let root_ig, in_repo = build_root_ignore(root_path, opts)
+    let raw_root_ig, in_repo = build_root_ignore(root_path, opts)
+    let root_ig: imut IgnoreNode = raw_root_ig
     let clean_path = root_path
     while clean_path.bytes > 1 && clean_path.get(clean_path.bytes - 1) == '/' {
         clean_path = clean_path.range(0, clean_path.bytes - 1)
@@ -804,135 +700,86 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
     // 1. Small single-directory trees spawn 0 extra threads
     // 2. Multi-directory trees seed every worker's deque at t=0 with zero initial spin/steal contention!
     let main_w = LocWorker.new(opts, langs)
-    let root_jobs = Array[uint]{}
-    let root_ig_keep = Array[IgnoreNode]{ root_ig }
+    let root_jobs = Array[imut LocJob]{}
 
-    let dirfd = sys_open_dir(clean_path.data)
-    if dirfd < 0 {
-        main_w.free_buffers()
-        return
-    }
+    let root_dir = fs.open_dir(clean_path) ! return
+    main_w.read_dir_entries(root_dir)
 
-    let has_git_entry = false
-    let has_ignore_entry = false
-    let dent_total: uint = 0
-    let dent_cap: uint = DENT_BUF_SIZE
-    let dents = main_w.dent_buf
-    let heap_dents = false
-
-    while true {
-        if dent_total + 4096 > dent_cap {
-            let ncap = dent_cap * 2
-            let nbuf = mem.alloc(ncap)
-            mem.copy_bytes(dents, nbuf, dent_total)
-            if heap_dents : mem.free(dents)
-            dents = nbuf
-            dent_cap = ncap
-            heap_dents = true
-        }
-        let n = sys_getdents64(dirfd, dents.@offset(dent_total), dent_cap - dent_total)
-        if n <= 0 : break
-        dent_total += n.to(uint)
-    }
-
-    let pos: uint = 0
-    while pos < dent_total {
-        let reclen = @ptrv(dents.@offset(pos + 16), u16, 0).to(uint)
-        if reclen == 0 : break
-        let name_p = dents.@offset(pos + 19)
-        if @ptrv(name_p, u8, 0) == '.' {
-            let nlen: uint = 0
-            while @ptrv(name_p, u8, nlen) != 0 : nlen++
-            if nlen == 4 && mem.equals_bytes(name_p, ".git".data, 4) : has_git_entry = true
-            else if (nlen == 10 && mem.equals_bytes(name_p, ".gitignore".data, 10))
-                || (nlen == 7 && mem.equals_bytes(name_p, ".ignore".data, 7))
-                || (nlen == 11 && mem.equals_bytes(name_p, ".vlocignore".data, 11)) {
-                has_ignore_entry = true
-            }
-        }
-        pos += reclen
-    }
-
-    let child_in_repo = in_repo || has_git_entry
+    let child_in_repo = in_repo || main_w.has_git_entry
     let cur_ig = root_ig
-    if has_ignore_entry && !opts.no_ignore {
-        cur_ig = load_dir_ignore_linux(dirfd, root_ig, 0, child_in_repo, opts, main_w.read_buf)
-        if cur_ig != root_ig : root_ig_keep.append(cur_ig)
+    if main_w.has_ignore_entry && !opts.no_ignore {
+        cur_ig = load_dir_ignore(root_dir, root_ig, 0, child_in_repo, opts, main_w.read_chunk)
     }
-    let cur_ig_addr = cur_ig.@cast(uint)
     let can_descend = !opts.has_max_depth || opts.max_depth > 1
     let lang_mask = opts.lang_mask
+    let empty_v: local &[u8] = ""
+    let names_v: local &[u8] = main_w.dir_names
 
-    let file_offs = Array[uint]{}
-    let file_lens = Array[uint]{}
-    let file_lids = Array[u8]{}
+    main_w.file_offs.clear()
+    main_w.file_lens.clear()
+    main_w.file_lids.clear()
 
-    pos = 0
-    while pos < dent_total {
-        let reclen = @ptrv(dents.@offset(pos + 16), u16, 0).to(uint)
-        if reclen == 0 : break
-        let d_type = @ptrv(dents.@offset(pos + 18), u8, 0)
-        let name_p = dents.@offset(pos + 19)
-        let b0 = @ptrv(name_p, u8, 0)
+    let ei: uint = 0
+    let ecount = main_w.dir_entries.length
+    while ei < ecount {
+        let ent = &main_w.dir_entries[ei]
+        let name_v = names_v.view(ent.off.to(uint), ent.len.to(uint))
+        let kind = ent.kind
 
-        if b0 == '.' {
-            let b1 = @ptrv(name_p, u8, 1)
-            if b1 == 0 || (b1 == '.' && @ptrv(name_p, u8, 2) == 0) { pos += reclen; continue }
-            if !opts.hidden { pos += reclen; continue }
+        let is_dir = false
+        if kind == .dir {
+            is_dir = true
+        } else if kind == .file {
+            is_dir = false
+        } else if kind == .unknown || (kind == .link && opts.follow_links) {
+            let st2 = root_dir.stat(name_v, opts.follow_links) ! { ei++; continue }
+            if st2.kind == .directory {
+                is_dir = true
+            } else if st2.kind == .file {
+                is_dir = false
+            } else {
+                ei++
+                continue
+            }
+        } else {
+            ei++
+            continue
         }
 
-        let nlen: uint = 0
-        while @ptrv(name_p, u8, nlen) != 0 : nlen++
-        if nlen == 4 && b0 == '.' && mem.equals_bytes(name_p, ".git".data, 4) { pos += reclen; continue }
-
-        let kind = sys_dt_to_kind(d_type)
-        if kind == KIND_UNKNOWN || (kind == KIND_LNK && opts.follow_links) {
-            let ok, k, _ = sys_fstatat_kind(dirfd, name_p, opts.follow_links)
-            if !ok { pos += reclen; continue }
-            kind = k
-        }
-        if kind != KIND_REG && kind != KIND_DIR { pos += reclen; continue }
-        let is_dir = kind == KIND_DIR
-
-        let name_v = mem.view[u8](name_p, nlen)
-        let empty_v: local &[u8] = ""
         let lid: i32 = -1
         if !is_dir {
             lid = detect_language(name_v)
-            if lid < 0 { pos += reclen; continue }
-            if lang_mask != 0 && (lang_mask & ((1).to(u64) << lid.to(u64))) == 0 { pos += reclen; continue }
+            if lid < 0 { ei++; continue }
+            if lang_mask != 0 && (lang_mask & ((1).to(u64) << lid.to(u64))) == 0 { ei++; continue }
         }
 
         if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, empty_v, name_v, main_w.rel_buf) {
-            pos += reclen; continue
+            ei++; continue
         }
         if !opts.no_ignore && cur_ig.check_lazy(empty_v, name_v, is_dir, main_w.rel_buf) == 1 {
-            pos += reclen; continue
+            ei++; continue
         }
 
         if is_dir {
             if can_descend {
-                let child_job = alloc_dir_job_child(
-                    clean_path.data, clean_path.bytes, disp_prefix.data, disp_prefix.bytes,
-                    null.@cast(ptr), 0, name_p, nlen, 1, child_in_repo, cur_ig_addr
-                )
+                let child_job = make_child_dir_job(main_w, clean_path, disp_prefix, empty_v, name_v, 1, child_in_repo, cur_ig)
                 root_jobs.append(child_job)
             }
         } else {
-            file_offs.append(pos + 19)
-            file_lens.append(nlen)
-            file_lids.append(lid.to(u8))
+            main_w.file_offs.append(ent.off)
+            main_w.file_lens.append(ent.len)
+            main_w.file_lids.append(lid.to(u8))
         }
-        pos += reclen
+        ei++
     }
 
     // Count root files directly only if small; otherwise shard across workers in parallel!
-    let fcount = file_offs.length
+    let fcount = main_w.file_offs.length
     if fcount <= 8 {
         let fi: uint = 0
         while fi < fcount {
-            let np = dents.@offset(file_offs[fi])
-            read_and_count_at(main_w, dirfd, np, file_lens[fi], file_lids[fi].to(uint), disp_prefix.data, disp_prefix.bytes)
+            let name_v = names_v.view(main_w.file_offs[fi].to(uint), main_w.file_lens[fi].to(uint))
+            read_and_count_at(main_w, root_dir, clean_path, name_v, main_w.file_lids[fi].to(uint), disp_prefix)
             fi++
         }
     } else {
@@ -941,49 +788,34 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
         while start < fcount {
             let end = start + bsz
             if end > fcount : end = fcount
-            let bcount = end - start
-            let payload: uint = 0
+            main_w.batch_buf.clear()
+            main_w.batch_buf.write(clean_path)
+            main_w.batch_buf.write(disp_prefix)
             let bi = start
-            while bi < end { payload += 3 + file_lens[bi] + 1; bi++ }
-            let hdr = size_of(RawFileBatchJob)
-            let bp = mem.alloc(hdr + clean_path.bytes + 1 + disp_prefix.bytes + payload)
-            let bj = bp.@cast(*RawFileBatchJob)
-            bj.kind = JOB_FILE_BATCH
-            bj._p0 = 0
-            bj._p1 = 0
-            bj.dir_path_len = clean_path.bytes.to(u32)
-            bj.disp_len = disp_prefix.bytes.to(u32)
-            bj.file_count = bcount.to(u32)
-            let dst = bp.@offset(hdr)
-            mem.copy_bytes(clean_path.data, dst, clean_path.bytes)
-            @ptrv(dst, u8, clean_path.bytes) = 0
-            if disp_prefix.bytes > 0 : mem.copy_bytes(disp_prefix.data, dst.@offset(clean_path.bytes + 1), disp_prefix.bytes)
-            let cur = dst.@offset(clean_path.bytes + 1 + disp_prefix.bytes)
-            bi = start
             while bi < end {
-                let nl = file_lens[bi]
-                @ptrv(cur, u16, 0) = nl.to(u16)
-                @ptrv(cur, u8, 2) = file_lids[bi]
-                mem.copy_bytes(dents.@offset(file_offs[bi]), cur.@offset(3), nl)
-                @ptrv(cur, u8, 3 + nl) = 0
-                cur = cur.@offset(3 + nl + 1)
+                main_w.batch_buf.write_byte(main_w.file_lids[bi])
+                main_w.batch_buf.write(names_v.view(main_w.file_offs[bi].to(uint), main_w.file_lens[bi].to(uint)))
+                main_w.batch_buf.write_byte(0)
                 bi++
             }
-            root_jobs.append(bp.@cast(uint))
+            let bjob: imut LocJob = LocJob {
+                kind: JOB_FILE_BATCH
+                path_len: clean_path.bytes.to(u32)
+                disp_len: disp_prefix.bytes.to(u32)
+                payload: main_w.batch_buf.to_string()
+            }
+            root_jobs.append(bjob)
             start = end
         }
     }
 
-    sys_close(dirfd)
-    if heap_dents : mem.free(dents)
+    root_dir.close() _
 
-    let rf_p, rf_len = main_w.detach_raw_files()
     lock results_lock as res {
         res.merge_totals(main_w.totals)
-        if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
+        if main_w.local_files.length > 0 : res.merge_files(main_w.local_files)
         if main_w.had_error : res.had_error = true
     }
-    main_w.free_buffers()
 
     if root_jobs.length == 0 : return
 
@@ -996,16 +828,15 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
         if nthreads < 1 : nthreads = 1
     }
 
-    let local_deques = Array[sync.WorkDeque[uint]]{}
+    let local_deques = Array[sync.WorkDeque[imut LocJob]]{}
     let ti: uint = 0
     while ti < nthreads {
-        local_deques.append(sync.WorkDeque[uint].new(DEQUE_CAP))
+        local_deques.append(sync.WorkDeque[imut LocJob].new(DEQUE_CAP))
         ti++
     }
-    let deques: imut Array[sync.WorkDeque[uint]] = local_deques
+    let deques: imut Array[sync.WorkDeque[imut LocJob]] = local_deques
 
-    let overflow_lock = Lock[Array[uint]].new(.{}) ! return
-    let ig_keep_lock = Lock[Array[IgnoreNode]].new(root_ig_keep) ! return
+    let overflow_lock = Lock[Array[imut LocJob]].new(.{}) ! return
     let stats: imut AtomicLocStats = AtomicLocStats {}
 
     atomic_store(stats.active_jobs, root_jobs.length.to(int))
@@ -1019,7 +850,7 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
     }
 
     if nthreads == 1 {
-        loc_worker_loop(0, 1, opts, langs, deques, overflow_lock, stats, ig_keep_lock, results_lock)
+        loc_worker_loop(0, 1, opts, langs, deques, overflow_lock, stats, results_lock)
     } else {
         let workers = Array[thread.Thread[void]]{}
         let spawned: int = 1
@@ -1027,7 +858,7 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
         while wi < nthreads {
             let my_id = wi
             let t = thread.start(fn() {
-                loc_worker_loop(my_id, nthreads, opts, langs, deques, overflow_lock, stats, ig_keep_lock, results_lock)
+                loc_worker_loop(my_id, nthreads, opts, langs, deques, overflow_lock, stats, results_lock)
             }) ! {
                 wi++
                 continue
@@ -1036,7 +867,7 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
             spawned++
             wi++
         }
-        loc_worker_loop(0, nthreads, opts, langs, deques, overflow_lock, stats, ig_keep_lock, results_lock)
+        loc_worker_loop(0, nthreads, opts, langs, deques, overflow_lock, stats, results_lock)
 
         while atomic_load(stats.finished_workers) < spawned {
             thread.yield()
@@ -1047,115 +878,10 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
     }
 }
 
-#else
-
-// Cross-platform fallback (macOS / Windows)
-fn walk_dir_portable(
-    w: LocWorker,
-    dir_path: String,
-    disp_prefix: String,
-    rel_prefix: String,
-    depth: uint,
-    parent_ig: IgnoreNode,
-    in_repo: bool
-) {
-    let opts = w.opts
-    let iter = fs.read_dir(dir_path) ! return
-    let entries = Array[fs.DirEntryInfo]{}
-    let has_git = false
-    while true {
-        let e = iter.next_with_kind() ! break
-        if !isset(e) : break
-        if e.name == ".git" : has_git = true
-        entries.append(e)
-    }
-    iter.close() _
-    let child_in_repo = in_repo || has_git
-    let cur_ig = parent_ig
-    if !opts.no_ignore {
-        let child: ?IgnoreNode = null
-        if !opts.no_ignore_vcs && child_in_repo {
-            let s = fs.read(fs.add(dir_path, ".gitignore")) ! ""
-            if s.bytes > 0 {
-                let c = IgnoreNode.child(parent_ig, rel_prefix.bytes)
-                c.add_bytes(s, TIER_GITIGNORE)
-                child = c
-            }
-        }
-        let s2 = fs.read(fs.add(dir_path, ".ignore")) ! ""
-        if s2.bytes > 0 {
-            let c = child ?? IgnoreNode.child(parent_ig, rel_prefix.bytes)
-            c.add_bytes(s2, TIER_IGNORE)
-            child = c
-        }
-        let s3 = fs.read(fs.add(dir_path, ".vlocignore")) ! ""
-        if s3.bytes > 0 {
-            let c = child ?? IgnoreNode.child(parent_ig, rel_prefix.bytes)
-            c.add_bytes(s3, TIER_VLOCIGNORE)
-            child = c
-        }
-        if isset(child) : cur_ig = child
-    }
-
-    let can_descend = depth + 1 < MAX_WALK_DEPTH && (!opts.has_max_depth || depth + 1 < opts.max_depth)
-    each entries as entry {
-        let name = entry.name
-        if name == ".git" : continue
-        if !opts.hidden && name.bytes > 0 && name.get(0) == '.' : continue
-        let full = fs.add(dir_path, name)
-        let is_dir = entry.kind == .dir ? true : (entry.kind == .file ? false : fs.is_dir(full))
-        if !is_dir {
-            let lid = detect_language(name)
-            if lid < 0 : continue
-            if opts.lang_mask != 0 && (opts.lang_mask & ((1).to(u64) << lid.to(u64))) == 0 : continue
-            if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_prefix, name, w.rel_buf) : continue
-            if !opts.no_ignore && cur_ig.check_lazy(rel_prefix, name, false, w.rel_buf) == 1 : continue
-            let data = fs.read(full) ! continue
-            let fc = count_buffer_lines(data, w.langs[lid.to(uint)].style)
-            w.record_counts(lid.to(uint), fc, disp_prefix.data, disp_prefix.bytes, name.data, name.bytes)
-        } else {
-            if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, rel_prefix, name, w.rel_buf) : continue
-            if !opts.no_ignore && cur_ig.check_lazy(rel_prefix, name, true, w.rel_buf) == 1 : continue
-            if can_descend {
-                let next_disp = disp_prefix + name + "/"
-                let next_rel = rel_prefix.bytes > 0 ? (rel_prefix + "/" + name) : name
-                walk_dir_portable(w, full, next_disp, next_rel, depth + 1, cur_ig, child_in_repo)
-            }
-        }
-    }
-}
-
-fn walk_root_portable(root_path: String, opts: imut CliOptions, langs: imut Array[LangInfo], results_lock: Lock[LocResults]) {
-    if !fs.exists(root_path) {
-        let msg = "vloc: cannot access '" + root_path + "'\n"
-        io.write_all(io.stderr(), msg) _
-        lock results_lock as res : res.had_error = true
-        return
-    }
-    let w = LocWorker.new(opts, langs)
-    if fs.is_file(root_path) {
-        count_single_file_path(w, root_path)
-    } else if fs.is_dir(root_path) {
-        let root_ig, in_repo = build_root_ignore(root_path, opts)
-        let disp = make_display_prefix(root_path)
-        walk_dir_portable(w, root_path, disp, "", 0, root_ig, in_repo)
-    }
-    let rf_p, rf_len = w.detach_raw_files()
-    lock results_lock as res {
-        res.merge_totals(w.totals)
-        if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
-        if w.had_error : res.had_error = true
-    }
-    w.free_buffers()
-}
-
-#end
-
 // ============================================================================
-// Sorting & Output Rendering (table, compact, csv, json)
+// Output Rendering (Table, Compact, JSON, CSV)
 // ============================================================================
-
-struct LangRow {
+class LangRow {
     + id: uint
     + name: String
     + files: uint
@@ -1204,7 +930,6 @@ fn file_before(a: FileRecord, b: FileRecord, sb: SortBy) bool {
 
 fn sort_files(files: Array[FileRecord], sb: SortBy) {
     if files.length <= 1 : return
-    // Quicksort iterative or simple Shell sort (O(n log^1.5 n), zero recursion stack risk)
     let gap = files.length / 2
     while gap > 0 {
         let i = gap
@@ -1487,11 +1212,7 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
     let results_lock = Lock[LocResults].new(LocResults.new()) ! return 1
 
     each opts.paths as p {
-        #if OS == "linux"
-        walk_root_linux(p, opts, langs, results_lock)
-        #else
-        walk_root_portable(p, opts, langs, results_lock)
-        #end
+        walk_root(p, opts, langs, results_lock)
     }
 
     let rows = Array[LangRow]{}
@@ -1507,7 +1228,7 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
     lock results_lock as results {
         let i: uint = 0
         while i < langs.length {
-            let s = results.totals.@offset(i * size_of(LangTotals)).@cast(*LangTotals)
+            let s = results.totals[i]
             if s.files > 0 {
                 let lines = s.blanks + s.comments + s.code
                 rows.append(LangRow {
@@ -1530,11 +1251,18 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
             i++
         }
         if opts.show_files {
-            results.materialize_files()
-            each results.files as f : files_out.append(clone f)
+            each results.files as f {
+                files_out.append(FileRecord {
+                    lang_id: f.lang_id
+                    path: f.path
+                    blanks: f.blanks
+                    comments: f.comments
+                    code: f.code
+                    bytes: f.bytes
+                })
+            }
         }
         rc = results.had_error ? 1 : 0
-        results.free_totals()
     }
 
     sort_rows(rows, opts.sort_by)

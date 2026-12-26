@@ -173,7 +173,7 @@ class SingleMatcher {
     + lit: String ("") // lowercased if ignore_case
     + raw_glob: String ("")
     + base_regex: ?regex.Regex (null)
-    + shared_regex: ?regex.Regex (null)
+    + shared_regex: ?imut regex.Regex (null)
 
     + static fn build(pat: String, mode: PatternMode, case_mode: CaseMode) (SingleMatcher, ?String) {
         let ic = case_mode == CaseMode.insensitive || (case_mode == CaseMode.smart && !has_uppercase_ascii(pat))
@@ -266,18 +266,18 @@ class SingleMatcher {
             return (m, "vfind: invalid regex: " + pat)
         }
         m.kind = MatcherKind.regex_full
-        m.base_regex = re
+        m.shared_regex = re
         return (m, null)
     }
 
-    + fn clone_for_worker() SingleMatcher {
+    + static fn for_worker(src: imut SingleMatcher) SingleMatcher {
         return SingleMatcher {
-            kind: this.kind
-            ignore_case: this.ignore_case
-            lit: this.lit
-            raw_glob: this.raw_glob
+            kind: src.kind
+            ignore_case: src.ignore_case
+            lit: src.lit
+            raw_glob: src.raw_glob
             base_regex: null
-            shared_regex: isset(this.base_regex) ? this.base_regex : this.shared_regex
+            shared_regex: src.shared_regex
         }
     }
 
@@ -331,30 +331,30 @@ class FindMatcher {
     + primary: SingleMatcher
     + and_matchers: Array[SingleMatcher] (.{})
     + has_regex: bool (false)
-    + ext_dots: Array[String] (.{}) // pre-formatted ".ext" lowercased for zero-alloc suffix check
-    + excludes: Array[ExcludeRule] (.{})
+    + ext_dots: imut Array[String] (.{}) // pre-formatted ".ext" lowercased for zero-alloc suffix check
+    + excludes: imut Array[ExcludeRule] (.{})
     + has_exclude_slash: bool (false)
 
     + static fn build(opts: imut CliOptions) (FindMatcher, ?String) {
         let p, err = SingleMatcher.build(opts.has_pattern ? opts.pattern : "", opts.pattern_mode, opts.case_mode)
         if isset(err) : return (FindMatcher { primary: p }, err)
 
-        let fm = FindMatcher {
-            primary: p
-            has_regex: p.kind == MatcherKind.regex_full
-        }
-
+        let has_re = p.kind == MatcherKind.regex_full
+        let ands = Array[SingleMatcher]{}
         each opts.and_patterns as ap {
             let am, aerr = SingleMatcher.build(ap, opts.pattern_mode, opts.case_mode)
-            if isset(aerr) : return (fm, aerr)
-            if am.kind == MatcherKind.regex_full : fm.has_regex = true
-            fm.and_matchers.append(am)
+            if isset(aerr) : return (FindMatcher { primary: p }, aerr)
+            if am.kind == MatcherKind.regex_full : has_re = true
+            ands.append(am)
         }
 
+        let dots = Array[String]{}
         each opts.extensions as e {
-            fm.ext_dots.append("." + e)
+            dots.append("." + e)
         }
 
+        let excls = Array[ExcludeRule]{}
+        let has_ex_sl = false
         each opts.excludes as ex {
             let pat = ex
             let dir_only = false
@@ -365,23 +365,31 @@ class FindMatcher {
             if pat.bytes > 0 && pat.get(0) == '/' : pat = pat.range(1, pat.bytes - 1)
             if pat.bytes == 0 : continue
             let has_sl = pat.contains("/")
-            if has_sl : fm.has_exclude_slash = true
-            fm.excludes.append(ExcludeRule { pat: pat, dir_only: dir_only, has_slash: has_sl })
+            if has_sl : has_ex_sl = true
+            excls.append(ExcludeRule { pat: pat, dir_only: dir_only, has_slash: has_sl })
         }
 
+        let fm = FindMatcher {
+            primary: p
+            and_matchers: ands
+            has_regex: has_re
+            ext_dots: dots
+            excludes: excls
+            has_exclude_slash: has_ex_sl
+        }
         return (fm, null)
     }
 
-    + fn clone_for_worker() FindMatcher {
+    + static fn for_worker(src: imut FindMatcher) FindMatcher {
         let ands = Array[SingleMatcher]{}
-        each this.and_matchers as am : ands.append(am.clone_for_worker())
+        each src.and_matchers as am : ands.append(SingleMatcher.for_worker(am))
         return FindMatcher {
-            primary: this.primary.clone_for_worker()
+            primary: SingleMatcher.for_worker(src.primary)
             and_matchers: ands
-            has_regex: this.has_regex
-            ext_dots: this.ext_dots
-            excludes: this.excludes
-            has_exclude_slash: this.has_exclude_slash
+            has_regex: src.has_regex
+            ext_dots: src.ext_dots
+            excludes: src.excludes
+            has_exclude_slash: src.has_exclude_slash
         }
     }
 

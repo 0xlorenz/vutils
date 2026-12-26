@@ -1,5 +1,3 @@
-@unsafe
-
 use valk.compress
 use valk.io
 use valk.mem
@@ -9,8 +7,8 @@ use valk.time
 // In-process streaming compressed file search (`-z` / `--search-zip`)
 //
 // Supports `.gz` (gzip, magic 0x1F 0x8B) and `.zst` (zstd, magic 0x28 0xB5 0x2F 0xFD)
-// entirely in pure Valk via `valk.compress.Decompressor` — zero subprocess fork(),
-// O(1) streaming memory in 256 KiB line-aligned chunks!
+// entirely in safe Valk via `valk.compress.Decompressor` — zero subprocess fork(),
+// O(1) streaming memory in 128 KiB line-aligned chunks!
 // ============================================================================
 
 + fn detect_compressed_format(data: local &[u8]) ?compress.Format {
@@ -24,29 +22,25 @@ use valk.time
     return null
 }
 
-// io.Reader backed by a prefix already in memory + optional remaining Linux fd
+// io.Reader backed by a prefix already in memory + optional remaining open descriptor
 class PrefixFdReader is io.Reader {
-    prefix_ptr: ptr
-    prefix_len: uint
+    prefix: Array[u8]
     prefix_pos: uint (0)
-    fd: i32 (-1)
+    has_fd: bool (false)
+    fd: io.Fd (0)
 
     + fn read(buf: local mut &[u8]) uint !io.IoError {
         if buf.length == 0 : return 0
-        if this.prefix_pos < this.prefix_len {
-            let avail = this.prefix_len - this.prefix_pos
+        if this.prefix_pos < this.prefix.length {
+            let avail = this.prefix.length - this.prefix_pos
             let take = avail < buf.length ? avail : buf.length
-            mem.copy_bytes(this.prefix_ptr.@offset(this.prefix_pos), buf.data, take)
+            mem.copy(this.prefix.view(this.prefix_pos, take), buf.view(0, take))
             this.prefix_pos += take
             return take
         }
-        #if OS == "linux"
-        if this.fd >= 0 {
-            let n = sys_read(this.fd, buf.data, buf.length)
-            if n < 0 : throw .read
-            return n.to(uint)
+        if this.has_fd {
+            return io.read_sync(this.fd, buf) ! throw .read
         }
-        #end
         return 0
     }
 }
@@ -55,11 +49,10 @@ class PrefixFdReader is io.Reader {
 + fn search_compressed_stream(
     w: WorkerState,
     format: compress.Format,
-    prefix_ptr: ptr,
-    prefix_len: uint,
-    fd: i32,
-    path_ptr: ptr,
-    path_len: uint,
+    prefix: local &[u8],
+    has_fd: bool,
+    fd: io.Fd,
+    path: local &[u8],
     is_explicit: bool,
     stop_stats: ?imut AtomicWalkStats
 ) {
@@ -67,15 +60,17 @@ class PrefixFdReader is io.Reader {
     let eng = w.eng
     let t0 = opts.json_mode ? time.mono_ns() : 0
 
+    let pref_copy = Array[u8].fill(0, prefix.length)
+    if prefix.length > 0 : mem.copy(prefix, pref_copy)
     let reader = PrefixFdReader {
-        prefix_ptr: prefix_ptr
-        prefix_len: prefix_len
+        prefix: pref_copy
+        has_fd: has_fd
         fd: fd
     }
     let dec = compress.Decompressor.new(reader, format)
 
     let cap: uint = 131072
-    let buf = mem.alloc(cap + 64)
+    let buf = Array[u8].fill(0, cap)
     let buf_len: uint = 0
     let eof = false
     let first_chunk = true
@@ -91,10 +86,8 @@ class PrefixFdReader is io.Reader {
     while !eof || buf_len > 0 {
         if !eof {
             while buf_len < cap {
-                let slice = mem.view_mut[u8](buf.@offset(buf_len), cap - buf_len)
-                let nr = dec.read(slice) ! {
-                    w.emit_error(String.copy_from_ptr(path_ptr, path_len) + ": decompression error")
-                    mem.free(buf)
+                let nr = dec.read(buf.view(buf_len, cap - buf_len)) ! {
+                    w.emit_error(path.to_string() + ": decompression error")
                     return
                 }
                 if nr == 0 { eof = true; break }
@@ -106,14 +99,13 @@ class PrefixFdReader is io.Reader {
 
         let proc_len = buf_len
         if !eof {
-            let last_nl = simd_rfind_byte(mem.view[u8](buf, buf_len), 0, buf_len, '\n')
+            let last_nl = simd_rfind_byte(buf.view(0, buf_len), 0, buf_len, '\n')
             if last_nl < buf_len {
                 proc_len = last_nl + 1
             } else {
                 let ncap = cap * 2
-                let nbuf = mem.alloc(ncap + 64)
-                mem.copy_bytes(buf, nbuf, buf_len)
-                mem.free(buf)
+                let nbuf = Array[u8].fill(0, ncap)
+                mem.copy(buf.view(0, buf_len), nbuf.view(0, buf_len))
                 buf = nbuf
                 cap = ncap
                 continue
@@ -124,8 +116,7 @@ class PrefixFdReader is io.Reader {
             first_chunk = false
             if !opts.text_mode && !is_explicit && !opts.binary_mode {
                 let chk = proc_len < READ_BLOCK ? proc_len : READ_BLOCK
-                if simd_find_nul(mem.view[u8](buf, chk), 0, chk) < chk {
-                    mem.free(buf)
+                if simd_find_nul(buf.view(0, chk), 0, chk) < chk {
                     return
                 }
             }
@@ -133,7 +124,7 @@ class PrefixFdReader is io.Reader {
 
         total_bytes += proc_len
         w.bytes_searched += proc_len
-        let proc_view = mem.view[u8](buf, proc_len)
+        let proc_view = buf.view(0, proc_len)
 
         if opts.quiet || opts.mode == OutputMode.files_with_matches || opts.mode == OutputMode.files_without_match {
             if buffer_has_any_match(eng, proc_view) {
@@ -152,7 +143,7 @@ class PrefixFdReader is io.Reader {
                 if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
             }
         } else {
-            let lines, subs, ph = search_slice_emit(eng, opts, mem.view[u8](path_ptr, path_len), proc_view, base_line, base_offset, started_file, total_matched_lines, w.out_buf)
+            let lines, subs, ph = search_slice_emit(eng, opts, path, proc_view, base_line, base_offset, started_file, total_matched_lines, w.out_buf)
             started_file = ph
             if lines > 0 {
                 matched_any = true
@@ -168,11 +159,9 @@ class PrefixFdReader is io.Reader {
 
         base_offset += proc_len
         let carry = buf_len - proc_len
-        if carry > 0 : mem.move_bytes(buf.@offset(proc_len), buf, carry)
+        if carry > 0 : mem.move(buf.view(proc_len, carry), buf.view(0, carry))
         buf_len = carry
     }
-
-    mem.free(buf)
 
     if opts.quiet {
         if matched_any {
@@ -189,7 +178,7 @@ class PrefixFdReader is io.Reader {
         if started_file {
             let printed_so_far = w.out_buf.length - json_start_off
             let elapsed = time.mono_ns() - t0
-            json_emit_end(w.out_buf, mem.view[u8](path_ptr, path_len), elapsed, total_bytes, printed_so_far, total_matched_lines, total_submatches, false, 0)
+            json_emit_end(w.out_buf, path, elapsed, total_bytes, printed_so_far, total_matched_lines, total_submatches, false, 0)
             w.bytes_printed += w.out_buf.length - json_start_off
         }
         if matched_any {
@@ -204,20 +193,20 @@ class PrefixFdReader is io.Reader {
 
     if opts.mode == OutputMode.files_with_matches {
         if matched_any {
-            write_path_line(w.out_buf, path_ptr, path_len, opts)
+            write_path_line(w.out_buf, path, opts)
             w.matched_any = true
             w.files_matched++
             w.lines_matched++
         }
     } else if opts.mode == OutputMode.files_without_match {
         if !matched_any {
-            write_path_line(w.out_buf, path_ptr, path_len, opts)
+            write_path_line(w.out_buf, path, opts)
             w.matched_any = true
             w.files_matched++
         }
     } else if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
         if total_matched_lines > 0 || opts.include_zero {
-            write_count_line(w.out_buf, path_ptr, path_len, total_matched_lines, opts)
+            write_count_line(w.out_buf, path, total_matched_lines, opts)
         }
         if total_matched_lines > 0 {
             w.matched_any = true

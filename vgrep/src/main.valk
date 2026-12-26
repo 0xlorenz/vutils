@@ -4,6 +4,12 @@ use valk.io
 use valk.signal
 use valk.time
 
+fn stdin_is_readable_input() bool {
+    if io.stdin().is_terminal() : return false
+    let st = fs.stat_fd(io.stdin().fd) ! return false
+    return st.kind == fs.FileKind.file || st.is_fifo || st.is_socket
+}
+
 fn main(args: Array[String]) i32 {
     signal.restore_pipe()
 
@@ -33,7 +39,7 @@ fn main(args: Array[String]) i32 {
     // With no paths, read stdin if fd 0 is a pipe/file/socket; otherwise search "."
     let read_stdin = false
     if raw_opts.paths.length == 0 {
-        if raw_opts.mode != OutputMode.files_only && sys_stdin_is_readable_input() {
+        if raw_opts.mode != OutputMode.files_only && stdin_is_readable_input() {
             read_stdin = true
         } else {
             raw_opts.paths.append(".")
@@ -68,25 +74,28 @@ fn main(args: Array[String]) i32 {
 
     let opts: imut CliOptions = raw_opts
 
-    let filter, filt_err = FileFilter.build(opts)
+    let raw_filter, filt_err = FileFilter.build(opts)
     if isset(filt_err) {
         let msg = filt_err + "\n"
         io.write_all(io.stderr(), msg) _
         return 2
     }
+    let shared_filter: imut FileFilter = raw_filter
 
-    let eng, eng_err = SearchEngine.build(opts)
+    let raw_eng, eng_err = SearchEngine.build(opts)
     if isset(eng_err) {
         let msg = eng_err + "\n"
         io.write_all(io.stderr(), msg) _
         return 2
     }
+    let shared_eng: imut SearchEngine = raw_eng
 
-    let w = WorkerState.new(opts, eng, filter, null)
+    let w = WorkerState.new(opts, SearchEngine.for_worker(shared_eng), shared_filter, null)
 
     if read_stdin {
         search_stdin(w)
     } else {
+        let fast_exit_ok = opts.paths.length == 1
         each opts.paths as p {
             if opts.quiet && w.matched_any : break
             if p == "-" {
@@ -97,32 +106,17 @@ fn main(args: Array[String]) i32 {
                 w.emit_error(p + ": No such file or directory")
                 continue
             }
-            #if OS == "linux"
-            let fast_exit_ok = opts.paths.length == 1
             if st.kind == fs.FileKind.directory {
-                walk_and_search_dir(p, opts, eng, filter, args, w, fast_exit_ok)
+                walk_and_search_dir(p, opts, shared_eng, shared_filter, w, fast_exit_ok)
             } else {
                 if opts.mode == OutputMode.files_only {
-                    @unsafe(write_path_line(w.out_buf, p.data, p.bytes, opts))
+                    write_path_line(w.out_buf, p, opts)
                     w.matched_any = true
                     w.files_searched++
                 } else {
-                    search_explicit_file_linux(p, opts, eng, filter, args, null, w, fast_exit_ok)
+                    search_explicit_file(p, opts, shared_eng, w, fast_exit_ok)
                 }
             }
-            #else
-            if st.kind == fs.FileKind.directory {
-                walk_and_search_dir(p, opts, eng, filter, args, w)
-            } else {
-                if opts.mode == OutputMode.files_only {
-                    @unsafe(write_path_line(w.out_buf, p.data, p.bytes, opts))
-                    w.matched_any = true
-                    w.files_searched++
-                } else {
-                    search_file_portable(p, p, true, w)
-                }
-            }
-            #end
         }
     }
 
@@ -155,35 +149,14 @@ fn main(args: Array[String]) i32 {
     let matched_any = w.matched_any
     let code: i32 = (opts.quiet && matched_any) ? 0 : (had_error ? 2 : (matched_any ? 0 : 1))
     #if OS == "linux"
-    // Fast exit skips tearing down arenas/GC after stdout/stderr are flushed
     core.exit_fast(code)
     #else
-    w.free_buffers()
+    w.uring.close()
     return code
     #end
 }
 
 fn search_stdin(w: WorkerState) {
-    let label = "<stdin>"
-    #if OS == "linux"
-    @unsafe(search_open_fd(w, 0, label.data, label.bytes, true, null))
-    #else
-    let buf = ByteBuffer.new(65536)
-    let tmp: [u8 x 16384] = @undefined
-    let tmp_view: local mut &[u8] = tmp
-    while true {
-        let n = io.stdin().read(tmp_view) ! break
-        if n == 0 : break
-        buf.write(tmp_view.view(0, n))
-    }
-    w.files_searched++
-    w.bytes_searched += buf.length
-    let matched, mlines = @unsafe(search_whole_buffer(w, label.data, label.bytes, buf.data, buf.length, true))
-    if matched {
-        w.matched_any = true
-        w.files_matched++
-        w.lines_matched += mlines
-    }
-    #end
+    search_open_fd(w, io.stdin().fd, "<stdin>", true, null)
     w.flush_out(true)
 }
