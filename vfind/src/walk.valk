@@ -19,20 +19,20 @@ value ANSI_LINK ("\x1b[1;36m")
 value ANSI_EXEC ("\x1b[1;32m")
 
 class AtomicFindStats {
-    + active_jobs: int (0)
+    + atomic active_jobs: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + idle_workers: int (0)
+    + atomic idle_workers: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + overflow_count: int (0)
+    + atomic overflow_count: int (0)
     _r0: int (0); _r1: int (0); _r2: int (0); _r3: int (0); _r4: int (0); _r5: int (0); _r6: int (0)
-    + finished_workers: int (0)
+    + atomic finished_workers: int (0)
     _s0: int (0); _s1: int (0); _s2: int (0); _s3: int (0); _s4: int (0); _s5: int (0); _s6: int (0)
-    + total_found: uint (0)
+    + atomic total_found: uint (0)
     _t0: int (0); _t1: int (0); _t2: int (0); _t3: int (0); _t4: int (0); _t5: int (0); _t6: int (0)
-    + stop_flag: bool (false)
-    + done: bool (false)
-    + found_any: bool (false)
-    + had_error: bool (false)
+    + atomic stop_flag: bool (false)
+    + atomic done: bool (false)
+    + atomic found_any: bool (false)
+    + atomic had_error: bool (false)
 }
 
 class SharedFindCtx {
@@ -42,29 +42,29 @@ class SharedFindCtx {
 }
 
 class WorkDeque {
-    + top: int (0)
+    + atomic top: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + bottom: int (0)
+    + atomic bottom: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
     + ring_addr: uint (0)
 }
 
-fn deque_push(d: atomic WorkDeque, item: uint) bool $inline {
+fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
     let b = atomic_load(d.bottom)
     let t = atomic_load(d.top)
     if b - t >= DEQUE_CAP : return false
-    let ring = atomic_load(d.ring_addr).@cast(ptr)
+    let ring = d.ring_addr.@cast(ptr)
     @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
     atomic_store(d.bottom, b + 1)
     return true
 }
 
-fn deque_pop(d: atomic WorkDeque) uint $inline {
+fn deque_pop(d: imut WorkDeque) uint $inline {
     let b = atomic_load(d.bottom) - 1
     atomic_store(d.bottom, b)
     let t = atomic_load(d.top)
     if t <= b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
         if t == b {
             if !atomic_cas(d.top, t, t + 1) : item = 0
@@ -76,11 +76,11 @@ fn deque_pop(d: atomic WorkDeque) uint $inline {
     return 0
 }
 
-fn deque_steal(d: atomic WorkDeque) uint $inline {
+fn deque_steal(d: imut WorkDeque) uint $inline {
     let t = atomic_load(d.top)
     let b = atomic_load(d.bottom)
     if t < b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
         if atomic_cas(d.top, t, t + 1) : return item
     }
@@ -168,12 +168,12 @@ class FindWorker {
     + rel_buf: ByteBuffer
     + disp_buf: ByteBuffer
     + fmt_buf: ByteBuffer
-    + out_mutex: ?atomic core.Mutex (null)
+    + out_mutex: ?imut core.Mutex (null)
     + batch_paths: Array[String] (.{})
     + found_any: bool (false)
     + had_error: bool (false)
 
-    + static fn new(opts: CliOptions, matcher: FindMatcher, out_mutex: ?atomic core.Mutex) FindWorker {
+    + static fn new(opts: CliOptions, matcher: FindMatcher, out_mutex: ?imut core.Mutex) FindWorker {
         return FindWorker {
             opts: opts
             matcher: matcher
@@ -244,7 +244,7 @@ fn emit_matched_entry(
     leaf_p: ptr,
     leaf_len: uint,
     kind: u8,
-    stats: ?atomic AtomicFindStats
+    stats: ?imut AtomicFindStats
 ) bool $inline {
     let opts = w.opts
     w.found_any = true
@@ -612,13 +612,16 @@ fn scan_dir_meta(buf: ptr, total: uint, check_ignore: bool, ignore_contain: Arra
     return (has_git, has_gi, has_ig, has_fdi, false)
 }
 
+fn wake_all_workers(wakers: imut Array[sync.Waker]) $inline {
+    each wakers as wk : wk.wake()
+}
+
 fn publish_job(
-    my_deque: atomic WorkDeque,
+    my_deque: imut WorkDeque,
     job_addr: uint,
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicFindStats,
-    wake_mutex: atomic core.Mutex,
-    wake_cond: atomic sync.Cond
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicFindStats,
+    wakers: imut Array[sync.Waker]
 ) $inline {
     atomic(stats.active_jobs + 1)
     if !deque_push(my_deque, job_addr) {
@@ -626,23 +629,18 @@ fn publish_job(
         atomic(stats.overflow_count + 1)
     }
     if atomic_load(stats.idle_workers) > 0 {
-        wake_mutex.lock()
-        wake_cond.signal()
-        wake_mutex.unlock()
+        wake_all_workers(wakers)
     }
 }
 
 fn finish_job(
-    stats: atomic AtomicFindStats,
-    wake_mutex: atomic core.Mutex,
-    wake_cond: atomic sync.Cond
+    stats: imut AtomicFindStats,
+    wakers: imut Array[sync.Waker]
 ) $inline {
     let rem = atomic(stats.active_jobs - 1) - 1
     if rem <= 0 {
-        wake_mutex.lock()
         atomic_store(stats.done, true)
-        wake_cond.broadcast()
-        wake_mutex.unlock()
+        wake_all_workers(wakers)
     }
 }
 
@@ -650,12 +648,11 @@ fn run_find_worker(
     wid: uint,
     num_workers: uint,
     w: FindWorker,
-    deques: atomic Array[atomic WorkDeque],
-    overflow_lock: atomic Lock[Array[uint]],
-    ig_keep: atomic Lock[Array[IgnoreNode]],
-    stats: atomic AtomicFindStats,
-    wake_mutex: atomic core.Mutex,
-    wake_cond: atomic sync.Cond
+    deques: imut Array[imut WorkDeque],
+    overflow_lock: Lock[Array[uint]],
+    ig_keep: Lock[Array[IgnoreNode]],
+    stats: imut AtomicFindStats,
+    wakers: imut Array[sync.Waker]
 ) {
     let opts = w.opts
     let my_deque = deques[wid]
@@ -697,13 +694,11 @@ fn run_find_worker(
 
         if job_addr == 0 {
             if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) : break
-            wake_mutex.lock()
             atomic(stats.idle_workers + 1)
             if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) {
                 atomic_store(stats.done, true)
-                wake_cond.broadcast()
+                wake_all_workers(wakers)
                 atomic(stats.idle_workers - 1)
-                wake_mutex.unlock()
                 break
             }
             let any_q = atomic_load(stats.overflow_count) > 0
@@ -717,12 +712,10 @@ fn run_find_worker(
             }
             if any_q {
                 atomic(stats.idle_workers - 1)
-                wake_mutex.unlock()
                 continue
             }
-            wake_cond.wait(wake_mutex, 0) _
+            wakers[wid].wait(0)
             atomic(stats.idle_workers - 1)
-            wake_mutex.unlock()
             continue
         }
 
@@ -743,7 +736,7 @@ fn run_find_worker(
         if dirfd < 0 {
             w.emit_error(String.copy_from_ptr(dj_path_p, dj_path_len) + ": failed to open directory")
             mem.free(job_ptr)
-            finish_job(stats, wake_mutex, wake_cond)
+            finish_job(stats, wakers)
             continue
         }
 
@@ -753,7 +746,7 @@ fn run_find_worker(
             if raw_owned : mem.free(raw_buf)
             sys_close(dirfd)
             mem.free(job_ptr)
-            finish_job(stats, wake_mutex, wake_cond)
+            finish_job(stats, wakers)
             continue
         }
 
@@ -847,14 +840,14 @@ fn run_find_worker(
                     dj_path_p, dj_path_len, dj_disp_p, dj_disp_len, dj_rel_p, dj_rel_len,
                     lptr, llen, dj_depth + 1, in_repo, cur_ig_addr, dj_root_dev
                 )
-                publish_job(my_deque, child, overflow_lock, stats, wake_mutex, wake_cond)
+                publish_job(my_deque, child, overflow_lock, stats, wakers)
             }
         }
 
         if raw_owned : mem.free(raw_buf)
         sys_close(dirfd)
         mem.free(job_ptr)
-        finish_job(stats, wake_mutex, wake_cond)
+        finish_job(stats, wakers)
     }
 }
 
@@ -900,7 +893,7 @@ fn run_find_worker(
         }
     }
 
-    let ctx_lock: atomic Lock[SharedFindCtx] = Lock[SharedFindCtx].new(SharedFindCtx {
+    let ctx_lock = Lock[SharedFindCtx].new(SharedFindCtx {
         opts: opts
         matcher: matcher
         root_ig: dir_ig
@@ -913,7 +906,7 @@ fn run_find_worker(
     let has_excl = matcher.excludes.length > 0
 
     let root_jobs = Array[uint]{}
-    let stats: atomic AtomicFindStats = AtomicFindStats {}
+    let stats: imut AtomicFindStats = AtomicFindStats {}
 
     // Process depth-1 entries inline on main thread and collect child dir jobs!
     let bpos: uint = 0
@@ -997,22 +990,24 @@ fn run_find_worker(
 
     atomic_store(stats.active_jobs, root_jobs.length.to(int))
 
-    let local_deques = Array[atomic WorkDeque]{}
+    let local_deques = Array[imut WorkDeque]{}
     let di: uint = 0
     while di < spawn_threads {
         let ring = mem.alloc(DEQUE_CAP * size_of(uint))
-        let dq: atomic WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
+        let dq: imut WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
         local_deques.append(dq)
         di++
     }
-    let deques: atomic Array[atomic WorkDeque] = local_deques
+    let deques: imut Array[imut WorkDeque] = local_deques
 
-    let overflow_lock: atomic Lock[Array[uint]] = Lock[Array[uint]].new(.{}) ! return
-    let ig_keep: atomic Lock[Array[IgnoreNode]] = Lock[Array[IgnoreNode]].new(.{}) ! return
-    let batch_lock: atomic Lock[Array[String]] = Lock[Array[String]].new(.{}) ! return
-    let wake_mutex: atomic core.Mutex = core.Mutex.new() !!
-    let wake_cond: atomic sync.Cond = sync.Cond.new() !!
-    let out_mutex: atomic core.Mutex = core.Mutex.new() !!
+    let overflow_lock = Lock[Array[uint]].new(.{}) ! return
+    let ig_keep = Lock[Array[IgnoreNode]].new(.{}) ! return
+    let batch_lock = Lock[Array[String]].new(.{}) ! return
+    let local_wakers = Array[sync.Waker]{}
+    each 0 .. spawn_threads as _ : local_wakers.append(sync.Waker.new() !!)
+    let wakers: imut Array[sync.Waker] = local_wakers
+    let done_waker = sync.Waker.new() !!
+    let out_mutex: imut core.Mutex = core.Mutex.new() !!
 
     let rr: uint = 0
     each root_jobs as jb {
@@ -1033,7 +1028,7 @@ fn run_find_worker(
             let base_m = matcher_addr.@cast(FindMatcher)
             let lm = has_regex ? base_m.clone_for_worker() : base_m
             let w = FindWorker.new(lopts, lm, out_mutex)
-            run_find_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+            run_find_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wakers)
             w.flush_out(true)
             if w.found_any : atomic_store(stats.found_any, true)
             if w.had_error : atomic_store(stats.had_error, true)
@@ -1044,9 +1039,7 @@ fn run_find_worker(
             }
             let done_n = atomic(stats.finished_workers + 1) + 1
             if done_n >= expected_helpers {
-                wake_mutex.lock()
-                wake_cond.broadcast()
-                wake_mutex.unlock()
+                done_waker.wake()
             }
             if !fast_exit_ok : w.free_buffers()
         }) ! break
@@ -1058,7 +1051,7 @@ fn run_find_worker(
     stats_out.out_mutex = out_mutex
     let prev_m = stats_out.matcher
     if has_regex : stats_out.matcher = matcher.clone_for_worker()
-    run_find_worker(0, spawn_threads, stats_out, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+    run_find_worker(0, spawn_threads, stats_out, deques, overflow_lock, ig_keep, stats, wakers)
     stats_out.matcher = prev_m
     stats_out.flush_out(true)
     stats_out.out_mutex = null
@@ -1069,12 +1062,8 @@ fn run_find_worker(
             if (spin & 7) == 7 : sys_sched_yield()
             spin++
         }
-        if atomic_load(stats.finished_workers) < expected_helpers {
-            wake_mutex.lock()
-            while atomic_load(stats.finished_workers) < expected_helpers {
-                wake_cond.wait(wake_mutex, 0) _
-            }
-            wake_mutex.unlock()
+        while atomic_load(stats.finished_workers) < expected_helpers {
+            done_waker.wait(0)
         }
     } else {
         each workers as th : th.await()

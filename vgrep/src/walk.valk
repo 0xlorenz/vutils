@@ -26,7 +26,7 @@ class WorkerState {
     + read_cap: uint
     + dent_buf: ptr
     + out_buf: ByteBuffer
-    + out_mutex: ?atomic core.Mutex (null)
+    + out_mutex: ?imut core.Mutex (null)
 
     // Local stats (merged into shared stats on exit)
     + matched_any: bool (false)
@@ -41,7 +41,7 @@ class WorkerState {
     // Per-worker Linux io_uring batch reader (lazy-initialized)
     + uring: UringBatcher (UringBatcher {})
 
-    + static fn new(opts: CliOptions, eng: SearchEngine, filter: FileFilter, out_mutex: ?atomic core.Mutex) WorkerState {
+    + static fn new(opts: CliOptions, eng: SearchEngine, filter: FileFilter, out_mutex: ?imut core.Mutex) WorkerState {
         let rcap = opts.mode == OutputMode.files_only ? 8192.to(uint) : READ_BLOCK
         let ocap: uint = opts.quiet ? 0 : 1024
         return WorkerState {
@@ -106,24 +106,24 @@ class WorkerState {
 // Shared atomic counters for parallel walk (cache-line padded to prevent false sharing)
 // ============================================================================
 class AtomicWalkStats {
-    + active_jobs: int (0)
+    + atomic active_jobs: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + idle_workers: int (0)
+    + atomic idle_workers: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + overflow_count: int (0)
+    + atomic overflow_count: int (0)
     _r0: int (0); _r1: int (0); _r2: int (0); _r3: int (0); _r4: int (0); _r5: int (0); _r6: int (0)
-    + finished_workers: int (0)
+    + atomic finished_workers: int (0)
     _s0: int (0); _s1: int (0); _s2: int (0); _s3: int (0); _s4: int (0); _s5: int (0); _s6: int (0)
-    + stop_flag: bool (false)
-    + done: bool (false)
-    + matched_any: bool (false)
-    + had_error: bool (false)
-    + files_searched: uint (0)
-    + files_matched: uint (0)
-    + lines_matched: uint (0)
-    + submatches_matched: uint (0)
-    + bytes_searched: uint (0)
-    + bytes_printed: uint (0)
+    + atomic stop_flag: bool (false)
+    + atomic done: bool (false)
+    + atomic matched_any: bool (false)
+    + atomic had_error: bool (false)
+    + atomic files_searched: uint (0)
+    + atomic files_matched: uint (0)
+    + atomic lines_matched: uint (0)
+    + atomic submatches_matched: uint (0)
+    + atomic bytes_searched: uint (0)
+    + atomic bytes_printed: uint (0)
 }
 
 // ============================================================================
@@ -147,29 +147,29 @@ value JOB_DIR (1)
 value JOB_BATCH (2)
 
 class WorkDeque {
-    + top: int (0)
+    + atomic top: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + bottom: int (0)
+    + atomic bottom: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
     + ring_addr: uint (0)
 }
 
-fn deque_push(d: atomic WorkDeque, item: uint) bool $inline {
+fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
     let b = atomic_load(d.bottom)
     let t = atomic_load(d.top)
     if b - t >= DEQUE_CAP : return false
-    let ring = atomic_load(d.ring_addr).@cast(ptr)
+    let ring = d.ring_addr.@cast(ptr)
     @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
     atomic_store(d.bottom, b + 1)
     return true
 }
 
-fn deque_pop(d: atomic WorkDeque) uint $inline {
+fn deque_pop(d: imut WorkDeque) uint $inline {
     let b = atomic_load(d.bottom) - 1
     atomic_store(d.bottom, b)
     let t = atomic_load(d.top)
     if t <= b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
         if t == b {
             if !atomic_cas(d.top, t, t + 1) : item = 0
@@ -181,11 +181,11 @@ fn deque_pop(d: atomic WorkDeque) uint $inline {
     return 0
 }
 
-fn deque_steal(d: atomic WorkDeque) uint $inline {
+fn deque_steal(d: imut WorkDeque) uint $inline {
     let t = atomic_load(d.top)
     let b = atomic_load(d.bottom)
     if t < b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
         if atomic_cas(d.top, t, t + 1) : return item
     }
@@ -494,7 +494,7 @@ fn write_count_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, cnt: uint, o
 // ============================================================================
 #if OS == "linux"
 
-fn search_open_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, is_explicit: bool, stop_stats: ?atomic AtomicWalkStats) {
+fn search_open_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, is_explicit: bool, stop_stats: ?imut AtomicWalkStats) {
     let opts = w.opts
 
     // First read: 64 KiB directly into reusable worker buffer (zero memset, zero fstat!)
@@ -577,7 +577,7 @@ fn search_open_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, is_exp
     stream_large_fd(w, fd, path_ptr, path_len, filled, is_explicit, stop_stats)
 }
 
-fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initial_len: uint, is_explicit: bool, stop_stats: ?atomic AtomicWalkStats) {
+fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initial_len: uint, is_explicit: bool, stop_stats: ?imut AtomicWalkStats) {
     let opts = w.opts
     let eng = w.eng
 
@@ -781,7 +781,7 @@ class SingleFileShared {
     + results: Array[SingleFileSliceResult] (.{})
 }
 
-+ fn search_explicit_file_linux(path: String, opts: CliOptions, eng: SearchEngine, filter: FileFilter, raw_args: Array[String], out_mutex: ?atomic core.Mutex, stats_out: WorkerState, fast_exit_ok: bool (false)) {
++ fn search_explicit_file_linux(path: String, opts: CliOptions, eng: SearchEngine, filter: FileFilter, raw_args: Array[String], out_mutex: ?imut core.Mutex, stats_out: WorkerState, fast_exit_ok: bool (false)) {
     let fd = sys_open_file(path.data_cstring.@cast(ptr))
     if fd < 0 {
         stats_out.emit_error(path + ": failed to open file")
@@ -864,7 +864,7 @@ fn run_mapped_slice(
     fpath: String,
     lopts: CliOptions,
     leng: SearchEngine,
-    stop_flag: atomic AtomicWalkStats
+    stop_flag: imut AtomicWalkStats
 ) SingleFileSliceResult {
     let slen = en - st
     let slice_ptr = mapped.@offset(st)
@@ -962,16 +962,10 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
     if num_slices <= 1 : return false
 
     let raw_ptr_int = mapped.@cast(uint)
-    let s_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
-    let e_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
-    let idx: uint = 0
-    while idx < num_slices {
-        s_arr[idx] = starts[idx]
-        e_arr[idx] = ends[idx]
-        idx++
-    }
+    let s_arr: imut Array[uint] = starts
+    let e_arr: imut Array[uint] = ends
 
-    let shared_lock: atomic Lock[SingleFileShared] = Lock[SingleFileShared].new(SingleFileShared {
+    let shared_lock = Lock[SingleFileShared].new(SingleFileShared {
         opts: opts
         eng: eng
         file_path: path
@@ -981,9 +975,8 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
     let eng_addr = eng.@cast(uint)
     let is_regex_eng = eng.kind == EngineKind.regex
 
-    let stop_flag: atomic AtomicWalkStats = AtomicWalkStats {}
-    let done_mutex: atomic core.Mutex = core.Mutex.new() !!
-    let done_cond: atomic sync.Cond = sync.Cond.new() !!
+    let stop_flag: imut AtomicWalkStats = AtomicWalkStats {}
+    let done_waker = sync.Waker.new() !!
     let expected_helpers: int = (num_slices - 1).to(int)
 
     // Spawn num_slices - 1 worker threads; main thread runs slice 0 directly!
@@ -1002,9 +995,7 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
             }
             let done_n = atomic(stop_flag.finished_workers + 1) + 1
             if done_n >= expected_helpers {
-                done_mutex.lock()
-                done_cond.broadcast()
-                done_mutex.unlock()
+                done_waker.wake()
             }
         }) ! break
         workers.append(th)
@@ -1013,19 +1004,15 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
 
     // Main thread executes slice 0 immediately (zero thread-spawn wait!)
     let eng0 = is_regex_eng ? eng.clone_for_worker() : eng
-    let res0 = run_mapped_slice(mapped, starts[0], ends[0], 0, num_slices, path, opts, eng0, stop_flag)
+    let res0 = run_mapped_slice(mapped, s_arr[0], e_arr[0], 0, num_slices, path, opts, eng0, stop_flag)
     if fast_exit_ok && workers.length == num_slices - 1 {
         let spin: uint = 0
         while atomic_load(stop_flag.finished_workers) < expected_helpers && spin < 64 {
             if (spin & 7) == 7 : sys_sched_yield()
             spin++
         }
-        if atomic_load(stop_flag.finished_workers) < expected_helpers {
-            done_mutex.lock()
-            while atomic_load(stop_flag.finished_workers) < expected_helpers {
-                done_cond.wait(done_mutex, 0) _
-            }
-            done_mutex.unlock()
+        while atomic_load(stop_flag.finished_workers) < expected_helpers {
+            done_waker.wait(0)
         }
     } else {
         each workers as th : th.await()
@@ -1181,18 +1168,12 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: CliOptions, en
     let num_slices = starts.length
     if num_slices <= 1 : return false
 
-    let s_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
-    let e_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
-    let idx: uint = 0
-    while idx < num_slices {
-        s_arr[idx] = starts[idx]
-        e_arr[idx] = ends[idx]
-        idx++
-    }
+    let s_arr: imut Array[uint] = starts
+    let e_arr: imut Array[uint] = ends
 
     // For parallel pread, if -n is needed we count lines per slice in pass 1 or read in 256 KiB chunks
     // Keep it super fast and bounded RAM: each worker streams its stripe in 256 KiB pread chunks!
-    let shared_lock: atomic Lock[SingleFileShared] = Lock[SingleFileShared].new(SingleFileShared {
+    let shared_lock = Lock[SingleFileShared].new(SingleFileShared {
         opts: opts
         eng: eng
         file_path: path
@@ -1202,11 +1183,12 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: CliOptions, en
     let eng_addr = eng.@cast(uint)
     let is_regex_eng = eng.kind == EngineKind.regex
 
-    let stop_flag: atomic AtomicWalkStats = AtomicWalkStats {}
-    let bl_arr: atomic Array[uint] = Array[uint]{ 1 x num_slices }
+    let stop_flag: imut AtomicWalkStats = AtomicWalkStats {}
+    let bl_local = Array[uint]{ 1 x num_slices }
 
     if opts.show_line_number && opts.mode == OutputMode.normal && !opts.quiet {
-        let nl_counts: atomic Array[uint] = Array[uint]{ 0 x num_slices }
+        let nl_counts = mem.calloc(num_slices * size_of(uint))
+        let nl_addr = nl_counts.@cast(uint)
         thread.parallel_for(num_slices - 1, fn(i: uint) {
             let b = mem.alloc(STREAM_CHUNK)
             let p = s_arr[i]
@@ -1220,16 +1202,18 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: CliOptions, en
                 p += nr.to(uint)
             }
             mem.free(b)
-            nl_counts[i] = nls
+            @ptrv(nl_addr.@cast(ptr), uint, i) = nls
         }, num_slices - 1)
         let running: uint = 1
-        idx = 0
+        let idx: uint = 0
         while idx < num_slices {
-            bl_arr[idx] = running
-            if idx + 1 < num_slices : running += nl_counts[idx]
+            bl_local[idx] = running
+            if idx + 1 < num_slices : running += @ptrv(nl_counts, uint, idx)
             idx++
         }
+        mem.free(nl_counts)
     }
+    let bl_arr: imut Array[uint] = bl_local
 
     let workers = Array[thread.Thread[void]]{}
     let wi: uint = 0
@@ -1703,7 +1687,7 @@ fn process_uring_slot(
     ores: i32,
     rres: i32,
     sbuf: ptr,
-    stop_stats: ?atomic AtomicWalkStats
+    stop_stats: ?imut AtomicWalkStats
 ) {
     let opts = w.opts
     if ores < 0 {
@@ -1775,7 +1759,7 @@ fn search_entry_fd_lazy(
     leaf_ptr: ptr,
     leaf_len: uint,
     disp_buf: ByteBuffer,
-    stop_stats: ?atomic AtomicWalkStats
+    stop_stats: ?imut AtomicWalkStats
 ) $inline {
     let opts = w.opts
     let n1 = sys_read(fd, w.read_buf, READ_BLOCK)
@@ -1875,7 +1859,7 @@ fn search_entries_linux(
     entries: Array[ListedEntry],
     count: uint,
     disp_buf: ByteBuffer,
-    stop_stats: ?atomic AtomicWalkStats
+    stop_stats: ?imut AtomicWalkStats
 ) {
     let opts = w.opts
     if count == 0 : return
@@ -1965,7 +1949,7 @@ fn search_raw_batch_linux(
     names_base: ptr,
     file_count: uint,
     disp_buf: ByteBuffer,
-    stop_stats: ?atomic AtomicWalkStats
+    stop_stats: ?imut AtomicWalkStats
 ) {
     let opts = w.opts
     if file_count == 0 : return
@@ -2079,13 +2063,16 @@ fn search_raw_batch_linux(
 // - Per-worker lock-free Chase-Lev deques with raw packed jobs -> ZERO Lock[SharedQueue]
 //   contention and ZERO shared_gc promotions during the walk!
 // ============================================================================
+fn wake_all_workers(wakers: imut Array[sync.Waker]) $inline {
+    each wakers as wk : wk.wake()
+}
+
 fn publish_job(
-    my_deque: atomic WorkDeque,
+    my_deque: imut WorkDeque,
     job_addr: uint,
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicWalkStats,
-    wake_mutex: atomic core.Mutex,
-    wake_cond: atomic sync.Cond
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicWalkStats,
+    wakers: imut Array[sync.Waker]
 ) $inline {
     atomic(stats.active_jobs + 1)
     if !deque_push(my_deque, job_addr) {
@@ -2093,23 +2080,18 @@ fn publish_job(
         atomic(stats.overflow_count + 1)
     }
     if atomic_load(stats.idle_workers) > 0 {
-        wake_mutex.lock()
-        wake_cond.signal()
-        wake_mutex.unlock()
+        wake_all_workers(wakers)
     }
 }
 
 fn finish_job(
-    stats: atomic AtomicWalkStats,
-    wake_mutex: atomic core.Mutex,
-    wake_cond: atomic sync.Cond
+    stats: imut AtomicWalkStats,
+    wakers: imut Array[sync.Waker]
 ) $inline {
     let rem = atomic(stats.active_jobs - 1) - 1
     if rem <= 0 {
-        wake_mutex.lock()
         atomic_store(stats.done, true)
-        wake_cond.broadcast()
-        wake_mutex.unlock()
+        wake_all_workers(wakers)
     }
 }
 
@@ -2117,12 +2099,11 @@ fn run_walk_worker(
     wid: uint,
     num_workers: uint,
     w: WorkerState,
-    deques: atomic Array[atomic WorkDeque],
-    overflow_lock: atomic Lock[Array[uint]],
-    ig_keep: atomic Lock[Array[IgnoreNode]],
-    stats: atomic AtomicWalkStats,
-    wake_mutex: atomic core.Mutex,
-    wake_cond: atomic sync.Cond
+    deques: imut Array[imut WorkDeque],
+    overflow_lock: Lock[Array[uint]],
+    ig_keep: Lock[Array[IgnoreNode]],
+    stats: imut AtomicWalkStats,
+    wakers: imut Array[sync.Waker]
 ) {
     let lopts = w.opts
     let my_deque = deques[wid]
@@ -2171,13 +2152,11 @@ fn run_walk_worker(
         // 3. Park on condvar if no work available right now (or exit when all active jobs finish!)
         if job_addr == 0 {
             if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) : break
-            wake_mutex.lock()
             atomic(stats.idle_workers + 1)
             if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) {
                 atomic_store(stats.done, true)
-                wake_cond.broadcast()
+                wake_all_workers(wakers)
                 atomic(stats.idle_workers - 1)
-                wake_mutex.unlock()
                 break
             }
             let any_queued = atomic_load(stats.overflow_count) > 0
@@ -2194,12 +2173,10 @@ fn run_walk_worker(
             }
             if any_queued {
                 atomic(stats.idle_workers - 1)
-                wake_mutex.unlock()
                 continue
             }
-            wake_cond.wait(wake_mutex, 0) _
+            wakers[wid].wait(0)
             atomic(stats.idle_workers - 1)
-            wake_mutex.unlock()
             continue
         }
 
@@ -2223,7 +2200,7 @@ fn run_walk_worker(
                 sys_close(dirfd)
             }
             mem.free(job_ptr)
-            finish_job(stats, wake_mutex, wake_cond)
+            finish_job(stats, wakers)
             continue
         }
 
@@ -2244,7 +2221,7 @@ fn run_walk_worker(
         if dirfd < 0 {
             w.emit_error(String.copy_from_ptr(dj_path_p, dj_path_len) + ": failed to open directory")
             mem.free(job_ptr)
-            finish_job(stats, wake_mutex, wake_cond)
+            finish_job(stats, wakers)
             continue
         }
 
@@ -2319,7 +2296,7 @@ fn run_walk_worker(
                     dj_path_p, dj_path_len, dj_disp_p, dj_disp_len, dj_rel_p, dj_rel_len,
                     lptr, llen, dj_depth + 1, in_repo, cur_ig_addr, dj_root_dev
                 )
-                publish_job(my_deque, child_job, overflow_lock, stats, wake_mutex, wake_cond)
+                publish_job(my_deque, child_job, overflow_lock, stats, wakers)
             } else {
                 if !w.filter.file_allowed(rptr, rlen, lptr, llen) : continue
                 if lopts.max_filesize > 0 {
@@ -2346,7 +2323,7 @@ fn run_walk_worker(
                 let end = off + PAR_BATCH_FILES
                 if end > inline_end : end = inline_end
                 let batch_job = alloc_raw_file_batch(dj_path_p, dj_path_len, dj_disp_p, dj_disp_len, names_ptr, inline_files, off, end)
-                publish_job(my_deque, batch_job, overflow_lock, stats, wake_mutex, wake_cond)
+                publish_job(my_deque, batch_job, overflow_lock, stats, wakers)
                 off = end
             }
             inline_end = PAR_BATCH_FILES
@@ -2359,7 +2336,7 @@ fn run_walk_worker(
 
         sys_close(dirfd)
         mem.free(job_ptr)
-        finish_job(stats, wake_mutex, wake_cond)
+        finish_job(stats, wakers)
     }
 }
 
@@ -2408,7 +2385,7 @@ fn walk_linux_parallel(
     }
 
     // Pin immutable read-only config/engine/filter/ignore ONCE via Lock (marks entire graph shared!)
-    let ctx_lock: atomic Lock[SharedRunContext] = Lock[SharedRunContext].new(SharedRunContext {
+    let ctx_lock = Lock[SharedRunContext].new(SharedRunContext {
         opts: opts
         eng: eng
         filter: filter
@@ -2543,22 +2520,24 @@ fn walk_linux_parallel(
     if root_dir_jobs.length == 0 && initial_jobs < spawn_threads : spawn_threads = initial_jobs
 
     // Create per-worker lock-free Chase-Lev deques
-    let local_deques = Array[atomic WorkDeque]{}
+    let local_deques = Array[imut WorkDeque]{}
     let di: uint = 0
     while di < spawn_threads {
         let ring = mem.alloc(DEQUE_CAP * size_of(uint))
-        let dq: atomic WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
+        let dq: imut WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
         local_deques.append(dq)
         di++
     }
-    let deques: atomic Array[atomic WorkDeque] = local_deques
+    let deques: imut Array[imut WorkDeque] = local_deques
 
-    let overflow_lock: atomic Lock[Array[uint]] = Lock[Array[uint]].new(.{}) ! return
-    let ig_keep: atomic Lock[Array[IgnoreNode]] = Lock[Array[IgnoreNode]].new(.{}) ! return
-    let stats: atomic AtomicWalkStats = AtomicWalkStats { active_jobs: initial_jobs.to(int) }
-    let wake_mutex: atomic core.Mutex = core.Mutex.new() !!
-    let wake_cond: atomic sync.Cond = sync.Cond.new() !!
-    let out_mutex: atomic core.Mutex = core.Mutex.new() !!
+    let overflow_lock = Lock[Array[uint]].new(.{}) ! return
+    let ig_keep = Lock[Array[IgnoreNode]].new(.{}) ! return
+    let stats: imut AtomicWalkStats = AtomicWalkStats { active_jobs: initial_jobs.to(int) }
+    let local_wakers = Array[sync.Waker]{}
+    each 0 .. spawn_threads as _ : local_wakers.append(sync.Waker.new() !!)
+    let wakers: imut Array[sync.Waker] = local_wakers
+    let done_waker = sync.Waker.new() !!
+    let out_mutex: imut core.Mutex = core.Mutex.new() !!
 
     // Distribute initial root jobs round-robin across worker deques BEFORE spawn!
     // Every worker starts with work in its own local deque (zero initial steal/contention!)
@@ -2591,7 +2570,7 @@ fn walk_linux_parallel(
             let lfilt = filter_addr.@cast(FileFilter)
 
             let w = WorkerState.new(lopts, leng, lfilt, out_mutex)
-            run_walk_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+            run_walk_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wakers)
 
             w.flush_out(true)
             if w.matched_any : atomic_store(stats.matched_any, true)
@@ -2604,9 +2583,7 @@ fn walk_linux_parallel(
             atomic(stats.bytes_printed + w.bytes_printed)
             let done_n = atomic(stats.finished_workers + 1) + 1
             if done_n >= expected_helpers {
-                wake_mutex.lock()
-                wake_cond.broadcast()
-                wake_mutex.unlock()
+                done_waker.wake()
             }
             if !fast_exit_ok : w.free_buffers()
         }) ! break
@@ -2618,7 +2595,7 @@ fn walk_linux_parallel(
     stats_out.out_mutex = out_mutex
     let prev_eng = stats_out.eng
     if is_regex_eng : stats_out.eng = eng.clone_for_worker()
-    run_walk_worker(0, spawn_threads, stats_out, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+    run_walk_worker(0, spawn_threads, stats_out, deques, overflow_lock, ig_keep, stats, wakers)
     stats_out.eng = prev_eng
     stats_out.flush_out(true)
     stats_out.out_mutex = null
@@ -2630,12 +2607,8 @@ fn walk_linux_parallel(
             if (spin & 7) == 7 : sys_sched_yield()
             spin++
         }
-        if atomic_load(stats.finished_workers) < expected_helpers {
-            wake_mutex.lock()
-            while atomic_load(stats.finished_workers) < expected_helpers {
-                wake_cond.wait(wake_mutex, 0) _
-            }
-            wake_mutex.unlock()
+        while atomic_load(stats.finished_workers) < expected_helpers {
+            done_waker.wait(0)
         }
     } else {
         each workers as th : th.await()

@@ -338,39 +338,39 @@ struct RawStatBatchJob {
 }
 
 class AtomicDuStats {
-    + active_jobs: int (0)
+    + atomic active_jobs: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + overflow_count: int (0)
+    + atomic overflow_count: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + finished_workers: int (0)
+    + atomic finished_workers: int (0)
     _r0: int (0); _r1: int (0); _r2: int (0); _r3: int (0); _r4: int (0); _r5: int (0); _r6: int (0)
-    + done: bool (false)
+    + atomic done: bool (false)
 }
 
 class WorkDeque {
-    + top: int (0)
+    + atomic top: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + bottom: int (0)
+    + atomic bottom: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
     + ring_addr: uint (0)
 }
 
-fn deque_push(d: atomic WorkDeque, item: uint) bool $inline {
+fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
     let b = atomic_load(d.bottom)
     let t = atomic_load(d.top)
     if b - t >= DEQUE_CAP : return false
-    let ring = atomic_load(d.ring_addr).@cast(ptr)
+    let ring = d.ring_addr.@cast(ptr)
     @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
     atomic_store(d.bottom, b + 1)
     return true
 }
 
-fn deque_pop(d: atomic WorkDeque) uint $inline {
+fn deque_pop(d: imut WorkDeque) uint $inline {
     let b = atomic_load(d.bottom) - 1
     atomic_store(d.bottom, b)
     let t = atomic_load(d.top)
     if t <= b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
         if t == b {
             if !atomic_cas(d.top, t, t + 1) : item = 0
@@ -382,22 +382,31 @@ fn deque_pop(d: atomic WorkDeque) uint $inline {
     return 0
 }
 
-fn deque_steal(d: atomic WorkDeque) uint $inline {
+fn deque_steal(d: imut WorkDeque) uint $inline {
     let t = atomic_load(d.top)
     let b = atomic_load(d.bottom)
     if t < b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
         if atomic_cas(d.top, t, t + 1) : return item
     }
     return 0
 }
 
+class InodeSets {
+    + inodes: InodeSet
+    + dir_cycle: InodeSet
+
+    static fn new() InodeSets {
+        return InodeSets {
+            inodes: InodeSet.new()
+            dir_cycle: InodeSet.new()
+        }
+    }
+}
+
 class SharedDuCtx {
     + opts: CliOptions
-    + tree_addr: uint
-    + inode_addr: uint
-    + dir_cycle_addr: uint
 }
 
 class DuWorker {
@@ -504,19 +513,19 @@ fn stat_bytes(st: DuStat, apparent: bool) uint $inline {
 
 #if OS == "linux"
 
-fn should_count_inode(st: DuStat, opts: CliOptions, inode_mutex: atomic core.Mutex, inode_addr: uint) bool $inline {
+fn should_count_inode(st: DuStat, opts: CliOptions, inode_lock: Lock[InodeSets]) bool $inline {
     if opts.count_links || st.nlink <= 1 : return true
-    inode_mutex.lock()
-    let iset = inode_addr.@cast(InodeSet)
-    let first = iset.insert(st.dev, st.ino)
-    inode_mutex.unlock()
+    let first = false
+    lock inode_lock as sets {
+        first = sets.inodes.insert(st.dev, st.ino)
+    }
     return first
 }
 
 fn push_job(
-    my_deque: atomic WorkDeque,
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicDuStats,
+    my_deque: imut WorkDeque,
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicDuStats,
     job_addr: uint
 ) $inline {
     atomic(stats.active_jobs + 1)
@@ -529,8 +538,7 @@ fn push_job(
 fn process_stat_batch_linux(
     w: DuWorker,
     job_addr: uint,
-    inode_mutex: atomic core.Mutex,
-    inode_addr: uint
+    inode_lock: Lock[InodeSets]
 ) {
     let p = job_addr.@cast(ptr)
     let j = p.@cast(*RawStatBatchJob)
@@ -553,7 +561,7 @@ fn process_stat_batch_linux(
             let np = cur.@offset(2)
             let st = sys_fstatat(dirfd, np, follow)
             if st.ok {
-                if should_count_inode(st, opts, inode_mutex, inode_addr) {
+                if should_count_inode(st, opts, inode_lock) {
                     sum_bytes += stat_bytes(st, apparent)
                     sum_files++
                 }
@@ -570,14 +578,11 @@ fn process_stat_batch_linux(
 fn process_dir_job_linux(
     w: DuWorker,
     job_addr: uint,
-    my_deque: atomic WorkDeque,
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicDuStats,
-    node_mutex: atomic core.Mutex,
-    tree_addr: uint,
-    inode_mutex: atomic core.Mutex,
-    inode_addr: uint,
-    dir_cycle_addr: uint,
+    my_deque: imut WorkDeque,
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicDuStats,
+    tree_lock: Lock[DuTree],
+    inode_lock: Lock[InodeSets],
     parallel: bool
 ) {
     let jp = job_addr.@cast(ptr)
@@ -611,10 +616,10 @@ fn process_dir_job_linux(
                 return
             }
             if follow {
-                inode_mutex.lock()
-                let cset = dir_cycle_addr.@cast(InodeSet)
-                let fresh = cset.insert(dst.dev, dst.ino)
-                inode_mutex.unlock()
+                let fresh = false
+                lock inode_lock as sets {
+                    fresh = sets.dir_cycle.insert(dst.dev, dst.ino)
+                }
                 if !fresh {
                     sys_close(dirfd)
                     mem.free(jp)
@@ -688,10 +693,9 @@ fn process_dir_job_linux(
                 let child_bid = bid.to(u32)
                 if depth + 1 <= max_d {
                     let cp, clen = w.build_child_path(path_p, path_len, name_p, nlen)
-                    node_mutex.lock()
-                    let tree = tree_addr.@cast(DuTree)
-                    child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name_p, nlen, cp, clen)
-                    node_mutex.unlock()
+                    lock tree_lock as tree {
+                        child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name_p, nlen, cp, clen)
+                    }
                 }
                 let cjob = alloc_dir_job_child(path_p, path_len, name_p, nlen, (depth + 1).to(u16), child_bid, root_dev)
                 push_job(my_deque, overflow_lock, stats, cjob)
@@ -705,7 +709,7 @@ fn process_dir_job_linux(
             if inline_files < PAR_STAT_BATCH {
                 inline_files++
                 let st = sys_fstatat(dirfd, name_p, follow)
-                if st.ok && should_count_inode(st, opts, inode_mutex, inode_addr) {
+                if st.ok && should_count_inode(st, opts, inode_lock) {
                     local_bytes += stat_bytes(st, apparent)
                     local_files++
                 }
@@ -730,10 +734,9 @@ fn process_dir_job_linux(
                 let child_bid = bid.to(u32)
                 if depth + 1 <= max_d {
                     let cp, clen = w.build_child_path(path_p, path_len, name_p, nlen)
-                    node_mutex.lock()
-                    let tree = tree_addr.@cast(DuTree)
-                    child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name_p, nlen, cp, clen)
-                    node_mutex.unlock()
+                    lock tree_lock as tree {
+                        child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name_p, nlen, cp, clen)
+                    }
                 }
                 let cjob = alloc_dir_job_child(path_p, path_len, name_p, nlen, (depth + 1).to(u16), child_bid, root_dev)
                 push_job(my_deque, overflow_lock, stats, cjob)
@@ -742,14 +745,14 @@ fn process_dir_job_linux(
             continue
         }
 
-        if should_count_inode(st, opts, inode_mutex, inode_addr) {
+        if should_count_inode(st, opts, inode_lock) {
             let sz = stat_bytes(st, apparent)
             if opts.show_all && depth + 1 <= max_d {
                 let cp, clen = w.build_child_path(path_p, path_len, name_p, nlen)
-                node_mutex.lock()
-                let tree = tree_addr.@cast(DuTree)
-                let fbid = tree.add_node(bid.to(u32), (depth + 1).to(u16), false, name_p, nlen, cp, clen)
-                node_mutex.unlock()
+                let fbid: u32 = 0
+                lock tree_lock as tree {
+                    fbid = tree.add_node(bid.to(u32), (depth + 1).to(u16), false, name_p, nlen, cp, clen)
+                }
                 w.add_to_bucket(fbid.to(uint), sz, 1, 0)
             } else {
                 local_bytes += sz
@@ -809,11 +812,11 @@ fn du_worker_loop(
     num_workers: uint,
     shared_addr: uint,
     init_buckets: uint,
-    deques: atomic Array[atomic WorkDeque],
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicDuStats,
-    node_mutex: atomic core.Mutex,
-    inode_mutex: atomic core.Mutex
+    deques: imut Array[imut WorkDeque],
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicDuStats,
+    tree_lock: Lock[DuTree],
+    inode_lock: Lock[InodeSets]
 ) {
     let shared = shared_addr.@cast(SharedDuCtx)
     let w = DuWorker.new(shared.opts, init_buckets)
@@ -853,10 +856,10 @@ fn du_worker_loop(
             if kind == JOB_DIR {
                 process_dir_job_linux(
                     w, job_addr, my_deque, overflow_lock, stats,
-                    node_mutex, shared.tree_addr, inode_mutex, shared.inode_addr, shared.dir_cycle_addr, parallel
+                    tree_lock, inode_lock, parallel
                 )
             } else {
-                process_stat_batch_linux(w, job_addr, inode_mutex, shared.inode_addr)
+                process_stat_batch_linux(w, job_addr, inode_lock)
             }
             let prev = atomic(stats.active_jobs - 1)
             if prev <= 1 : atomic_store(stats.done, true)
@@ -871,11 +874,10 @@ fn du_worker_loop(
         }
     }
 
-    node_mutex.lock()
-    let tree = shared.tree_addr.@cast(DuTree)
-    tree.merge_worker_buckets(w.buckets, w.buckets_cap)
-    if w.had_error : tree.had_error = true
-    node_mutex.unlock()
+    lock tree_lock as tree {
+        tree.merge_worker_buckets(w.buckets, w.buckets_cap)
+        if w.had_error : tree.had_error = true
+    }
 
     w.free_buffers()
     atomic(stats.finished_workers + 1)
@@ -904,11 +906,18 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
         return (true, Array[NodeEntry]{ single })
     }
 
-    let tree = DuTree.new(64)
-    let root_id = tree.add_node(0, 0, true, clean.data, clean.bytes, clean.data, clean.bytes)
-    let inode_set = InodeSet.new()
-    let dir_cycle = InodeSet.new()
-    if opts.dereference : dir_cycle.insert(rst.dev, rst.ino)
+    let tree_lock = Lock[DuTree].new(DuTree.new(64)) ! return (false, Array[NodeEntry]{})
+    let inode_lock = Lock[InodeSets].new(InodeSets.new()) ! {
+        lock tree_lock as t : t.free_tree()
+        return (false, Array[NodeEntry]{})
+    }
+    let root_id: u32 = 0
+    lock tree_lock as t {
+        root_id = t.add_node(0, 0, true, clean.data, clean.bytes, clean.data, clean.bytes)
+    }
+    if opts.dereference {
+        lock inode_lock as sets : sets.dir_cycle.insert(rst.dev, rst.ino)
+    }
 
     let main_w = DuWorker.new(opts, 64)
     let root_jobs = Array[uint]{}
@@ -917,9 +926,11 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
     if dirfd < 0 {
         let msg = "vdu: cannot open directory '" + root_path + "'\n"
         sys_write_all(2, msg.data, msg.bytes)
-        tree.free_tree()
-        inode_set.free_set()
-        dir_cycle.free_set()
+        lock tree_lock as t : t.free_tree()
+        lock inode_lock as sets {
+            sets.inodes.free_set()
+            sets.dir_cycle.free_set()
+        }
         main_w.free_buffers()
         return (false, Array[NodeEntry]{})
     }
@@ -983,7 +994,9 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
         let kind = sys_dt_to_kind(d_type)
         if kind == KIND_DIR {
             let cbid = root_id
-            if max_d >= 1 : cbid = tree.add_node(root_id, 1, true, name_p, nlen, cp, clen)
+            if max_d >= 1 {
+                lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name_p, nlen, cp, clen)
+            }
             let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.dev)
             root_jobs.append(cjob)
             pos += reclen
@@ -1002,18 +1015,24 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
 
         if st.kind == KIND_DIR {
             let cbid = root_id
-            if max_d >= 1 : cbid = tree.add_node(root_id, 1, true, name_p, nlen, cp, clen)
+            if max_d >= 1 {
+                lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name_p, nlen, cp, clen)
+            }
             let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.dev)
             root_jobs.append(cjob)
             pos += reclen
             continue
         }
 
-        let count_it = opts.count_links || st.nlink <= 1 || inode_set.insert(st.dev, st.ino)
+        let count_it = opts.count_links || st.nlink <= 1
+        if !count_it {
+            lock inode_lock as sets : count_it = sets.inodes.insert(st.dev, st.ino)
+        }
         if count_it {
             let sz = stat_bytes(st, apparent)
             if show_top_files {
-                let fbid = tree.add_node(root_id, 1, false, name_p, nlen, cp, clen)
+                let fbid: u32 = 0
+                lock tree_lock as t : fbid = t.add_node(root_id, 1, false, name_p, nlen, cp, clen)
                 main_w.add_to_bucket(fbid.to(uint), sz, 1, 0)
             } else {
                 main_w.add_to_bucket(root_id.to(uint), sz, 1, 0)
@@ -1029,8 +1048,12 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
         while fi < fcount {
             let np = dents.@offset(batch_offs[fi])
             let st = sys_fstatat(dirfd, np, follow)
-            if st.ok && (opts.count_links || st.nlink <= 1 || inode_set.insert(st.dev, st.ino)) {
-                main_w.add_to_bucket(root_id.to(uint), stat_bytes(st, apparent), 1, 0)
+            if st.ok {
+                let c_it = opts.count_links || st.nlink <= 1
+                if !c_it {
+                    lock inode_lock as sets : c_it = sets.inodes.insert(st.dev, st.ino)
+                }
+                if c_it : main_w.add_to_bucket(root_id.to(uint), stat_bytes(st, apparent), 1, 0)
             }
             fi++
         }
@@ -1073,7 +1096,11 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
     sys_close(dirfd)
     if heap_dents : mem.free(dents)
 
-    tree.merge_worker_buckets(main_w.buckets, main_w.buckets_cap)
+    let init_b: uint = 16
+    lock tree_lock as t {
+        t.merge_worker_buckets(main_w.buckets, main_w.buckets_cap)
+        init_b = t.meta_len + 16
+    }
     main_w.free_buffers()
 
     if root_jobs.length > 0 {
@@ -1085,42 +1112,27 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
             if nthreads < 1 : nthreads = 1
         }
 
-        let local_deques = Array[atomic WorkDeque]{}
+        let local_deques = Array[imut WorkDeque]{}
         let rings = Array[ptr]{}
         let ti: uint = 0
         while ti < nthreads {
             let r = mem.alloc(DEQUE_CAP * size_of(uint))
             rings.append(r)
-            let d: atomic WorkDeque = WorkDeque { ring_addr: r.@cast(uint) }
+            let d: imut WorkDeque = WorkDeque { ring_addr: r.@cast(uint) }
             local_deques.append(d)
             ti++
         }
-        let deques: atomic Array[atomic WorkDeque] = local_deques
+        let deques: imut Array[imut WorkDeque] = local_deques
 
-        let overflow_lock: atomic Lock[Array[uint]] = Lock[Array[uint]].new(.{}) ! {
+        let overflow_lock = Lock[Array[uint]].new(.{}) ! {
             each rings as r : mem.free(r)
-            tree.free_tree(); inode_set.free_set(); dir_cycle.free_set()
+            lock tree_lock as t : t.free_tree()
+            lock inode_lock as sets { sets.inodes.free_set(); sets.dir_cycle.free_set() }
             return (false, Array[NodeEntry]{})
         }
-        let node_mutex: atomic core.Mutex = core.Mutex.new() ! {
-            each rings as r : mem.free(r)
-            tree.free_tree(); inode_set.free_set(); dir_cycle.free_set()
-            return (false, Array[NodeEntry]{})
-        }
-        let inode_mutex: atomic core.Mutex = core.Mutex.new() ! {
-            each rings as r : mem.free(r)
-            tree.free_tree(); inode_set.free_set(); dir_cycle.free_set()
-            return (false, Array[NodeEntry]{})
-        }
-        let stats: atomic AtomicDuStats = AtomicDuStats {}
-        let shared = SharedDuCtx {
-            opts: opts
-            tree_addr: tree.@cast(uint)
-            inode_addr: inode_set.@cast(uint)
-            dir_cycle_addr: dir_cycle.@cast(uint)
-        }
+        let stats: imut AtomicDuStats = AtomicDuStats {}
+        let shared = SharedDuCtx { opts: opts }
         let shared_addr = shared.@cast(uint)
-        let init_b = tree.meta_len + 16
 
         atomic_store(stats.active_jobs, root_jobs.length.to(int))
         let rr: uint = 0
@@ -1133,7 +1145,7 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
         }
 
         if nthreads == 1 {
-            du_worker_loop(0, 1, shared_addr, init_b, deques, overflow_lock, stats, node_mutex, inode_mutex)
+            du_worker_loop(0, 1, shared_addr, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
         } else {
             let workers = Array[thread.Thread[void]]{}
             let spawned: int = 1
@@ -1141,7 +1153,7 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
             while wi < nthreads {
                 let my_id = wi
                 let t = thread.start(fn() {
-                    du_worker_loop(my_id, nthreads, shared_addr, init_b, deques, overflow_lock, stats, node_mutex, inode_mutex)
+                    du_worker_loop(my_id, nthreads, shared_addr, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
                 }) ! {
                     wi++
                     continue
@@ -1150,7 +1162,7 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
                 spawned++
                 wi++
             }
-            du_worker_loop(0, nthreads, shared_addr, init_b, deques, overflow_lock, stats, node_mutex, inode_mutex)
+            du_worker_loop(0, nthreads, shared_addr, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
 
             while atomic_load(stats.finished_workers) < spawned {
                 sys_sched_yield()
@@ -1163,11 +1175,17 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
         each rings as r : mem.free(r)
     }
 
-    let nodes = tree.materialize_and_rollup()
-    let ok = !tree.had_error
-    tree.free_tree()
-    inode_set.free_set()
-    dir_cycle.free_set()
+    let nodes = Array[NodeEntry]{}
+    let ok = true
+    lock tree_lock as t {
+        nodes = t.materialize_and_rollup()
+        ok = !t.had_error
+        t.free_tree()
+    }
+    lock inode_lock as sets {
+        sets.inodes.free_set()
+        sets.dir_cycle.free_set()
+    }
     return (ok, nodes)
 }
 

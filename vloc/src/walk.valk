@@ -159,42 +159,42 @@ struct RawFileBatchJob {
 }
 
 class AtomicLocStats {
-    + active_jobs: int (0)
+    + atomic active_jobs: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + idle_workers: int (0)
+    + atomic idle_workers: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + overflow_count: int (0)
+    + atomic overflow_count: int (0)
     _r0: int (0); _r1: int (0); _r2: int (0); _r3: int (0); _r4: int (0); _r5: int (0); _r6: int (0)
-    + finished_workers: int (0)
+    + atomic finished_workers: int (0)
     _s0: int (0); _s1: int (0); _s2: int (0); _s3: int (0); _s4: int (0); _s5: int (0); _s6: int (0)
-    + done: bool (false)
-    + had_error: bool (false)
+    + atomic done: bool (false)
+    + atomic had_error: bool (false)
 }
 
 class WorkDeque {
-    + top: int (0)
+    + atomic top: int (0)
     _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + bottom: int (0)
+    + atomic bottom: int (0)
     _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
     + ring_addr: uint (0)
 }
 
-fn deque_push(d: atomic WorkDeque, item: uint) bool $inline {
+fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
     let b = atomic_load(d.bottom)
     let t = atomic_load(d.top)
     if b - t >= DEQUE_CAP : return false
-    let ring = atomic_load(d.ring_addr).@cast(ptr)
+    let ring = d.ring_addr.@cast(ptr)
     @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
     atomic_store(d.bottom, b + 1)
     return true
 }
 
-fn deque_pop(d: atomic WorkDeque) uint $inline {
+fn deque_pop(d: imut WorkDeque) uint $inline {
     let b = atomic_load(d.bottom) - 1
     atomic_store(d.bottom, b)
     let t = atomic_load(d.top)
     if t <= b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
         if t == b {
             if !atomic_cas(d.top, t, t + 1) : item = 0
@@ -206,11 +206,11 @@ fn deque_pop(d: atomic WorkDeque) uint $inline {
     return 0
 }
 
-fn deque_steal(d: atomic WorkDeque) uint $inline {
+fn deque_steal(d: imut WorkDeque) uint $inline {
     let t = atomic_load(d.top)
     let b = atomic_load(d.bottom)
     if t < b {
-        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let ring = d.ring_addr.@cast(ptr)
         let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
         if atomic_cas(d.top, t, t + 1) : return item
     }
@@ -497,9 +497,9 @@ fn process_file_batch_linux(w: LocWorker, job_addr: uint) {
 }
 
 fn push_job(
-    my_deque: atomic WorkDeque,
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicLocStats,
+    my_deque: imut WorkDeque,
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicLocStats,
     job_addr: uint
 ) $inline {
     atomic(stats.active_jobs + 1)
@@ -512,10 +512,10 @@ fn push_job(
 fn process_dir_job_linux(
     w: LocWorker,
     job_addr: uint,
-    my_deque: atomic WorkDeque,
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicLocStats,
-    ig_keep_lock: atomic Lock[Array[IgnoreNode]],
+    my_deque: imut WorkDeque,
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicLocStats,
+    ig_keep_lock: Lock[Array[IgnoreNode]],
     parallel: bool
 ) {
     let jp = job_addr.@cast(ptr)
@@ -737,11 +737,11 @@ fn loc_worker_loop(
     wid: uint,
     num_workers: uint,
     shared_addr: uint,
-    deques: atomic Array[atomic WorkDeque],
-    overflow_lock: atomic Lock[Array[uint]],
-    stats: atomic AtomicLocStats,
-    ig_keep_lock: atomic Lock[Array[IgnoreNode]],
-    merge_mutex: atomic core.Mutex,
+    deques: imut Array[imut WorkDeque],
+    overflow_lock: Lock[Array[uint]],
+    stats: imut AtomicLocStats,
+    ig_keep_lock: Lock[Array[IgnoreNode]],
+    merge_mutex: imut core.Mutex,
     results_addr: uint
 ) {
     let shared = shared_addr.@cast(SharedLocCtx)
@@ -1041,22 +1041,22 @@ fn walk_root_linux(root_path: String, opts: CliOptions, langs: Array[LangInfo], 
         if nthreads < 1 : nthreads = 1
     }
 
-    let local_deques = Array[atomic WorkDeque]{}
+    let local_deques = Array[imut WorkDeque]{}
     let rings = Array[ptr]{}
     let ti: uint = 0
     while ti < nthreads {
         let r = mem.alloc(DEQUE_CAP * size_of(uint))
         rings.append(r)
-        let d: atomic WorkDeque = WorkDeque { ring_addr: r.@cast(uint) }
+        let d: imut WorkDeque = WorkDeque { ring_addr: r.@cast(uint) }
         local_deques.append(d)
         ti++
     }
-    let deques: atomic Array[atomic WorkDeque] = local_deques
+    let deques: imut Array[imut WorkDeque] = local_deques
 
-    let overflow_lock: atomic Lock[Array[uint]] = Lock[Array[uint]].new(.{}) ! return
-    let ig_keep_lock: atomic Lock[Array[IgnoreNode]] = Lock[Array[IgnoreNode]].new(root_ig_keep) ! return
-    let merge_mutex: atomic core.Mutex = core.Mutex.new() ! return
-    let stats: atomic AtomicLocStats = AtomicLocStats {}
+    let overflow_lock = Lock[Array[uint]].new(.{}) ! return
+    let ig_keep_lock = Lock[Array[IgnoreNode]].new(root_ig_keep) ! return
+    let merge_mutex: imut core.Mutex = core.Mutex.new() ! return
+    let stats: imut AtomicLocStats = AtomicLocStats {}
     let shared = SharedLocCtx { opts: opts, langs: langs, root_ig: root_ig }
     let shared_addr = shared.@cast(uint)
     let results_addr = out_results.@cast(uint)

@@ -60,7 +60,7 @@ class PrefixFdReader is io.Reader {
     path_ptr: ptr,
     path_len: uint,
     is_explicit: bool,
-    stop_stats: ?atomic AtomicWalkStats
+    stop_stats: ?imut AtomicWalkStats
 ) {
     let opts = w.opts
     let eng = w.eng

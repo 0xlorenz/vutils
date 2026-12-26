@@ -34,8 +34,7 @@ fn was_ws_before(data: ptr, start: uint) bool {
     return false
 }
 
-fn run_file_chunk(sh_addr: uint, cid: uint) {
-    let sh = sh_addr.@cast(ChunkWcShared)
+fn run_file_chunk(sh: imut ChunkWcShared, cid: uint) {
     let start = @ptrv(sh.starts, uint, cid)
     let end = @ptrv(sh.ends, uint, cid)
     let slot = sh.out_counts.@offset(cid * size_of(WcCounts)).@cast(*WcCounts)
@@ -88,24 +87,23 @@ fn count_mmap_parallel(data: ptr, len: uint, flags: u32, nthreads: uint) WcCount
         ci++
     }
 
-    let sh = ChunkWcShared { data: data, flags: flags, starts: starts, ends: ends, out_counts: out_counts }
-    let sh_addr = sh.@cast(uint)
+    let sh: imut ChunkWcShared = ChunkWcShared { data: data, flags: flags, starts: starts, ends: ends, out_counts: out_counts }
 
     let workers = Array[thread.Thread[void]]{}
     let wi: uint = 1
     while wi < actual {
         let my_cid = wi
         let t = thread.start(fn() {
-            run_file_chunk(sh_addr, my_cid)
+            run_file_chunk(sh, my_cid)
         }) ! {
-            run_file_chunk(sh_addr, my_cid)
+            run_file_chunk(sh, my_cid)
             wi++
             continue
         }
         workers.append(t)
         wi++
     }
-    run_file_chunk(sh_addr, 0)
+    run_file_chunk(sh, 0)
     each workers as t : t.await()
 
     let total = WcCounts {}
@@ -241,17 +239,16 @@ fn count_file_path(path: String, flags: u32, nthreads: uint, allow_par_single: b
 
 // Multi-file parallel pool (preserves exact input order!)
 class MultiFileShared {
-    + files: Array[String]
+    + files: imut Array[String]
     + flags: u32
     + results: ptr
-    + next_idx: uint (0)
+    + atomic next_idx: uint (0)
 }
 
-fn multi_file_worker(sh_addr: uint, next_atomic: atomic AtomicCounter) {
-    let sh = sh_addr.@cast(MultiFileShared)
+fn multi_file_worker(sh: imut MultiFileShared) {
     let total = sh.files.length
     while true {
-        let idx = atomic(next_atomic.val + 1)
+        let idx = atomic(sh.next_idx + 1)
         if idx >= total : break
         let r = count_file_path(sh.files[idx], sh.flags, 1, false)
         let slot = sh.results.@offset(idx * size_of(FileWcResult)).@cast(*FileWcResult)
@@ -259,10 +256,6 @@ fn multi_file_worker(sh_addr: uint, next_atomic: atomic AtomicCounter) {
         slot.ok = r.ok
         slot.is_dir = r.is_dir
     }
-}
-
-class AtomicCounter {
-    + val: uint (0)
 }
 
 fn load_files0(src_path: String) (bool, Array[String]) {
@@ -391,13 +384,14 @@ fn main(args: Array[String]) i32 {
 
     // Case 2: 1 or more file operands
     let nfiles = files.length
+    let files_view: imut Array[String] = files
     let results = mem.calloc(nfiles * size_of(FileWcResult))
     let had_err = false
 
     if nfiles == 1 || nthreads == 1 || nfiles < 4 {
         let i: uint = 0
         while i < nfiles {
-            let r = count_file_path(files[i], flags, nthreads, nfiles == 1)
+            let r = count_file_path(files_view[i], flags, nthreads, nfiles == 1)
             let slot = results.@offset(i * size_of(FileWcResult)).@cast(*FileWcResult)
             slot.counts = r.counts
             slot.ok = r.ok
@@ -406,14 +400,12 @@ fn main(args: Array[String]) i32 {
         }
     } else {
         let use_t = nfiles < nthreads ? nfiles : nthreads
-        let sh = MultiFileShared { files: files, flags: flags, results: results }
-        let sh_addr = sh.@cast(uint)
-        let counter: atomic AtomicCounter = AtomicCounter {}
+        let sh: imut MultiFileShared = MultiFileShared { files: files_view, flags: flags, results: results }
         let workers = Array[thread.Thread[void]]{}
         let wi: uint = 1
         while wi < use_t {
             let t = thread.start(fn() {
-                multi_file_worker(sh_addr, counter)
+                multi_file_worker(sh)
             }) ! {
                 wi++
                 continue
@@ -421,7 +413,7 @@ fn main(args: Array[String]) i32 {
             workers.append(t)
             wi++
         }
-        multi_file_worker(sh_addr, counter)
+        multi_file_worker(sh)
         each workers as t : t.await()
     }
 
@@ -465,7 +457,7 @@ fn main(args: Array[String]) i32 {
         while i < nfiles {
             let s = results.@offset(i * size_of(FileWcResult)).@cast(*FileWcResult)
             if s.ok || s.is_dir {
-                format_row(out, s.counts, flags, col_w, files[i], true)
+                format_row(out, s.counts, flags, col_w, files_view[i], true)
             }
             i++
         }
