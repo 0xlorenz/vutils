@@ -10,7 +10,6 @@ use valk.thread
 value DENT_BUF_SIZE (32768)
 value OUT_FLUSH_CAP (32768)
 value DEQUE_CAP (1024)
-value DEQUE_MASK (1023)
 value MAX_WALK_DEPTH (4096)
 
 // ANSI colors matching fd/LS_COLORS defaults
@@ -45,52 +44,6 @@ class AtomicFindStats {
 class SharedFindCtx {
     + matcher: FindMatcher
     + root_ig: IgnoreNode
-}
-
-class WorkDeque {
-    + atomic top: int (0)
-    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + atomic bottom: int (0)
-    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + ring_addr: uint (0)
-}
-
-fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
-    let b = atomic_load(d.bottom)
-    let t = atomic_load(d.top)
-    if b - t >= DEQUE_CAP : return false
-    let ring = d.ring_addr.@cast(ptr)
-    @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
-    atomic_store(d.bottom, b + 1)
-    return true
-}
-
-fn deque_pop(d: imut WorkDeque) uint $inline {
-    let b = atomic_load(d.bottom) - 1
-    atomic_store(d.bottom, b)
-    let t = atomic_load(d.top)
-    if t <= b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
-        if t == b {
-            if !atomic_cas(d.top, t, t + 1) : item = 0
-            atomic_store(d.bottom, t + 1)
-        }
-        return item
-    }
-    atomic_store(d.bottom, t)
-    return 0
-}
-
-fn deque_steal(d: imut WorkDeque) uint $inline {
-    let t = atomic_load(d.top)
-    let b = atomic_load(d.bottom)
-    if t < b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
-        if atomic_cas(d.top, t, t + 1) : return item
-    }
-    return 0
 }
 
 // Raw packed directory job: header + path\0 + disp + rel
@@ -624,14 +577,14 @@ fn wake_all_workers(wakers: imut Array[sync.Waker]) $inline {
 }
 
 fn publish_job(
-    my_deque: imut WorkDeque,
+    my_deque: sync.WorkDeque[uint],
     job_addr: uint,
     overflow_lock: Lock[Array[uint]],
     stats: imut AtomicFindStats,
     wakers: imut Array[sync.Waker]
 ) $inline {
     atomic(stats.active_jobs + 1)
-    if !deque_push(my_deque, job_addr) {
+    my_deque.push(job_addr) ! {
         lock overflow_lock as ov : ov.append(job_addr)
         atomic(stats.overflow_count + 1)
     }
@@ -655,7 +608,7 @@ fn run_find_worker(
     wid: uint,
     num_workers: uint,
     w: FindWorker,
-    deques: imut Array[imut WorkDeque],
+    deques: imut Array[sync.WorkDeque[uint]],
     overflow_lock: Lock[Array[uint]],
     ig_keep: Lock[Array[IgnoreNode]],
     stats: imut AtomicFindStats,
@@ -670,7 +623,7 @@ fn run_find_worker(
     while true {
         if atomic_load(stats.stop_flag) : break
 
-        let job_addr = deque_pop(my_deque)
+        let job_addr = my_deque.pop() ! 0
         if job_addr == 0 {
             if atomic_load(stats.overflow_count) > 0 {
                 lock overflow_lock as ov {
@@ -688,7 +641,7 @@ fn run_find_worker(
                     let k: uint = 1
                     while k < num_workers {
                         let victim = (wid + k) % num_workers
-                        job_addr = deque_steal(deques[victim])
+                        job_addr = deques[victim].steal() ! 0
                         if job_addr != 0 : break
                         k++
                     }
@@ -713,7 +666,7 @@ fn run_find_worker(
                 let di: uint = 0
                 while di < num_workers {
                     let d = deques[di]
-                    if atomic_load(d.top) < atomic_load(d.bottom) { any_q = true; break }
+                    if !d.is_empty() { any_q = true; break }
                     di++
                 }
             }
@@ -998,15 +951,13 @@ fn run_find_worker(
 
     atomic_store(stats.active_jobs, root_jobs.length.to(int))
 
-    let local_deques = Array[imut WorkDeque]{}
+    let local_deques = Array[sync.WorkDeque[uint]]{}
     let di: uint = 0
     while di < spawn_threads {
-        let ring = mem.alloc(DEQUE_CAP * size_of(uint))
-        let dq: imut WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
-        local_deques.append(dq)
+        local_deques.append(sync.WorkDeque[uint].new(DEQUE_CAP))
         di++
     }
-    let deques: imut Array[imut WorkDeque] = local_deques
+    let deques: imut Array[sync.WorkDeque[uint]] = local_deques
 
     let overflow_lock = Lock[Array[uint]].new(.{}) ! return
     let ig_keep = Lock[Array[IgnoreNode]].new(.{}) ! return
@@ -1019,7 +970,7 @@ fn run_find_worker(
 
     let rr: uint = 0
     each root_jobs as jb {
-        if !deque_push(deques[rr % spawn_threads], jb) {
+        deques[rr % spawn_threads].push(jb) ! {
             lock overflow_lock as ov : ov.append(jb)
             atomic(stats.overflow_count + 1)
         }
@@ -1078,11 +1029,9 @@ fn run_find_worker(
         while di < spawn_threads {
             let d = deques[di]
             while true {
-                let left = deque_pop(d)
-                if left == 0 : break
+                let left = d.pop() ! break
                 mem.free(left.@cast(ptr))
             }
-            mem.free(atomic_load(d.ring_addr).@cast(ptr))
             di++
         }
         lock overflow_lock as ov {

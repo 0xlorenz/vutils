@@ -1,14 +1,11 @@
-@unsafe
-
 use valk.core
 use valk.fs
 use valk.io
-use valk.mem
+use valk.sync
 use valk.thread
 
 value DENT_BUF_SIZE (32768)
 value DEQUE_CAP (1024)
-value DEQUE_MASK (1023)
 value MAX_WALK_DEPTH (4096)
 value PAR_STAT_BATCH (128)
 
@@ -24,7 +21,9 @@ value ANSI_RED ("\x1b[31m")
 // ============================================================================
 // Linear-time glob matcher for -X / --exclude
 // ============================================================================
-+ fn glob_match_bytes(pat: ptr, plen: uint, txt: ptr, tlen: uint) bool {
++ fn glob_match_bytes(pat: local &[u8], txt: local &[u8]) bool {
+    let plen = pat.length
+    let tlen = txt.length
     let pi: uint = 0
     let ti: uint = 0
     let star_p: uint = uint.$max
@@ -32,9 +31,9 @@ value ANSI_RED ("\x1b[31m")
 
     while ti < tlen {
         if pi < plen {
-            let pc = @ptrv(pat, u8, pi)
+            let pc = pat[pi]
             if pc == '*' {
-                while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+                while pi < plen && pat[pi] == '*' : pi++
                 if pi == plen : return true
                 star_p = pi
                 star_t = ti
@@ -42,8 +41,8 @@ value ANSI_RED ("\x1b[31m")
             }
             if pc == '?' { pi++; ti++; continue }
             if pc == '\\' && pi + 1 < plen {
-                if @ptrv(txt, u8, ti) == @ptrv(pat, u8, pi + 1) { pi += 2; ti++; continue }
-            } else if pc == @ptrv(txt, u8, ti) {
+                if txt[ti] == pat[pi + 1] { pi += 2; ti++; continue }
+            } else if pc == txt[ti] {
                 pi++; ti++; continue
             }
         }
@@ -55,38 +54,38 @@ value ANSI_RED ("\x1b[31m")
         }
         return false
     }
-    while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+    while pi < plen && pat[pi] == '*' : pi++
     return pi == plen
 }
 
-fn matches_exclude(globs: imut Array[String], path_p: ptr, path_len: uint, leaf_p: ptr, leaf_len: uint) bool {
+fn matches_exclude(globs: imut Array[String], path: local &[u8], leaf: local &[u8]) bool {
     each globs as g {
         if g.contains("/") {
-            if glob_match_bytes(g.data, g.bytes, path_p, path_len) : return true
+            if glob_match_bytes(g, path) : return true
         } else {
-            if glob_match_bytes(g.data, g.bytes, leaf_p, leaf_len) : return true
+            if glob_match_bytes(g, leaf) : return true
         }
     }
     return false
 }
 
 // ============================================================================
-// Raw open-addressing (dev, ino) hash set for hardlink deduplication
-// Only touched when st_nlink > 1 (or -L cycle detection on directories)!
+// Open-addressing (dev, ino) hash set for hardlink deduplication
+// Only touched when links > 1 (or -L cycle detection on directories)!
 // ============================================================================
 struct InodeEntry {
-    dev: uint
-    ino: uint
-    used: u8
+    dev: uint (0)
+    ino: uint (0)
+    used: u8 (0)
 }
 
 + class InodeSet {
-    slots: ptr
+    slots: Array[InodeEntry] (.{})
     cap: uint (0)
     count: uint (0)
 
     + static fn new() InodeSet {
-        return InodeSet { slots: null.@cast(ptr) }
+        return InodeSet {}
     }
 
     fn hash_pair(dev: uint, ino: uint) uint $inline {
@@ -95,17 +94,16 @@ struct InodeEntry {
     }
 
     fn grow(new_cap: uint) {
-        let sz = new_cap * size_of(InodeEntry)
-        let nslots = mem.calloc(sz)
+        let nslots = Array[InodeEntry].fill(InodeEntry {}, new_cap)
         let mask = new_cap - 1
         if this.cap > 0 {
             let i: uint = 0
             while i < this.cap {
-                let e = this.slots.@offset(i * size_of(InodeEntry)).@cast(*InodeEntry)
+                let e = this.slots[i]
                 if e.used != 0 {
                     let idx = this.hash_pair(e.dev, e.ino) & mask
                     while true {
-                        let dst = nslots.@offset(idx * size_of(InodeEntry)).@cast(*InodeEntry)
+                        let dst = &nslots[idx]
                         if dst.used == 0 {
                             dst.dev = e.dev
                             dst.ino = e.ino
@@ -117,7 +115,6 @@ struct InodeEntry {
                 }
                 i++
             }
-            mem.free(this.slots)
         }
         this.slots = nslots
         this.cap = new_cap
@@ -133,25 +130,14 @@ struct InodeEntry {
         let mask = this.cap - 1
         let idx = this.hash_pair(dev, ino) & mask
         while true {
-            let e = this.slots.@offset(idx * size_of(InodeEntry)).@cast(*InodeEntry)
+            let e = this.slots[idx]
             if e.used == 0 {
-                e.dev = dev
-                e.ino = ino
-                e.used = 1
+                this.slots.set(idx, InodeEntry { dev: dev, ino: ino, used: 1 }) _
                 this.count++
                 return true
             }
             if e.dev == dev && e.ino == ino : return false
             idx = (idx + 1) & mask
-        }
-    }
-
-    + fn free_set() {
-        if this.cap > 0 {
-            mem.free(this.slots)
-            this.slots = null.@cast(ptr)
-            this.cap = 0
-            this.count = 0
         }
     }
 }
@@ -165,16 +151,12 @@ struct BucketTotals {
     + dirs: uint (0)
 }
 
-// Stored in raw C-heap array so worker threads can register depth<=max_depth nodes safely
-struct RawNodeMeta {
+struct NodeMeta {
     + parent_id: u32
     + depth: u16
-    + is_dir: u8
-    + _pad: u8
-    + name_ptr: ptr
-    + name_len: u32
-    + path_ptr: ptr
-    + path_len: u32
+    + is_dir: bool
+    + name: String
+    + path: String
 }
 
 class NodeEntry {
@@ -190,89 +172,62 @@ class NodeEntry {
 }
 
 class DuTree {
-    + metas: ptr
-    + meta_len: uint (0)
-    + meta_cap: uint (0)
-    + totals: ptr
-    + totals_cap: uint (0)
+    + metas: Array[NodeMeta]
+    + totals: Array[BucketTotals]
     + had_error: bool (false)
 
     + static fn new(init_cap: uint) DuTree {
         let cap = init_cap < 16 ? 16 : init_cap
         return DuTree {
-            metas: mem.calloc(cap * size_of(RawNodeMeta))
-            meta_cap: cap
-            totals: mem.calloc(cap * size_of(BucketTotals))
-            totals_cap: cap
+            metas: Array[NodeMeta].new(cap)
+            totals: Array[BucketTotals].new(cap)
         }
     }
 
-    + fn add_node(parent_id: u32, depth: u16, is_dir: bool, name_p: ptr, name_len: uint, path_p: ptr, path_len: uint) u32 {
-        let id = this.meta_len
-        if id >= this.meta_cap {
-            let ncap = this.meta_cap * 2
-            this.metas = mem.resize(this.metas, this.meta_cap * size_of(RawNodeMeta), ncap * size_of(RawNodeMeta))
-            this.meta_cap = ncap
-        }
-        if id >= this.totals_cap {
-            let ncap = this.totals_cap * 2
-            let old_sz = this.totals_cap * size_of(BucketTotals)
-            let new_sz = ncap * size_of(BucketTotals)
-            this.totals = mem.resize(this.totals, old_sz, new_sz)
-            mem.clear_bytes(this.totals.@offset(old_sz), new_sz - old_sz)
-            this.totals_cap = ncap
-        }
-        let nbuf = mem.alloc(name_len + 1)
-        if name_len > 0 : mem.copy_bytes(name_p, nbuf, name_len)
-        @ptrv(nbuf, u8, name_len) = 0
-
-        let pbuf = mem.alloc(path_len + 1)
-        if path_len > 0 : mem.copy_bytes(path_p, pbuf, path_len)
-        @ptrv(pbuf, u8, path_len) = 0
-
-        let m = this.metas.@offset(id * size_of(RawNodeMeta)).@cast(*RawNodeMeta)
-        m.parent_id = parent_id
-        m.depth = depth
-        m.is_dir = is_dir ? 1 : 0
-        m._pad = 0
-        m.name_ptr = nbuf
-        m.name_len = name_len.to(u32)
-        m.path_ptr = pbuf
-        m.path_len = path_len.to(u32)
-
-        this.meta_len = id + 1
+    + fn add_node(parent_id: u32, depth: u16, is_dir: bool, name: local &[u8], path: local &[u8]) u32 {
+        let id = this.metas.length
+        this.metas.append(NodeMeta {
+            parent_id: parent_id
+            depth: depth
+            is_dir: is_dir
+            name: name.to_string()
+            path: path.to_string()
+        })
+        this.totals.append(BucketTotals {})
         return id.to(u32)
     }
 
-    + fn merge_worker_buckets(src: ptr, src_len: uint) {
-        let lim = src_len < this.meta_len ? src_len : this.meta_len
+    + fn merge_worker_buckets(src: local &[BucketTotals]) {
+        let lim = src.length < this.totals.length ? src.length : this.totals.length
         let i: uint = 0
         while i < lim {
-            let off = i * size_of(BucketTotals)
-            let s = src.@offset(off).@cast(*BucketTotals)
+            let s = &src[i]
             if s.bytes > 0 || s.files > 0 || s.dirs > 0 {
-                let d = this.totals.@offset(off).@cast(*BucketTotals)
-                d.bytes += s.bytes
-                d.files += s.files
-                d.dirs += s.dirs
+                let d = this.totals[i]
+                this.totals.set(i, BucketTotals {
+                    bytes: d.bytes + s.bytes
+                    files: d.files + s.files
+                    dirs: d.dirs + s.dirs
+                }) _
             }
             i++
         }
     }
 
     + fn materialize_and_rollup() Array[NodeEntry] {
-        let nodes = Array[NodeEntry]{}
+        let count = this.metas.length
+        let nodes = Array[NodeEntry].new(count)
         let i: uint = 0
-        while i < this.meta_len {
-            let m = this.metas.@offset(i * size_of(RawNodeMeta)).@cast(*RawNodeMeta)
-            let t = this.totals.@offset(i * size_of(BucketTotals)).@cast(*BucketTotals)
+        while i < count {
+            let m = this.metas[i]
+            let t = this.totals[i]
             nodes.append(NodeEntry {
                 id: i
                 parent_id: m.parent_id.to(uint)
                 depth: m.depth.to(uint)
-                is_dir: m.is_dir != 0
-                name: String.copy_from_ptr(m.name_ptr, m.name_len.to(uint))
-                path: String.copy_from_ptr(m.path_ptr, m.path_len.to(uint))
+                is_dir: m.is_dir
+                name: m.name
+                path: m.path
                 bytes: t.bytes
                 files: t.files
                 dirs: t.dirs
@@ -294,44 +249,21 @@ class DuTree {
         }
         return nodes
     }
-
-    + fn free_tree() {
-        let i: uint = 0
-        while i < this.meta_len {
-            let m = this.metas.@offset(i * size_of(RawNodeMeta)).@cast(*RawNodeMeta)
-            mem.free(m.name_ptr)
-            mem.free(m.path_ptr)
-            i++
-        }
-        mem.free(this.metas)
-        mem.free(this.totals)
-    }
 }
 
 // ============================================================================
-// Chase-Lev Work-Stealing Deque + Packed Jobs
+// Work-Stealing Jobs & Worker State
 // ============================================================================
 value JOB_DIR (0)
 value JOB_STAT_BATCH (1)
 
-struct RawDirJob {
-    kind: u8
-    _p0: u8
-    depth: u16
-    bucket_id: u32
-    path_len: u32
-    _p1: u32
-    root_dev: uint
-}
-
-struct RawStatBatchJob {
-    kind: u8
-    _p0: u8
-    _p1: u16
-    bucket_id: u32
-    dir_path_len: u32
-    file_count: u32
-    // Followed by: dir_path\0, then repeated file_count times: u16 name_len, name\0
+class DuJob {
+    + kind: u8
+    + depth: u16 (0)
+    + bucket_id: u32 (0)
+    + root_dev: uint (0)
+    + path: String
+    + files_packed: String ("")
 }
 
 class AtomicDuStats {
@@ -342,52 +274,6 @@ class AtomicDuStats {
     + atomic finished_workers: int (0)
     _r0: int (0); _r1: int (0); _r2: int (0); _r3: int (0); _r4: int (0); _r5: int (0); _r6: int (0)
     + atomic done: bool (false)
-}
-
-class WorkDeque {
-    + atomic top: int (0)
-    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + atomic bottom: int (0)
-    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + ring_addr: uint (0)
-}
-
-fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
-    let b = atomic_load(d.bottom)
-    let t = atomic_load(d.top)
-    if b - t >= DEQUE_CAP : return false
-    let ring = d.ring_addr.@cast(ptr)
-    @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
-    atomic_store(d.bottom, b + 1)
-    return true
-}
-
-fn deque_pop(d: imut WorkDeque) uint $inline {
-    let b = atomic_load(d.bottom) - 1
-    atomic_store(d.bottom, b)
-    let t = atomic_load(d.top)
-    if t <= b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
-        if t == b {
-            if !atomic_cas(d.top, t, t + 1) : item = 0
-            atomic_store(d.bottom, t + 1)
-        }
-        return item
-    }
-    atomic_store(d.bottom, t)
-    return 0
-}
-
-fn deque_steal(d: imut WorkDeque) uint $inline {
-    let t = atomic_load(d.top)
-    let b = atomic_load(d.bottom)
-    if t < b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
-        if atomic_cas(d.top, t, t + 1) : return item
-    }
-    return 0
 }
 
 class InodeSets {
@@ -404,184 +290,135 @@ class InodeSets {
 
 class DuWorker {
     + opts: imut CliOptions
-    + dent_buf: ptr
-    + buckets: ptr
-    + buckets_cap: uint
-    + path_scratch: ptr
-    + path_scratch_cap: uint
+    + dent_buf: Array[u8]
+    + buckets: Array[BucketTotals]
+    + path_scratch: ByteBuffer
     + had_error: bool (false)
+    + cur_inline_files: uint (0)
+    + cur_bytes: uint (0)
+    + cur_files: uint (0)
+    + cur_spill_count: uint (0)
+    + cur_spill_buf: ByteBuffer
 
     + static fn new(opts: imut CliOptions, init_buckets: uint) DuWorker {
         let bcap = init_buckets < 16 ? 16 : init_buckets
         return DuWorker {
             opts: opts
-            dent_buf: mem.alloc(DENT_BUF_SIZE)
-            buckets: mem.calloc(bcap * size_of(BucketTotals))
-            buckets_cap: bcap
-            path_scratch: mem.alloc(4096)
-            path_scratch_cap: 4096
+            dent_buf: Array[u8].fill(0, DENT_BUF_SIZE)
+            buckets: Array[BucketTotals].fill(BucketTotals {}, bcap)
+            path_scratch: ByteBuffer.new(4096)
+            cur_spill_buf: ByteBuffer.new(2048)
         }
     }
 
-    + fn free_buffers() {
-        mem.free(this.dent_buf)
-        mem.free(this.buckets)
-        mem.free(this.path_scratch)
-    }
-
     + fn ensure_bucket(bid: uint) $inline {
-        if bid < this.buckets_cap : return
-        let ncap = this.buckets_cap * 2
+        if bid < this.buckets.length : return
+        let ncap = this.buckets.length * 2
+        if ncap < 16 : ncap = 16
         while ncap <= bid : ncap = ncap * 2
-        let old_sz = this.buckets_cap * size_of(BucketTotals)
-        let new_sz = ncap * size_of(BucketTotals)
-        this.buckets = mem.resize(this.buckets, old_sz, new_sz)
-        mem.clear_bytes(this.buckets.@offset(old_sz), new_sz - old_sz)
-        this.buckets_cap = ncap
+        this.buckets.reserve(ncap)
+        while this.buckets.length < ncap : this.buckets.append(BucketTotals {})
     }
 
     + fn add_to_bucket(bid: uint, bytes: uint, add_files: uint, add_dirs: uint) $inline {
         this.ensure_bucket(bid)
-        let slot = this.buckets.@offset(bid * size_of(BucketTotals)).@cast(*BucketTotals)
+        let slot = &this.buckets[bid]
         slot.bytes += bytes
         slot.files += add_files
         slot.dirs += add_dirs
     }
 
-    + fn build_child_path(parent_p: ptr, parent_len: uint, leaf_p: ptr, leaf_len: uint) (ptr, uint) $inline {
-        let is_slash = parent_len == 1 && @ptrv(parent_p, u8, 0) == '/'
-        let total = is_slash ? (1 + leaf_len) : (parent_len + 1 + leaf_len)
-        if total + 1 > this.path_scratch_cap {
-            let ncap = this.path_scratch_cap * 2
-            while ncap < total + 1 : ncap = ncap * 2
-            this.path_scratch = mem.resize(this.path_scratch, this.path_scratch_cap, ncap)
-            this.path_scratch_cap = ncap
-        }
-        let dst = this.path_scratch
+    + fn build_child_path(parent: local &[u8], leaf: local &[u8]) local &[u8] $inline {
+        this.path_scratch.clear()
+        let is_slash = parent.length == 1 && parent[0] == '/'
         if is_slash {
-            @ptrv(dst, u8, 0) = '/'
-            mem.copy_bytes(leaf_p, dst.@offset(1), leaf_len)
+            this.path_scratch.write_byte('/')
+            this.path_scratch.write(leaf)
         } else {
-            mem.copy_bytes(parent_p, dst, parent_len)
-            @ptrv(dst, u8, parent_len) = '/'
-            mem.copy_bytes(leaf_p, dst.@offset(parent_len + 1), leaf_len)
+            this.path_scratch.write(parent)
+            this.path_scratch.write_byte('/')
+            this.path_scratch.write(leaf)
         }
-        @ptrv(dst, u8, total) = 0
-        return (dst, total)
+        return this.path_scratch
     }
 }
 
-fn alloc_dir_job_child(parent_p: ptr, parent_len: uint, leaf_p: ptr, leaf_len: uint, depth: u16, bucket_id: u32, root_dev: uint) uint {
-    let is_slash = parent_len == 1 && @ptrv(parent_p, u8, 0) == '/'
-    let path_len = is_slash ? (1 + leaf_len) : (parent_len + 1 + leaf_len)
-    let hdr = size_of(RawDirJob)
-    let p = mem.alloc(hdr + path_len + 1)
-    let j = p.@cast(*RawDirJob)
-    j.kind = JOB_DIR
-    j._p0 = 0
-    j.depth = depth
-    j.bucket_id = bucket_id
-    j.path_len = path_len.to(u32)
-    j._p1 = 0
-    j.root_dev = root_dev
-    let dst = p.@offset(hdr)
-    if is_slash {
-        @ptrv(dst, u8, 0) = '/'
-        mem.copy_bytes(leaf_p, dst.@offset(1), leaf_len)
-    } else {
-        mem.copy_bytes(parent_p, dst, parent_len)
-        @ptrv(dst, u8, parent_len) = '/'
-        mem.copy_bytes(leaf_p, dst.@offset(parent_len + 1), leaf_len)
-    }
-    @ptrv(dst, u8, path_len) = 0
-    return p.@cast(uint)
+fn info_bytes(st: fs.FileInfo, apparent: bool) uint $inline {
+    return apparent ? st.size : st.allocated_size
 }
 
-fn stat_bytes(st: DuStat, apparent: bool) uint $inline {
-    return apparent ? st.size : st.blocks_bytes
-}
-
-#if OS == "linux"
-
-fn should_count_inode(st: DuStat, opts: imut CliOptions, inode_lock: Lock[InodeSets]) bool $inline {
-    if opts.count_links || st.nlink <= 1 : return true
+fn should_count_inode(st: fs.FileInfo, opts: imut CliOptions, inode_lock: Lock[InodeSets]) bool $inline {
+    if opts.count_links || st.links <= 1 : return true
     let first = false
     lock inode_lock as sets {
-        first = sets.inodes.insert(st.dev, st.ino)
+        first = sets.inodes.insert(st.device, st.inode)
     }
     return first
 }
 
 fn push_job(
-    my_deque: imut WorkDeque,
-    overflow_lock: Lock[Array[uint]],
+    my_deque: sync.WorkDeque[imut DuJob],
+    overflow_lock: Lock[Array[imut DuJob]],
     stats: imut AtomicDuStats,
-    job_addr: uint
+    job: imut DuJob
 ) $inline {
     atomic(stats.active_jobs + 1)
-    if !deque_push(my_deque, job_addr) {
-        lock overflow_lock as ov : ov.append(job_addr)
+    my_deque.push(job) ! {
+        lock overflow_lock as ov : ov.append(job)
         atomic(stats.overflow_count + 1)
     }
 }
 
-fn process_stat_batch_linux(
+fn process_stat_batch(
     w: DuWorker,
-    job_addr: uint,
+    j: imut DuJob,
     inode_lock: Lock[InodeSets]
 ) {
-    let p = job_addr.@cast(ptr)
-    let j = p.@cast(*RawStatBatchJob)
+    let packed: local &[u8] = j.files_packed
+    let plen = packed.length
+    if plen == 0 : return
     let bid = j.bucket_id.to(uint)
-    let dlen = j.dir_path_len.to(uint)
-    let count = j.file_count.to(uint)
-    let dir_p = p.@offset(size_of(RawStatBatchJob))
-    let cur = dir_p.@offset(dlen + 1)
-
     let opts = w.opts
     let apparent = opts.apparent_size
     let follow = opts.dereference
-    let dirfd = sys_open_dir(dir_p)
-    if dirfd >= 0 {
-        let sum_bytes: uint = 0
-        let sum_files: uint = 0
-        let i: uint = 0
-        while i < count {
-            let nlen = @ptrv(cur, u16, 0).to(uint)
-            let np = cur.@offset(2)
-            let st = sys_fstatat(dirfd, np, follow)
-            if st.ok {
-                if should_count_inode(st, opts, inode_lock) {
-                    sum_bytes += stat_bytes(st, apparent)
-                    sum_files++
-                }
+    let dir = fs.open_dir(j.path) ! return
+
+    let sum_bytes: uint = 0
+    let sum_files: uint = 0
+    let pos: uint = 0
+    while pos < plen {
+        let end = pos
+        while end < plen && packed[end] != 0 : end++
+        if end > pos {
+            let st = dir.stat(packed.view(pos, end - pos), follow) ! {
+                pos = end + 1
+                continue
             }
-            cur = cur.@offset(2 + nlen + 1)
-            i++
+            if should_count_inode(st, opts, inode_lock) {
+                sum_bytes += info_bytes(st, apparent)
+                sum_files++
+            }
         }
-        sys_close(dirfd)
-        if sum_bytes > 0 || sum_files > 0 : w.add_to_bucket(bid, sum_bytes, sum_files, 0)
+        pos = end + 1
     }
-    mem.free(p)
+    dir.close() _
+    if sum_bytes > 0 || sum_files > 0 : w.add_to_bucket(bid, sum_bytes, sum_files, 0)
 }
 
-fn process_dir_job_linux(
+fn process_dir_job(
     w: DuWorker,
-    job_addr: uint,
-    my_deque: imut WorkDeque,
-    overflow_lock: Lock[Array[uint]],
+    j: imut DuJob,
+    my_deque: sync.WorkDeque[imut DuJob],
+    overflow_lock: Lock[Array[imut DuJob]],
     stats: imut AtomicDuStats,
     tree_lock: Lock[DuTree],
     inode_lock: Lock[InodeSets],
     parallel: bool
 ) {
-    let jp = job_addr.@cast(ptr)
-    let j = jp.@cast(*RawDirJob)
     let depth = j.depth.to(uint)
     let bid = j.bucket_id.to(uint)
-    let path_len = j.path_len.to(uint)
     let root_dev = j.root_dev
-    let path_p = jp.@offset(size_of(RawDirJob))
+    let dir_path = j.path
 
     let opts = w.opts
     let apparent = opts.apparent_size
@@ -589,212 +426,151 @@ fn process_dir_job_linux(
     let has_excl = opts.exclude_globs.length > 0
     let max_d = opts.max_depth
 
-    let dirfd = sys_open_dir(path_p)
-    if dirfd < 0 {
-        mem.free(jp)
-        return
-    }
+    let dir = fs.open_dir(dir_path) ! return
 
     // Account this directory's own inode blocks & check -x / -L cycle
     // (Skip fstat syscall completely in apparent-size mode when -x and -L are off!)
     if !apparent || opts.one_file_system || follow {
-        let dst = sys_fstat(dirfd)
-        if dst.ok {
-            if opts.one_file_system && dst.dev != root_dev {
-                sys_close(dirfd)
-                mem.free(jp)
+        let dst = dir.stat_self() ! {
+            dir.close() _
+            return
+        }
+        if opts.one_file_system && dst.device != root_dev {
+            dir.close() _
+            return
+        }
+        if follow {
+            let fresh = false
+            lock inode_lock as sets {
+                fresh = sets.dir_cycle.insert(dst.device, dst.inode)
+            }
+            if !fresh {
+                dir.close() _
                 return
             }
-            if follow {
-                let fresh = false
-                lock inode_lock as sets {
-                    fresh = sets.dir_cycle.insert(dst.dev, dst.ino)
-                }
-                if !fresh {
-                    sys_close(dirfd)
-                    mem.free(jp)
-                    return
-                }
-            }
-            w.add_to_bucket(bid, apparent ? 0 : dst.blocks_bytes, 0, 1)
         }
+        w.add_to_bucket(bid, apparent ? 0 : dst.allocated_size, 0, 1)
     } else {
         w.add_to_bucket(bid, 0, 0, 1)
     }
 
-    let dent_total: uint = 0
-    let dent_cap: uint = DENT_BUF_SIZE
-    let dents = w.dent_buf
-    let heap_dents = false
-
-    while true {
-        if dent_total + 4096 > dent_cap {
-            let ncap = dent_cap * 2
-            let nbuf = mem.alloc(ncap)
-            mem.copy_bytes(dents, nbuf, dent_total)
-            if heap_dents : mem.free(dents)
-            dents = nbuf
-            dent_cap = ncap
-            heap_dents = true
-        }
-        let n = sys_getdents64(dirfd, dents.@offset(dent_total), dent_cap - dent_total)
-        if n <= 0 : break
-        dent_total += n.to(uint)
-    }
-
     let can_split_files = parallel && !(opts.show_all && depth + 1 <= max_d)
-    let inline_files: uint = 0
-    let spill_offs: ?Array[uint] = null
-    let spill_lens: ?Array[uint] = null
+    w.cur_inline_files = 0
+    w.cur_bytes = 0
+    w.cur_files = 0
+    w.cur_spill_count = 0
+    w.cur_spill_buf.clear()
 
-    let local_bytes: uint = 0
-    let local_files: uint = 0
-    let pos: uint = 0
-
-    while pos < dent_total {
-        let reclen = @ptrv(dents.@offset(pos + 16), u16, 0).to(uint)
-        if reclen == 0 : break
-        let d_type = @ptrv(dents.@offset(pos + 18), u8, 0)
-        let name_p = dents.@offset(pos + 19)
-        let b0 = @ptrv(name_p, u8, 0)
-
-        if b0 == '.' {
-            let b1 = @ptrv(name_p, u8, 1)
-            if b1 == 0 || (b1 == '.' && @ptrv(name_p, u8, 2) == 0) {
-                pos += reclen
-                continue
-            }
-        }
-
-        let nlen: uint = 0
-        while @ptrv(name_p, u8, nlen) != 0 : nlen++
-
+    dir.each_entry_in(w.dent_buf, fn(name: local &[u8], kind: fs.DirEntryKind) bool {
         if has_excl {
-            let cp, clen = w.build_child_path(path_p, path_len, name_p, nlen)
-            if matches_exclude(opts.exclude_globs, cp, clen, name_p, nlen) {
-                pos += reclen
-                continue
-            }
+            let cp = w.build_child_path(dir_path, name)
+            if matches_exclude(opts.exclude_globs, cp, name) : return true
         }
 
-        let kind = sys_dt_to_kind(d_type)
-        if kind == KIND_DIR {
+        if kind == .dir {
             if depth + 1 < MAX_WALK_DEPTH {
+                let cp = w.build_child_path(dir_path, name)
                 let child_bid = bid.to(u32)
                 if depth + 1 <= max_d {
-                    let cp, clen = w.build_child_path(path_p, path_len, name_p, nlen)
                     lock tree_lock as tree {
-                        child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name_p, nlen, cp, clen)
+                        child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name, cp)
                     }
                 }
-                let cjob = alloc_dir_job_child(path_p, path_len, name_p, nlen, (depth + 1).to(u16), child_bid, root_dev)
+                let cjob: imut DuJob = DuJob {
+                    kind: JOB_DIR
+                    depth: (depth + 1).to(u16)
+                    bucket_id: child_bid
+                    root_dev: root_dev
+                    path: cp.to_string()
+                }
                 push_job(my_deque, overflow_lock, stats, cjob)
             }
-            pos += reclen
-            continue
+            return true
         }
 
         // Fast zero-alloc inline stat for first PAR_STAT_BATCH regular files; spill larger dirs to sibling workers
-        if kind == KIND_REG && can_split_files {
-            if inline_files < PAR_STAT_BATCH {
-                inline_files++
-                let st = sys_fstatat(dirfd, name_p, follow)
-                if st.ok && should_count_inode(st, opts, inode_lock) {
-                    local_bytes += stat_bytes(st, apparent)
-                    local_files++
+        if kind == .file && can_split_files {
+            if w.cur_inline_files < PAR_STAT_BATCH {
+                w.cur_inline_files++
+                let st = dir.stat(name, follow) ! return true
+                if should_count_inode(st, opts, inode_lock) {
+                    w.cur_bytes += info_bytes(st, apparent)
+                    w.cur_files++
                 }
             } else {
-                let so = spill_offs ?? Array[uint]{}
-                let sl = spill_lens ?? Array[uint]{}
-                so.append(pos + 19)
-                sl.append(nlen)
-                spill_offs = so
-                spill_lens = sl
+                w.cur_spill_buf.write(name)
+                w.cur_spill_buf.write_byte(0)
+                w.cur_spill_count++
+                if w.cur_spill_count >= PAR_STAT_BATCH {
+                    let bjob: imut DuJob = DuJob {
+                        kind: JOB_STAT_BATCH
+                        bucket_id: bid.to(u32)
+                        path: dir_path
+                        files_packed: w.cur_spill_buf.to_string()
+                    }
+                    push_job(my_deque, overflow_lock, stats, bjob)
+                    w.cur_spill_buf.clear()
+                    w.cur_spill_count = 0
+                }
             }
-            pos += reclen
-            continue
+            return true
         }
 
         // Stat entry directly (unknown d_type, symlink, or file at displayed depth)
-        let st = sys_fstatat(dirfd, name_p, follow)
-        if !st.ok { pos += reclen; continue }
+        let st = dir.stat(name, follow) ! return true
 
-        if st.kind == KIND_DIR {
+        if st.kind == .directory {
             if depth + 1 < MAX_WALK_DEPTH {
+                let cp = w.build_child_path(dir_path, name)
                 let child_bid = bid.to(u32)
                 if depth + 1 <= max_d {
-                    let cp, clen = w.build_child_path(path_p, path_len, name_p, nlen)
                     lock tree_lock as tree {
-                        child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name_p, nlen, cp, clen)
+                        child_bid = tree.add_node(bid.to(u32), (depth + 1).to(u16), true, name, cp)
                     }
                 }
-                let cjob = alloc_dir_job_child(path_p, path_len, name_p, nlen, (depth + 1).to(u16), child_bid, root_dev)
+                let cjob: imut DuJob = DuJob {
+                    kind: JOB_DIR
+                    depth: (depth + 1).to(u16)
+                    bucket_id: child_bid
+                    root_dev: root_dev
+                    path: cp.to_string()
+                }
                 push_job(my_deque, overflow_lock, stats, cjob)
             }
-            pos += reclen
-            continue
+            return true
         }
 
         if should_count_inode(st, opts, inode_lock) {
-            let sz = stat_bytes(st, apparent)
+            let sz = info_bytes(st, apparent)
             if opts.show_all && depth + 1 <= max_d {
-                let cp, clen = w.build_child_path(path_p, path_len, name_p, nlen)
+                let cp = w.build_child_path(dir_path, name)
                 let fbid: u32 = 0
                 lock tree_lock as tree {
-                    fbid = tree.add_node(bid.to(u32), (depth + 1).to(u16), false, name_p, nlen, cp, clen)
+                    fbid = tree.add_node(bid.to(u32), (depth + 1).to(u16), false, name, cp)
                 }
                 w.add_to_bucket(fbid.to(uint), sz, 1, 0)
             } else {
-                local_bytes += sz
-                local_files++
+                w.cur_bytes += sz
+                w.cur_files++
             }
         }
-        pos += reclen
-    }
+        return true
+    }) _
 
-    // Push any spilled overflow batches (> PAR_STAT_BATCH files in one dir) to sibling workers
-    if isset(spill_offs) && isset(spill_lens) {
-        let fcount = spill_offs.length
-        let start: uint = 0
-        while start < fcount {
-            let end = start + PAR_STAT_BATCH
-            if end > fcount : end = fcount
-            let bcount = end - start
-            let payload: uint = 0
-            let bi = start
-            while bi < end { payload += 2 + spill_lens[bi] + 1; bi++ }
-            let hdr = size_of(RawStatBatchJob)
-            let bp = mem.alloc(hdr + path_len + 1 + payload)
-            let bj = bp.@cast(*RawStatBatchJob)
-            bj.kind = JOB_STAT_BATCH
-            bj._p0 = 0
-            bj._p1 = 0
-            bj.bucket_id = bid.to(u32)
-            bj.dir_path_len = path_len.to(u32)
-            bj.file_count = bcount.to(u32)
-            let dst_p = bp.@offset(hdr)
-            mem.copy_bytes(path_p, dst_p, path_len)
-            @ptrv(dst_p, u8, path_len) = 0
-            let cur = dst_p.@offset(path_len + 1)
-            bi = start
-            while bi < end {
-                let nl = spill_lens[bi]
-                @ptrv(cur, u16, 0) = nl.to(u16)
-                mem.copy_bytes(dents.@offset(spill_offs[bi]), cur.@offset(2), nl)
-                @ptrv(cur, u8, 2 + nl) = 0
-                cur = cur.@offset(2 + nl + 1)
-                bi++
-            }
-            push_job(my_deque, overflow_lock, stats, bp.@cast(uint))
-            start = end
+    if w.cur_spill_count > 0 {
+        let bjob: imut DuJob = DuJob {
+            kind: JOB_STAT_BATCH
+            bucket_id: bid.to(u32)
+            path: dir_path
+            files_packed: w.cur_spill_buf.to_string()
         }
+        push_job(my_deque, overflow_lock, stats, bjob)
+        w.cur_spill_buf.clear()
+        w.cur_spill_count = 0
     }
 
-    if local_bytes > 0 || local_files > 0 : w.add_to_bucket(bid, local_bytes, local_files, 0)
-
-    sys_close(dirfd)
-    if heap_dents : mem.free(dents)
-    mem.free(jp)
+    if w.cur_bytes > 0 || w.cur_files > 0 : w.add_to_bucket(bid, w.cur_bytes, w.cur_files, 0)
+    dir.close() _
 }
 
 fn du_worker_loop(
@@ -802,8 +578,8 @@ fn du_worker_loop(
     num_workers: uint,
     opts: imut CliOptions,
     init_buckets: uint,
-    deques: imut Array[imut WorkDeque],
-    overflow_lock: Lock[Array[uint]],
+    deques: imut Array[sync.WorkDeque[imut DuJob]],
+    overflow_lock: Lock[Array[imut DuJob]],
     stats: imut AtomicDuStats,
     tree_lock: Lock[DuTree],
     inode_lock: Lock[InodeSets]
@@ -815,40 +591,39 @@ fn du_worker_loop(
     let spin: uint = 0
 
     while true {
-        let job_addr = deque_pop(my_deque)
+        let job: ?imut DuJob = my_deque.pop() ! null
 
-        if job_addr == 0 && atomic_load(stats.overflow_count) > 0 {
+        if !isset(job) && atomic_load(stats.overflow_count) > 0 {
             lock overflow_lock as ov {
                 if ov.length > 0 {
-                    job_addr = ov.pop_last() ! 0
-                    if job_addr != 0 : atomic(stats.overflow_count - 1)
+                    job = ov.pop_last() ! null
+                    if isset(job) : atomic(stats.overflow_count - 1)
                 }
             }
         }
 
-        if job_addr == 0 && num_workers > 1 {
+        if !isset(job) && num_workers > 1 {
             let tries: uint = 0
             while tries < num_workers {
                 let victim = steal_cursor
                 steal_cursor = (steal_cursor + 1) % num_workers
                 if victim != wid {
-                    job_addr = deque_steal(deques[victim])
-                    if job_addr != 0 : break
+                    job = deques[victim].steal() ! null
+                    if isset(job) : break
                 }
                 tries++
             }
         }
 
-        if job_addr != 0 {
+        if isset(job) {
             spin = 0
-            let kind = @ptrv(job_addr.@cast(ptr), u8, 0)
-            if kind == JOB_DIR {
-                process_dir_job_linux(
-                    w, job_addr, my_deque, overflow_lock, stats,
+            if job.kind == JOB_DIR {
+                process_dir_job(
+                    w, job, my_deque, overflow_lock, stats,
                     tree_lock, inode_lock, parallel
                 )
             } else {
-                process_stat_batch_linux(w, job_addr, inode_lock)
+                process_stat_batch(w, job, inode_lock)
             }
             let prev = atomic(stats.active_jobs - 1)
             if prev <= 1 : atomic_store(stats.done, true)
@@ -864,15 +639,14 @@ fn du_worker_loop(
     }
 
     lock tree_lock as tree {
-        tree.merge_worker_buckets(w.buckets, w.buckets_cap)
+        tree.merge_worker_buckets(w.buckets)
         if w.had_error : tree.had_error = true
     }
 
-    w.free_buffers()
     atomic(stats.finished_workers + 1)
 }
 
-fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEntry]) {
+fn scan_root(root_path: String, opts: imut CliOptions) (bool, Array[NodeEntry]) {
     let clean = root_path
     while clean.bytes > 1 && clean.get(clean.bytes - 1) == '/' {
         clean = clean.range(0, clean.bytes - 1)
@@ -896,236 +670,159 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
     }
 
     let tree_lock = Lock[DuTree].new(DuTree.new(64)) ! return (false, Array[NodeEntry]{})
-    let inode_lock = Lock[InodeSets].new(InodeSets.new()) ! {
-        lock tree_lock as t : t.free_tree()
-        return (false, Array[NodeEntry]{})
-    }
+    let inode_lock = Lock[InodeSets].new(InodeSets.new()) ! return (false, Array[NodeEntry]{})
+
     let root_id: u32 = 0
     lock tree_lock as t {
-        root_id = t.add_node(0, 0, true, clean.data, clean.bytes, clean.data, clean.bytes)
+        root_id = t.add_node(0, 0, true, clean, clean)
     }
     if opts.dereference {
         lock inode_lock as sets : sets.dir_cycle.insert(rst.device, rst.inode)
     }
 
     let main_w = DuWorker.new(opts, 64)
-    let root_jobs = Array[uint]{}
+    let root_jobs = Array[imut DuJob]{}
 
-    let dirfd = sys_open_dir(clean.data)
-    if dirfd < 0 {
+    let root_dir = fs.open_dir(clean) ! {
         let msg = "vdu: cannot open directory '" + root_path + "'\n"
         io.write_all(io.stderr(), msg) _
-        lock tree_lock as t : t.free_tree()
-        lock inode_lock as sets {
-            sets.inodes.free_set()
-            sets.dir_cycle.free_set()
-        }
-        main_w.free_buffers()
         return (false, Array[NodeEntry]{})
     }
 
     // Account root directory's own blocks (0 in apparent-size mode, matching GNU du 9.2+)
     main_w.add_to_bucket(root_id.to(uint), apparent ? 0 : rst.allocated_size, 0, 1)
 
-    let dent_total: uint = 0
-    let dent_cap: uint = DENT_BUF_SIZE
-    let dents = main_w.dent_buf
-    let heap_dents = false
-
-    while true {
-        if dent_total + 4096 > dent_cap {
-            let ncap = dent_cap * 2
-            let nbuf = mem.alloc(ncap)
-            mem.copy_bytes(dents, nbuf, dent_total)
-            if heap_dents : mem.free(dents)
-            dents = nbuf
-            dent_cap = ncap
-            heap_dents = true
-        }
-        let n = sys_getdents64(dirfd, dents.@offset(dent_total), dent_cap - dent_total)
-        if n <= 0 : break
-        dent_total += n.to(uint)
-    }
-
     let follow = opts.dereference
     let has_excl = opts.exclude_globs.length > 0
     let max_d = opts.max_depth
     let show_top_files = max_d >= 1 && (opts.show_all || opts.output_format == OutputFormat.table || opts.output_format == OutputFormat.tree)
 
-    let batch_offs = Array[uint]{}
-    let batch_lens = Array[uint]{}
-    let pos: uint = 0
+    main_w.cur_inline_files = 0
+    main_w.cur_spill_count = 0
+    main_w.cur_spill_buf.clear()
 
-    while pos < dent_total {
-        let reclen = @ptrv(dents.@offset(pos + 16), u16, 0).to(uint)
-        if reclen == 0 : break
-        let d_type = @ptrv(dents.@offset(pos + 18), u8, 0)
-        let name_p = dents.@offset(pos + 19)
-        let b0 = @ptrv(name_p, u8, 0)
+    root_dir.each_entry_in(main_w.dent_buf, fn(name: local &[u8], kind: fs.DirEntryKind) bool {
+        let cp = main_w.build_child_path(clean, name)
+        if has_excl && matches_exclude(opts.exclude_globs, cp, name) : return true
 
-        if b0 == '.' {
-            let b1 = @ptrv(name_p, u8, 1)
-            if b1 == 0 || (b1 == '.' && @ptrv(name_p, u8, 2) == 0) {
-                pos += reclen
-                continue
-            }
-        }
-
-        let nlen: uint = 0
-        while @ptrv(name_p, u8, nlen) != 0 : nlen++
-
-        let cp, clen = main_w.build_child_path(clean.data, clean.bytes, name_p, nlen)
-        if has_excl && matches_exclude(opts.exclude_globs, cp, clen, name_p, nlen) {
-            pos += reclen
-            continue
-        }
-
-        let kind = sys_dt_to_kind(d_type)
-        if kind == KIND_DIR {
+        if kind == .dir {
             let cbid = root_id
             if max_d >= 1 {
-                lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name_p, nlen, cp, clen)
+                lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name, cp)
             }
-            let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.device)
+            let cjob: imut DuJob = DuJob {
+                kind: JOB_DIR
+                depth: 1
+                bucket_id: cbid
+                root_dev: rst.device
+                path: cp.to_string()
+            }
             root_jobs.append(cjob)
-            pos += reclen
-            continue
+            return true
         }
 
-        if kind == KIND_REG && !show_top_files {
-            batch_offs.append(pos + 19)
-            batch_lens.append(nlen)
-            pos += reclen
-            continue
+        if kind == .file && !show_top_files {
+            if main_w.cur_inline_files < PAR_STAT_BATCH {
+                main_w.cur_inline_files++
+                let st = root_dir.stat(name, follow) ! return true
+                if should_count_inode(st, opts, inode_lock) {
+                    main_w.add_to_bucket(root_id.to(uint), info_bytes(st, apparent), 1, 0)
+                }
+            } else {
+                main_w.cur_spill_buf.write(name)
+                main_w.cur_spill_buf.write_byte(0)
+                main_w.cur_spill_count++
+                if main_w.cur_spill_count >= PAR_STAT_BATCH {
+                    let bjob: imut DuJob = DuJob {
+                        kind: JOB_STAT_BATCH
+                        bucket_id: root_id
+                        path: clean
+                        files_packed: main_w.cur_spill_buf.to_string()
+                    }
+                    root_jobs.append(bjob)
+                    main_w.cur_spill_buf.clear()
+                    main_w.cur_spill_count = 0
+                }
+            }
+            return true
         }
 
-        let st = sys_fstatat(dirfd, name_p, follow)
-        if !st.ok { pos += reclen; continue }
+        let st = root_dir.stat(name, follow) ! return true
 
-        if st.kind == KIND_DIR {
+        if st.kind == .directory {
             let cbid = root_id
             if max_d >= 1 {
-                lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name_p, nlen, cp, clen)
+                lock tree_lock as t : cbid = t.add_node(root_id, 1, true, name, cp)
             }
-            let cjob = alloc_dir_job_child(clean.data, clean.bytes, name_p, nlen, 1, cbid, rst.device)
+            let cjob: imut DuJob = DuJob {
+                kind: JOB_DIR
+                depth: 1
+                bucket_id: cbid
+                root_dev: rst.device
+                path: cp.to_string()
+            }
             root_jobs.append(cjob)
-            pos += reclen
-            continue
+            return true
         }
 
-        let count_it = opts.count_links || st.nlink <= 1
-        if !count_it {
-            lock inode_lock as sets : count_it = sets.inodes.insert(st.dev, st.ino)
-        }
-        if count_it {
-            let sz = stat_bytes(st, apparent)
+        if should_count_inode(st, opts, inode_lock) {
+            let sz = info_bytes(st, apparent)
             if show_top_files {
                 let fbid: u32 = 0
-                lock tree_lock as t : fbid = t.add_node(root_id, 1, false, name_p, nlen, cp, clen)
+                lock tree_lock as t : fbid = t.add_node(root_id, 1, false, name, cp)
                 main_w.add_to_bucket(fbid.to(uint), sz, 1, 0)
             } else {
                 main_w.add_to_bucket(root_id.to(uint), sz, 1, 0)
             }
         }
-        pos += reclen
+        return true
+    }) _
+
+    if main_w.cur_spill_count > 0 {
+        let bjob: imut DuJob = DuJob {
+            kind: JOB_STAT_BATCH
+            bucket_id: root_id
+            path: clean
+            files_packed: main_w.cur_spill_buf.to_string()
+        }
+        root_jobs.append(bjob)
+        main_w.cur_spill_buf.clear()
+        main_w.cur_spill_count = 0
     }
 
-    // Handle root-level regular files when not displaying individual top files (e.g. -s or -o plain)
-    let fcount = batch_offs.length
-    if fcount <= PAR_STAT_BATCH {
-        let fi: uint = 0
-        while fi < fcount {
-            let np = dents.@offset(batch_offs[fi])
-            let st = sys_fstatat(dirfd, np, follow)
-            if st.ok {
-                let c_it = opts.count_links || st.nlink <= 1
-                if !c_it {
-                    lock inode_lock as sets : c_it = sets.inodes.insert(st.dev, st.ino)
-                }
-                if c_it : main_w.add_to_bucket(root_id.to(uint), stat_bytes(st, apparent), 1, 0)
-            }
-            fi++
-        }
-    } else {
-        let start: uint = 0
-        while start < fcount {
-            let end = start + PAR_STAT_BATCH
-            if end > fcount : end = fcount
-            let bcount = end - start
-            let payload: uint = 0
-            let bi = start
-            while bi < end { payload += 2 + batch_lens[bi] + 1; bi++ }
-            let hdr = size_of(RawStatBatchJob)
-            let bp = mem.alloc(hdr + clean.bytes + 1 + payload)
-            let bj = bp.@cast(*RawStatBatchJob)
-            bj.kind = JOB_STAT_BATCH
-            bj._p0 = 0
-            bj._p1 = 0
-            bj.bucket_id = root_id
-            bj.dir_path_len = clean.bytes.to(u32)
-            bj.file_count = bcount.to(u32)
-            let dst_p = bp.@offset(hdr)
-            mem.copy_bytes(clean.data, dst_p, clean.bytes)
-            @ptrv(dst_p, u8, clean.bytes) = 0
-            let cur = dst_p.@offset(clean.bytes + 1)
-            bi = start
-            while bi < end {
-                let nl = batch_lens[bi]
-                @ptrv(cur, u16, 0) = nl.to(u16)
-                mem.copy_bytes(dents.@offset(batch_offs[bi]), cur.@offset(2), nl)
-                @ptrv(cur, u8, 2 + nl) = 0
-                cur = cur.@offset(2 + nl + 1)
-                bi++
-            }
-            root_jobs.append(bp.@cast(uint))
-            start = end
-        }
-    }
-
-    sys_close(dirfd)
-    if heap_dents : mem.free(dents)
+    root_dir.close() _
 
     let init_b: uint = 16
     lock tree_lock as t {
-        t.merge_worker_buckets(main_w.buckets, main_w.buckets_cap)
-        init_b = t.meta_len + 16
+        t.merge_worker_buckets(main_w.buckets)
+        init_b = t.metas.length + 16
     }
-    main_w.free_buffers()
 
     if root_jobs.length > 0 {
         let nthreads = opts.threads
         if nthreads == 0 {
             let raw_logical = core.cpu_thread_count()
-        let logical: uint = raw_logical > 0 ? raw_logical : 1
+            let logical: uint = raw_logical > 0 ? raw_logical : 1
             nthreads = logical > 12 ? 12 : logical
             if root_jobs.length <= 2 && nthreads > root_jobs.length + 1 : nthreads = root_jobs.length + 1
             if nthreads < 1 : nthreads = 1
         }
 
-        let local_deques = Array[imut WorkDeque]{}
-        let rings = Array[ptr]{}
+        let local_deques = Array[sync.WorkDeque[imut DuJob]]{}
         let ti: uint = 0
         while ti < nthreads {
-            let r = mem.alloc(DEQUE_CAP * size_of(uint))
-            rings.append(r)
-            let d: imut WorkDeque = WorkDeque { ring_addr: r.@cast(uint) }
-            local_deques.append(d)
+            local_deques.append(sync.WorkDeque[imut DuJob].new(DEQUE_CAP))
             ti++
         }
-        let deques: imut Array[imut WorkDeque] = local_deques
+        let deques: imut Array[sync.WorkDeque[imut DuJob]] = local_deques
 
-        let overflow_lock = Lock[Array[uint]].new(.{}) ! {
-            each rings as r : mem.free(r)
-            lock tree_lock as t : t.free_tree()
-            lock inode_lock as sets { sets.inodes.free_set(); sets.dir_cycle.free_set() }
-            return (false, Array[NodeEntry]{})
-        }
+        let overflow_lock = Lock[Array[imut DuJob]].new(.{}) ! return (false, Array[NodeEntry]{})
         let stats: imut AtomicDuStats = AtomicDuStats {}
 
         atomic_store(stats.active_jobs, root_jobs.length.to(int))
         let rr: uint = 0
         each root_jobs as jb {
-            if !deque_push(deques[rr % nthreads], jb) {
+            deques[rr % nthreads].push(jb) ! {
                 lock overflow_lock as ov : ov.append(jb)
                 atomic(stats.overflow_count + 1)
             }
@@ -1159,8 +856,6 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
                 each workers as t : t.await()
             }
         }
-
-        each rings as r : mem.free(r)
     }
 
     let nodes = Array[NodeEntry]{}
@@ -1168,98 +863,9 @@ fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEn
     lock tree_lock as t {
         nodes = t.materialize_and_rollup()
         ok = !t.had_error
-        t.free_tree()
-    }
-    lock inode_lock as sets {
-        sets.inodes.free_set()
-        sets.dir_cycle.free_set()
     }
     return (ok, nodes)
 }
-
-#else
-
-// Cross-platform portable walker (macOS / Windows) using fs.Dir + FileInfo
-fn walk_dir_portable(
-    tree: DuTree,
-    w: DuWorker,
-    dir: fs.Dir,
-    dir_path: String,
-    depth: uint,
-    bid: u32,
-    opts: imut CliOptions
-) {
-    let max_d = opts.max_depth
-    dir.each_entry(fn(name: local &[u8], kind: fs.DirEntryKind) bool {
-        let name_s = name.to_string()
-        let full = fs.add(dir_path, name_s)
-        if opts.exclude_globs.length > 0 && matches_exclude(opts.exclude_globs, full.data, full.bytes, name.data, name.length) : return true
-        let info = dir.stat(name, opts.dereference) ! return true
-        if info.kind == .directory {
-            let cbid = bid
-            if depth + 1 <= max_d : cbid = tree.add_node(bid, (depth + 1).to(u16), true, name.data, name.length, full.data, full.bytes)
-            w.add_to_bucket(cbid.to(uint), 0, 0, 1)
-            if depth + 1 < MAX_WALK_DEPTH {
-                let sub = dir.open_dir(name) ! return true
-                walk_dir_portable(tree, w, sub, full, depth + 1, cbid, opts)
-                sub.close() _
-            }
-        } else {
-            let sz = opts.apparent_size ? info.size : info.allocated_size
-            if (opts.show_all || (depth == 0 && (opts.output_format == OutputFormat.table || opts.output_format == OutputFormat.tree))) && depth + 1 <= max_d {
-                let fbid = tree.add_node(bid, (depth + 1).to(u16), false, name.data, name.length, full.data, full.bytes)
-                w.add_to_bucket(fbid.to(uint), sz, 1, 0)
-            } else {
-                w.add_to_bucket(bid.to(uint), sz, 1, 0)
-            }
-        }
-        return true
-    }) _
-}
-
-fn scan_root_portable(root_path: String, opts: imut CliOptions) (bool, Array[NodeEntry]) {
-    let root_info = fs.FileInfo { size: 0, kind: .other, permissions: 0, modified_time: 0 }
-    if opts.dereference {
-        root_info = fs.stat(root_path) ! {
-            let msg = "vdu: cannot access '" + root_path + "'\n"
-            io.write_all(io.stderr(), msg) _
-            return (false, Array[NodeEntry]{})
-        }
-    } else {
-        root_info = fs.lstat(root_path) ! {
-            let msg = "vdu: cannot access '" + root_path + "'\n"
-            io.write_all(io.stderr(), msg) _
-            return (false, Array[NodeEntry]{})
-        }
-    }
-    if root_info.kind != .directory {
-        let sz = opts.apparent_size ? root_info.size : root_info.allocated_size
-        let single = NodeEntry {
-            id: 0, parent_id: 0, depth: 0, is_dir: false,
-            name: root_path, path: root_path,
-            bytes: sz, files: 1, dirs: 0
-        }
-        return (true, Array[NodeEntry]{ single })
-    }
-    let root_dir = fs.open_dir(root_path) ! {
-        let msg = "vdu: cannot access '" + root_path + "'\n"
-        io.write_all(io.stderr(), msg) _
-        return (false, Array[NodeEntry]{})
-    }
-    let tree = DuTree.new(64)
-    let root_id = tree.add_node(0, 0, true, root_path.data, root_path.bytes, root_path.data, root_path.bytes)
-    let w = DuWorker.new(opts, 64)
-    w.add_to_bucket(root_id.to(uint), 0, 0, 1)
-    walk_dir_portable(tree, w, root_dir, root_path, 0, root_id, opts)
-    root_dir.close() _
-    tree.merge_worker_buckets(w.buckets, w.buckets_cap)
-    w.free_buffers()
-    let nodes = tree.materialize_and_rollup()
-    tree.free_tree()
-    return (true, nodes)
-}
-
-#end
 
 // ============================================================================
 // Sorting & Output Rendering (table, tree, plain, json, csv)
@@ -1380,7 +986,7 @@ fn render_tree_recursive(
     root_total: uint,
     prefix: String,
     opts: imut CliOptions,
-    emitted: *uint
+    emitted: local mut &uint
 ) {
     let kids = Array[NodeEntry]{}
     each nodes as n {
@@ -1396,7 +1002,7 @@ fn render_tree_recursive(
     let tmp = ByteBuffer.new(24)
     let i: uint = 0
     while i < lim {
-        if opts.has_limit && opts.limit > 0 && emitted[0] >= opts.limit : break
+        if opts.has_limit && opts.limit > 0 && emitted.* >= opts.limit : break
         let k = kids[i]
         let is_last = (i + 1 == lim)
 
@@ -1426,7 +1032,7 @@ fn render_tree_recursive(
             if opts.use_color : out.write_string(ANSI_RESET)
         }
         out.write_byte('\n')
-        emitted[0] = emitted[0] + 1
+        emitted.* += 1
 
         if k.is_dir && k.depth < opts.max_depth {
             let next_pref = prefix + (is_last ? "   " : "│  ")
@@ -1451,10 +1057,7 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
             }
             sort_nodes(rows, opts)
             if opts.has_limit && opts.limit > 0 && rows.length > opts.limit {
-                let trimmed = Array[NodeEntry]{}
-                let k: uint = 0
-                while k < opts.limit { trimmed.append(rows[k]); k++ }
-                rows = trimmed
+                rows.truncate(opts.limit)
             }
             rows.append(root)
         }
@@ -1541,7 +1144,7 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
         if opts.use_color : out.write_string(ANSI_RESET)
         out.write_byte('\n')
         let emitted: uint = 0
-        render_tree_recursive(out, nodes, 0, root.bytes, "", opts, @ref(emitted))
+        render_tree_recursive(out, nodes, 0, root.bytes, "", opts, &emitted)
         return
     }
 
@@ -1619,11 +1222,7 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) 
     let grand_dirs: uint = 0
 
     each opts.paths as p {
-        #if OS == "linux"
-        let ok, nodes = scan_root_linux(p, opts)
-        #else
-        let ok, nodes = scan_root_portable(p, opts)
-        #end
+        let ok, nodes = scan_root(p, opts)
         if !ok : had_err = true
         if nodes.length > 0 {
             grand_bytes += nodes[0].bytes

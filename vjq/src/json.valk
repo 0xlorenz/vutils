@@ -36,18 +36,10 @@ struct JNode {
 + class JsonDoc {
     + src: &[u8] ("")
 
-    - nodes: ptr
-    - nodes_len: uint (0)
-    - nodes_cap: uint (0)
-
-    - children: ptr      // flat u32 pool for array elements & object (k,v) pairs
-    - children_len: uint (0)
-    - children_cap: uint (0)
-
+    + nodes: Array[JNode]
+    + children: Array[u32]      // flat u32 pool for array elements & object (k,v) pairs
     + str_pool: ByteBuffer      // flat byte pool for unescaped/synthesized strings
-
-    - scratch_kids: ptr  // temporary u32 stack used during parsing nested arrays/objects
-    - scratch_cap: uint (0)
+    + scratch_kids: Array[u32]  // temporary u32 stack used during parsing nested arrays/objects
 
     + err_msg: String ("")
     + err_pos: uint (0)
@@ -57,29 +49,19 @@ struct JNode {
         let cc = nc * 2
         return JsonDoc {
             src: ""
-            nodes: mem.alloc(nc * size_of(JNode))
-            nodes_cap: nc
-            children: mem.alloc(cc * size_of(u32))
-            children_cap: cc
+            nodes: Array[JNode].new(nc)
+            children: Array[u32].new(cc)
             str_pool: ByteBuffer.new(4096)
-            scratch_kids: mem.alloc(4096 * size_of(u32))
-            scratch_cap: 4096
-        }
-    }
-
-    fn _on_free() {
-        @unsafe {
-            mem.free(this.nodes)
-            mem.free(this.children)
-            mem.free(this.scratch_kids)
+            scratch_kids: Array[u32].new(4096)
         }
     }
 
     + fn reset(src_view: &[u8]) {
         this.src = src_view
-        this.nodes_len = 0
-        this.children_len = 0
+        this.nodes.clear()
+        this.children.clear()
         this.str_pool.clear()
+        this.scratch_kids.clear()
         this.err_msg = ""
         this.err_pos = 0
         // Pre-allocate singleton constant nodes: 0 = null, 1 = false, 2 = true
@@ -88,28 +70,21 @@ struct JNode {
         this.alloc_node(J_TRUE, 0, 0, 0, 0)
     }
 
-    + fn node(id: u32) JNode $inline {
-        return @ptrv(this.nodes, JNode, id.to(uint))
+    + fn node(id: u32) &JNode $inline {
+        return &this.nodes[id.to(uint)]
     }
 
     + fn alloc_node(tag: u8, count: u32, val: u64, raw_off: u32, raw_len: u32) u32 $inline {
-        let id = this.nodes_len
-        @unsafe {
-            if $unlikely(id >= this.nodes_cap) {
-                let ncap = this.nodes_cap * 2
-                this.nodes = mem.resize(this.nodes, this.nodes_cap * size_of(JNode), ncap * size_of(JNode))
-                this.nodes_cap = ncap
-            }
-            let n = this.nodes.@offset(id * size_of(JNode)).@cast(*JNode)
-            n.tag = tag
-            n.flags = 0
-            n._pad = 0
-            n.count = count
-            n.val = val
-            n.raw_off = raw_off
-            n.raw_len = raw_len
-        }
-        this.nodes_len = id + 1
+        let id = this.nodes.length
+        this.nodes.append(JNode {
+            tag: tag
+            flags: 0
+            _pad: 0
+            count: count
+            val: val
+            raw_off: raw_off
+            raw_len: raw_len
+        })
         return id.to(u32)
     }
 
@@ -122,11 +97,11 @@ struct JNode {
     }
 
     + fn node_as_i64(id: u32) i64 $inline {
-        return this.node(id).val.to(i64)
+        return (&this.nodes[id.to(uint)]).val.to(i64)
     }
 
     + fn node_as_f64(id: u32) f64 $inline {
-        let n = this.node(id)
+        let n = &this.nodes[id.to(uint)]
         if n.tag == J_INT : return n.val.to(i64).to(f64)
         return f64.from_bits(n.val)
     }
@@ -142,7 +117,7 @@ struct JNode {
     }
 
     + fn str_slice(id: u32) local &[u8] $inline {
-        let n = this.node(id)
+        let n = &this.nodes[id.to(uint)]
         let off = n.val.to(uint)
         let len = n.count.to(uint)
         if n.tag == J_STR_RAW : return this.src.view(off, len)
@@ -153,74 +128,50 @@ struct JNode {
         return this.str_slice(id).to_string()
     }
 
-    fn alloc_children(count: uint) uint $inline {
-        let start = this.children_len
-        let need = start + count
-        if $unlikely(need > this.children_cap) {
-            let ncap = this.children_cap * 2
-            while ncap < need : ncap = ncap * 2
-            @unsafe {
-                this.children = mem.resize(this.children, this.children_cap * size_of(u32), ncap * size_of(u32))
-            }
-            this.children_cap = ncap
-        }
-        this.children_len = need
-        return start
-    }
-
     + fn make_array(elems: Array[u32]) u32 {
-        let len = elems.length
-        let start = this.alloc_children(len)
-        let i: uint = 0
-        while i < len {
-            @ptrv(this.children, u32, start + i) = elems[i]
-            i++
-        }
-        return this.alloc_node(J_ARRAY, len.to(u32), start.to(u64), 0, 0)
+        let start = this.children.length
+        if elems.length > 0 : this.children.append_many(elems)
+        return this.alloc_node(J_ARRAY, elems.length.to(u32), start.to(u64), 0, 0)
     }
 
     + fn make_object(pairs: Array[u32]) u32 {
         // pairs = [k0, v0, k1, v1, ...]
-        let n = pairs.length
-        let start = this.alloc_children(n)
-        let i: uint = 0
-        while i < n {
-            @ptrv(this.children, u32, start + i) = pairs[i]
-            i++
-        }
-        return this.alloc_node(J_OBJECT, (n / 2).to(u32), start.to(u64), 0, 0)
+        let start = this.children.length
+        if pairs.length > 0 : this.children.append_many(pairs)
+        return this.alloc_node(J_OBJECT, (pairs.length / 2).to(u32), start.to(u64), 0, 0)
     }
 
     + fn concat_arrays(base_a: uint, ca: uint, base_b: uint, cb: uint) u32 {
-        let start = this.alloc_children(ca + cb)
-        @unsafe {
-            if ca > 0 : mem.copy_bytes(this.children.@offset(base_a * size_of(u32)), this.children.@offset(start * size_of(u32)), ca * size_of(u32))
-            if cb > 0 : mem.copy_bytes(this.children.@offset(base_b * size_of(u32)), this.children.@offset((start + ca) * size_of(u32)), cb * size_of(u32))
-        }
+        let start = this.children.length
+        this.children.reserve(start + ca + cb)
+        let i: uint = 0
+        while i < ca { this.children.append(this.children[base_a + i]); i++ }
+        i = 0
+        while i < cb { this.children.append(this.children[base_b + i]); i++ }
         return this.alloc_node(J_ARRAY, (ca + cb).to(u32), start.to(u64), 0, 0)
     }
 
     + fn child_raw(idx: uint) u32 $inline {
-        return @ptrv(this.children, u32, idx)
+        return this.children[idx]
     }
 
     + fn child_at(arr_id: u32, idx: uint) u32 $inline {
-        let n = this.node(arr_id)
-        return this.child_raw(n.val.to(uint) + idx)
+        let n = &this.nodes[arr_id.to(uint)]
+        return this.children[n.val.to(uint) + idx]
     }
 
     + fn obj_key_at(obj_id: u32, pair_idx: uint) u32 $inline {
-        let n = this.node(obj_id)
-        return this.child_raw(n.val.to(uint) + pair_idx * 2)
+        let n = &this.nodes[obj_id.to(uint)]
+        return this.children[n.val.to(uint) + pair_idx * 2]
     }
 
     + fn obj_val_at(obj_id: u32, pair_idx: uint) u32 $inline {
-        let n = this.node(obj_id)
-        return this.child_raw(n.val.to(uint) + pair_idx * 2 + 1)
+        let n = &this.nodes[obj_id.to(uint)]
+        return this.children[n.val.to(uint) + pair_idx * 2 + 1]
     }
 
     + fn obj_get(obj_id: u32, key: local &[u8]) u32 {
-        let n = this.node(obj_id)
+        let n = &this.nodes[obj_id.to(uint)]
         if n.tag != J_OBJECT : return J_INVALID
         let base = n.val.to(uint)
         let cnt = n.count.to(uint)
@@ -229,36 +180,37 @@ struct JNode {
         let i = cnt
         while i > 0 {
             i--
-            let kid = this.child_raw(base + i * 2)
+            let kid = this.children[base + i * 2]
             let s = this.str_slice(kid)
             if s.length == klen && (klen == 0 || mem.equals(s, key)) {
-                return this.child_raw(base + i * 2 + 1)
+                return this.children[base + i * 2 + 1]
             }
         }
         return J_INVALID
     }
 
     fn set_scratch_kid(idx: uint, val: u32) $inline {
-        @unsafe {
-            if $unlikely(idx >= this.scratch_cap) {
-                let ncap = this.scratch_cap * 2
-                this.scratch_kids = mem.resize(this.scratch_kids, this.scratch_cap * size_of(u32), ncap * size_of(u32))
-                this.scratch_cap = ncap
+        if $unlikely(idx >= this.scratch_kids.length) {
+            let need = idx + 1
+            if need > this.scratch_kids.length {
+                let target = this.scratch_kids.length * 2
+                if target < 4096 : target = 4096
+                if target < need : target = need
+                this.scratch_kids.reserve(target)
+                while this.scratch_kids.length < target : this.scratch_kids.append(0)
             }
-            @ptrv(this.scratch_kids, u32, idx) = val
         }
+        this.scratch_kids[idx] = val
     }
 
     fn commit_scratch(scratch_base: uint, nkids: uint) uint $inline {
-        let cstart = this.alloc_children(nkids)
-        @unsafe {
-            mem.copy_bytes(this.scratch_kids.@offset(scratch_base * size_of(u32)), this.children.@offset(cstart * size_of(u32)), nkids * size_of(u32))
-        }
+        let cstart = this.children.length
+        if nkids > 0 : this.children.append_many(this.scratch_kids.view(scratch_base, nkids))
         return cstart
     }
 
     + fn is_truthy(id: u32) bool $inline {
-        let t = this.node(id).tag
+        let t = (&this.nodes[id.to(uint)]).tag
         return t != J_NULL && t != J_FALSE
     }
 }

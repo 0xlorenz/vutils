@@ -323,7 +323,7 @@ fn process_input(src_buf: imut InputBuf, expr: imut Expr, plan: imut StreamPlan,
         return
     }
 
-    let est_nodes = len / 24 + 256
+    let est_nodes = len / 6 + 256
     let doc = JsonDoc.new(est_nodes)
     let out = ByteBuffer.new(len > 65536 ? (len + 4096) : 65536)
 

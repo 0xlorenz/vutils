@@ -716,10 +716,8 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_teddy1_avx2(data: local &[u8], from: uint, to: uint, eng: SearchEngine) uint $target_avx2 {
     let end = to <= data.length ? to : data.length
     if from >= end : return to
-    let lo0: local &[u8] = eng.teddy_lo
-    let hi0: local &[u8] = eng.teddy_hi
-    let t_lo = $load[u8x32](lo0, 0)
-    let t_hi = $load[u8x32](hi0, 0)
+    let t_lo = $load[u8x32](eng.teddy_lo, 0)
+    let t_hi = $load[u8x32](eng.teddy_hi, 0)
     let mask_0f = $splat[u8x32](0x0f)
     let zero = $splat[u8x32](0)
     let i = from
@@ -754,14 +752,10 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
 + fn simd_teddy2_avx2(data: local &[u8], from: uint, limit: uint, total_end: uint, eng: SearchEngine) uint $target_avx2 {
     if from >= limit : return limit
     let end = total_end <= data.length ? total_end : data.length
-    let lo0: local &[u8] = eng.teddy_lo
-    let hi0: local &[u8] = eng.teddy_hi
-    let lo1: local &[u8] = eng.teddy2_lo
-    let hi1: local &[u8] = eng.teddy2_hi
-    let t_lo0 = $load[u8x32](lo0, 0)
-    let t_hi0 = $load[u8x32](hi0, 0)
-    let t_lo1 = $load[u8x32](lo1, 0)
-    let t_hi1 = $load[u8x32](hi1, 0)
+    let t_lo0 = $load[u8x32](eng.teddy_lo, 0)
+    let t_hi0 = $load[u8x32](eng.teddy_hi, 0)
+    let t_lo1 = $load[u8x32](eng.teddy2_lo, 0)
+    let t_hi1 = $load[u8x32](eng.teddy2_hi, 0)
     let mask_0f = $splat[u8x32](0x0f)
     let zero = $splat[u8x32](0)
     let i = from
@@ -829,18 +823,12 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if off >= end || from + off >= end : return limit
     let view = data.view(off, end - off)
     let vlen = view.length
-    let lo0: local &[u8] = eng.teddy_lo
-    let hi0: local &[u8] = eng.teddy_hi
-    let lo1: local &[u8] = eng.teddy2_lo
-    let hi1: local &[u8] = eng.teddy2_hi
-    let lo2: local &[u8] = eng.teddy3_lo
-    let hi2: local &[u8] = eng.teddy3_hi
-    let t_lo0 = $load[u8x32](lo0, 0)
-    let t_hi0 = $load[u8x32](hi0, 0)
-    let t_lo1 = $load[u8x32](lo1, 0)
-    let t_hi1 = $load[u8x32](hi1, 0)
-    let t_lo2 = $load[u8x32](lo2, 0)
-    let t_hi2 = $load[u8x32](hi2, 0)
+    let t_lo0 = $load[u8x32](eng.teddy_lo, 0)
+    let t_hi0 = $load[u8x32](eng.teddy_hi, 0)
+    let t_lo1 = $load[u8x32](eng.teddy2_lo, 0)
+    let t_hi1 = $load[u8x32](eng.teddy2_hi, 0)
+    let t_lo2 = $load[u8x32](eng.teddy3_lo, 0)
+    let t_hi2 = $load[u8x32](eng.teddy3_hi, 0)
     let mask_0f = $splat[u8x32](0x0f)
     let zero = $splat[u8x32](0)
     let i = from
@@ -919,18 +907,12 @@ fn vec_min64(a: u8x64, b: u8x64) u8x64 $inline {
     if off >= end || from + off >= end : return limit
     let view = data.view(off, end - off)
     let vlen = view.length
-    let lo0: local &[u8] = eng.teddy_lo
-    let hi0: local &[u8] = eng.teddy_hi
-    let lo1: local &[u8] = eng.teddy2_lo
-    let hi1: local &[u8] = eng.teddy2_hi
-    let lo2: local &[u8] = eng.teddy3_lo
-    let hi2: local &[u8] = eng.teddy3_hi
-    let t_lo0 = $load[u8x64](lo0, 0)
-    let t_hi0 = $load[u8x64](hi0, 0)
-    let t_lo1 = $load[u8x64](lo1, 0)
-    let t_hi1 = $load[u8x64](hi1, 0)
-    let t_lo2 = $load[u8x64](lo2, 0)
-    let t_hi2 = $load[u8x64](hi2, 0)
+    let t_lo0 = $load[u8x64](eng.teddy_lo, 0)
+    let t_hi0 = $load[u8x64](eng.teddy_hi, 0)
+    let t_lo1 = $load[u8x64](eng.teddy2_lo, 0)
+    let t_hi1 = $load[u8x64](eng.teddy2_hi, 0)
+    let t_lo2 = $load[u8x64](eng.teddy3_lo, 0)
+    let t_hi2 = $load[u8x64](eng.teddy3_hi, 0)
     let mask_0f = $splat[u8x64](0x0f)
     let zero = $splat[u8x64](0)
     let i = from

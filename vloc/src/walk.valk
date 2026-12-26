@@ -4,12 +4,12 @@ use valk.core
 use valk.fs
 use valk.io
 use valk.mem
+use valk.sync
 use valk.thread
 
 value DENT_BUF_SIZE (32768)
 value READ_BUF_INIT (65536)
 value DEQUE_CAP (1024)
-value DEQUE_MASK (1023)
 value MAX_WALK_DEPTH (4096)
 value PAR_BATCH_FILES (24)
 
@@ -170,52 +170,6 @@ class AtomicLocStats {
     _s0: int (0); _s1: int (0); _s2: int (0); _s3: int (0); _s4: int (0); _s5: int (0); _s6: int (0)
     + atomic done: bool (false)
     + atomic had_error: bool (false)
-}
-
-class WorkDeque {
-    + atomic top: int (0)
-    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + atomic bottom: int (0)
-    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + ring_addr: uint (0)
-}
-
-fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
-    let b = atomic_load(d.bottom)
-    let t = atomic_load(d.top)
-    if b - t >= DEQUE_CAP : return false
-    let ring = d.ring_addr.@cast(ptr)
-    @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
-    atomic_store(d.bottom, b + 1)
-    return true
-}
-
-fn deque_pop(d: imut WorkDeque) uint $inline {
-    let b = atomic_load(d.bottom) - 1
-    atomic_store(d.bottom, b)
-    let t = atomic_load(d.top)
-    if t <= b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
-        if t == b {
-            if !atomic_cas(d.top, t, t + 1) : item = 0
-            atomic_store(d.bottom, t + 1)
-        }
-        return item
-    }
-    atomic_store(d.bottom, t)
-    return 0
-}
-
-fn deque_steal(d: imut WorkDeque) uint $inline {
-    let t = atomic_load(d.top)
-    let b = atomic_load(d.bottom)
-    if t < b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
-        if atomic_cas(d.top, t, t + 1) : return item
-    }
-    return 0
 }
 
 class LocWorker {
@@ -492,13 +446,13 @@ fn process_file_batch_linux(w: LocWorker, job_addr: uint) {
 }
 
 fn push_job(
-    my_deque: imut WorkDeque,
+    my_deque: sync.WorkDeque[uint],
     overflow_lock: Lock[Array[uint]],
     stats: imut AtomicLocStats,
     job_addr: uint
 ) $inline {
     atomic(stats.active_jobs + 1)
-    if !deque_push(my_deque, job_addr) {
+    my_deque.push(job_addr) ! {
         lock overflow_lock as ov : ov.append(job_addr)
         atomic(stats.overflow_count + 1)
     }
@@ -507,7 +461,7 @@ fn push_job(
 fn process_dir_job_linux(
     w: LocWorker,
     job_addr: uint,
-    my_deque: imut WorkDeque,
+    my_deque: sync.WorkDeque[uint],
     overflow_lock: Lock[Array[uint]],
     stats: imut AtomicLocStats,
     ig_keep_lock: Lock[Array[IgnoreNode]],
@@ -735,7 +689,7 @@ fn loc_worker_loop(
     num_workers: uint,
     opts: imut CliOptions,
     langs: imut Array[LangInfo],
-    deques: imut Array[imut WorkDeque],
+    deques: imut Array[sync.WorkDeque[uint]],
     overflow_lock: Lock[Array[uint]],
     stats: imut AtomicLocStats,
     ig_keep_lock: Lock[Array[IgnoreNode]],
@@ -749,7 +703,7 @@ fn loc_worker_loop(
     let spin: uint = 0
 
     while true {
-        let job_addr = deque_pop(my_deque)
+        let job_addr = my_deque.pop() ! 0
 
         if job_addr == 0 && atomic_load(stats.overflow_count) > 0 {
             lock overflow_lock as ov {
@@ -766,7 +720,7 @@ fn loc_worker_loop(
                 let victim = steal_cursor
                 steal_cursor = (steal_cursor + 1) % num_workers
                 if victim != wid {
-                    job_addr = deque_steal(deques[victim])
+                    job_addr = deques[victim].steal() ! 0
                     if job_addr != 0 : break
                 }
                 tries++
@@ -1042,17 +996,13 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
         if nthreads < 1 : nthreads = 1
     }
 
-    let local_deques = Array[imut WorkDeque]{}
-    let rings = Array[ptr]{}
+    let local_deques = Array[sync.WorkDeque[uint]]{}
     let ti: uint = 0
     while ti < nthreads {
-        let r = mem.alloc(DEQUE_CAP * size_of(uint))
-        rings.append(r)
-        let d: imut WorkDeque = WorkDeque { ring_addr: r.@cast(uint) }
-        local_deques.append(d)
+        local_deques.append(sync.WorkDeque[uint].new(DEQUE_CAP))
         ti++
     }
-    let deques: imut Array[imut WorkDeque] = local_deques
+    let deques: imut Array[sync.WorkDeque[uint]] = local_deques
 
     let overflow_lock = Lock[Array[uint]].new(.{}) ! return
     let ig_keep_lock = Lock[Array[IgnoreNode]].new(root_ig_keep) ! return
@@ -1061,7 +1011,7 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
     atomic_store(stats.active_jobs, root_jobs.length.to(int))
     let rr: uint = 0
     each root_jobs as jb {
-        if !deque_push(deques[rr % nthreads], jb) {
+        deques[rr % nthreads].push(jb) ! {
             lock overflow_lock as ov : ov.append(jb)
             atomic(stats.overflow_count + 1)
         }
@@ -1095,8 +1045,6 @@ fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[L
             each workers as t : t.await()
         }
     }
-
-    each rings as r : mem.free(r)
 }
 
 #else

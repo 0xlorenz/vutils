@@ -143,55 +143,8 @@ class SharedRunContext {
 // Zero Lock[SharedQueue] contention, zero String/GC allocations per directory!
 // ============================================================================
 value DEQUE_CAP (1024)
-value DEQUE_MASK (1023)
 value JOB_DIR (1)
 value JOB_BATCH (2)
-
-class WorkDeque {
-    + atomic top: int (0)
-    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
-    + atomic bottom: int (0)
-    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
-    + ring_addr: uint (0)
-}
-
-fn deque_push(d: imut WorkDeque, item: uint) bool $inline {
-    let b = atomic_load(d.bottom)
-    let t = atomic_load(d.top)
-    if b - t >= DEQUE_CAP : return false
-    let ring = d.ring_addr.@cast(ptr)
-    @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
-    atomic_store(d.bottom, b + 1)
-    return true
-}
-
-fn deque_pop(d: imut WorkDeque) uint $inline {
-    let b = atomic_load(d.bottom) - 1
-    atomic_store(d.bottom, b)
-    let t = atomic_load(d.top)
-    if t <= b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
-        if t == b {
-            if !atomic_cas(d.top, t, t + 1) : item = 0
-            atomic_store(d.bottom, t + 1)
-        }
-        return item
-    }
-    atomic_store(d.bottom, t)
-    return 0
-}
-
-fn deque_steal(d: imut WorkDeque) uint $inline {
-    let t = atomic_load(d.top)
-    let b = atomic_load(d.bottom)
-    if t < b {
-        let ring = d.ring_addr.@cast(ptr)
-        let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
-        if atomic_cas(d.top, t, t + 1) : return item
-    }
-    return 0
-}
 
 // Packed RawDirJob header followed inline by: path\0 + disp + rel
 struct RawDirJob {
@@ -2077,14 +2030,14 @@ fn wake_all_workers(wakers: imut Array[sync.Waker]) $inline {
 }
 
 fn publish_job(
-    my_deque: imut WorkDeque,
+    my_deque: sync.WorkDeque[uint],
     job_addr: uint,
     overflow_lock: Lock[Array[uint]],
     stats: imut AtomicWalkStats,
     wakers: imut Array[sync.Waker]
 ) $inline {
     atomic(stats.active_jobs + 1)
-    if !deque_push(my_deque, job_addr) {
+    my_deque.push(job_addr) ! {
         lock overflow_lock as ov : ov.append(job_addr)
         atomic(stats.overflow_count + 1)
     }
@@ -2108,7 +2061,7 @@ fn run_walk_worker(
     wid: uint,
     num_workers: uint,
     w: WorkerState,
-    deques: imut Array[imut WorkDeque],
+    deques: imut Array[sync.WorkDeque[uint]],
     overflow_lock: Lock[Array[uint]],
     ig_keep: Lock[Array[IgnoreNode]],
     stats: imut AtomicWalkStats,
@@ -2127,7 +2080,7 @@ fn run_walk_worker(
         if atomic_load(stats.stop_flag) : break
 
         // 1. Pop from own Chase-Lev deque (zero lock!)
-        let job_addr = deque_pop(my_deque)
+        let job_addr = my_deque.pop() ! 0
 
         // 2. Try stealing from other workers (lock-free CAS!) or overflow stack
         if job_addr == 0 {
@@ -2147,7 +2100,7 @@ fn run_walk_worker(
                     let k: uint = 1
                     while k < num_workers {
                         let victim = (wid + k) % num_workers
-                        job_addr = deque_steal(deques[victim])
+                        job_addr = deques[victim].steal() ! 0
                         if job_addr != 0 : break
                         k++
                     }
@@ -2173,7 +2126,7 @@ fn run_walk_worker(
                 let di: uint = 0
                 while di < num_workers {
                     let d = deques[di]
-                    if atomic_load(d.top) < atomic_load(d.bottom) {
+                    if !d.is_empty() {
                         any_queued = true
                         break
                     }
@@ -2528,15 +2481,13 @@ fn walk_linux_parallel(
     if root_dir_jobs.length == 0 && initial_jobs < spawn_threads : spawn_threads = initial_jobs
 
     // Create per-worker lock-free Chase-Lev deques
-    let local_deques = Array[imut WorkDeque]{}
+    let local_deques = Array[sync.WorkDeque[uint]]{}
     let di: uint = 0
     while di < spawn_threads {
-        let ring = mem.alloc(DEQUE_CAP * size_of(uint))
-        let dq: imut WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
-        local_deques.append(dq)
+        local_deques.append(sync.WorkDeque[uint].new(DEQUE_CAP))
         di++
     }
-    let deques: imut Array[imut WorkDeque] = local_deques
+    let deques: imut Array[sync.WorkDeque[uint]] = local_deques
 
     let overflow_lock = Lock[Array[uint]].new(.{}) ! return
     let ig_keep = Lock[Array[IgnoreNode]].new(.{}) ! return
@@ -2551,14 +2502,14 @@ fn walk_linux_parallel(
     // Every worker starts with work in its own local deque (zero initial steal/contention!)
     let rr: uint = 0
     each root_dir_jobs as jb {
-        if !deque_push(deques[rr % spawn_threads], jb) {
+        deques[rr % spawn_threads].push(jb) ! {
             lock overflow_lock as ov : ov.append(jb)
             atomic(stats.overflow_count + 1)
         }
         rr++
     }
     each root_batch_jobs as jb {
-        if !deque_push(deques[rr % spawn_threads], jb) {
+        deques[rr % spawn_threads].push(jb) ! {
             lock overflow_lock as ov : ov.append(jb)
             atomic(stats.overflow_count + 1)
         }
@@ -2620,16 +2571,14 @@ fn walk_linux_parallel(
     } else {
         each workers as th : th.await()
 
-        // Drain any leftover jobs (e.g. early -q exit) and free deque rings
+        // Drain any leftover jobs (e.g. early -q exit)
         di = 0
         while di < spawn_threads {
             let d = deques[di]
             while true {
-                let left = deque_pop(d)
-                if left == 0 : break
+                let left = d.pop() ! break
                 mem.free(left.@cast(ptr))
             }
-            mem.free(atomic_load(d.ring_addr).@cast(ptr))
             di++
         }
         lock overflow_lock as ov {
