@@ -130,7 +130,7 @@ fn hex_digit_lower(v: u8) u8 $inline {
     out.write_string("}}\n")
 }
 
-+ fn json_emit_context(out: ByteBuffer, opts: CliOptions, path_ptr: ptr, path_len: uint, line_ptr: ptr, line_len: uint, line_num: uint, byte_off: uint) {
++ fn json_emit_context(out: ByteBuffer, opts: imut CliOptions, path_ptr: ptr, path_len: uint, line_ptr: ptr, line_len: uint, line_num: uint, byte_off: uint) {
     out.write_string("{\"type\":\"context\",\"data\":{\"path\":")
     json_write_arbitrary(out, path_ptr, path_len)
     out.write_string(",\"lines\":")
@@ -145,7 +145,7 @@ fn hex_digit_lower(v: u8) u8 $inline {
 
 + fn json_emit_match(
     out: ByteBuffer,
-    opts: CliOptions,
+    opts: imut CliOptions,
     path_ptr: ptr,
     path_len: uint,
     data: ptr,

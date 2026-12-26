@@ -1,7 +1,7 @@
 fn main(args: Array[String]) i32 {
     sys_ignore_sigpipe_default()
 
-    let opts = parse_cli(args)
+    let opts: imut CliOptions = parse_cli(args)
     if opts.show_help {
         print_usage()
         return 0

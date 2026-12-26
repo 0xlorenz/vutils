@@ -111,7 +111,7 @@ class CliOptions {
     + show_help: bool (false)
     + show_version: bool (false)
 
-    + fn needs_stat() bool {
+    + fn needs_stat() bool @threadsafe {
         return this.size_filters.length > 0
             || this.has_changed_within
             || this.has_changed_before

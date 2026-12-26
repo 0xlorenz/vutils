@@ -36,7 +36,6 @@ class AtomicFindStats {
 }
 
 class SharedFindCtx {
-    + opts: CliOptions
     + matcher: FindMatcher
     + root_ig: IgnoreNode
 }
@@ -160,7 +159,7 @@ fn alloc_dir_job_child(
 }
 
 class FindWorker {
-    + opts: CliOptions
+    + opts: imut CliOptions
     + matcher: FindMatcher
     + dent_buf: ptr
     + scratch: ptr
@@ -173,7 +172,7 @@ class FindWorker {
     + found_any: bool (false)
     + had_error: bool (false)
 
-    + static fn new(opts: CliOptions, matcher: FindMatcher, out_mutex: ?imut core.Mutex) FindWorker {
+    + static fn new(opts: imut CliOptions, matcher: FindMatcher, out_mutex: ?imut core.Mutex) FindWorker {
         return FindWorker {
             opts: opts
             matcher: matcher
@@ -222,7 +221,7 @@ class FindWorker {
     }
 }
 
-fn make_display_prefix(root_path: String, opts: CliOptions) String {
+fn make_display_prefix(root_path: String, opts: imut CliOptions) String {
     if opts.absolute_path {
         let abs = fs.resolve(root_path)
         while abs.bytes > 1 && abs.get(abs.bytes - 1) == '/' : abs = abs.range(0, abs.bytes - 1)
@@ -338,7 +337,7 @@ fn emit_matched_entry(
 }
 
 fn check_type_and_stat(
-    opts: CliOptions,
+    opts: imut CliOptions,
     dirfd: i32,
     leaf_p: ptr,
     kind: u8,
@@ -454,7 +453,7 @@ fn check_entry_match(
 // ============================================================================
 // Command execution for -x (--exec) and -X (--exec-batch)
 // ============================================================================
-fn run_exec_single(cmd_tpl: Array[String], path: String, buf: ByteBuffer) {
+fn run_exec_single(cmd_tpl: imut Array[String], path: String, buf: ByteBuffer) {
     if cmd_tpl.length == 0 : return
     let has_ph = false
     each cmd_tpl as a {
@@ -474,7 +473,7 @@ fn run_exec_single(cmd_tpl: Array[String], path: String, buf: ByteBuffer) {
     run_spawn_wait(argv)
 }
 
-+ fn run_exec_batch(cmd_tpl: Array[String], paths: Array[String], batch_size: uint) {
++ fn run_exec_batch(cmd_tpl: imut Array[String], paths: Array[String], batch_size: uint) {
     if cmd_tpl.length == 0 || paths.length == 0 : return
     let bsz = batch_size > 0 ? batch_size : 4096.to(uint)
     let has_ph = false
@@ -576,7 +575,7 @@ fn read_dir_raw(dirfd: i32, dent_buf: ptr) (ptr, uint, bool) {
     }
 }
 
-fn scan_dir_meta(buf: ptr, total: uint, check_ignore: bool, ignore_contain: Array[String]) (bool, bool, bool, bool, bool) {
+fn scan_dir_meta(buf: ptr, total: uint, check_ignore: bool, ignore_contain: imut Array[String]) (bool, bool, bool, bool, bool) {
     // Returns (has_git, has_gi, has_ig, has_fdi, skip_dir)
     let has_git = false
     let has_gi = false
@@ -851,7 +850,7 @@ fn run_find_worker(
     }
 }
 
-+ fn walk_find_root(root_path: String, opts: CliOptions, matcher: FindMatcher, stats_out: FindWorker, fast_exit_ok: bool) {
++ fn walk_find_root(root_path: String, opts: imut CliOptions, matcher: FindMatcher, stats_out: FindWorker, fast_exit_ok: bool) {
     if opts.has_max_depth && opts.max_depth == 0 : return
 
     let root_ig, root_in_repo = build_root_ignore(root_path, opts)
@@ -894,12 +893,10 @@ fn run_find_worker(
     }
 
     let ctx_lock = Lock[SharedFindCtx].new(SharedFindCtx {
-        opts: opts
         matcher: matcher
         root_ig: dir_ig
     }) ! { if raw_owned : mem.free(raw_buf); sys_close(dirfd); return }
 
-    let opts_addr = opts.@cast(uint)
     let matcher_addr = matcher.@cast(uint)
     let dir_ig_addr = dir_ig.@cast(uint)
     let has_regex = matcher.has_regex
@@ -1024,10 +1021,9 @@ fn run_find_worker(
     while wi < spawn_threads {
         let my_wid = wi
         let th = thread.Thread[void].start(fn() {
-            let lopts = opts_addr.@cast(CliOptions)
             let base_m = matcher_addr.@cast(FindMatcher)
             let lm = has_regex ? base_m.clone_for_worker() : base_m
-            let w = FindWorker.new(lopts, lm, out_mutex)
+            let w = FindWorker.new(opts, lm, out_mutex)
             run_find_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wakers)
             w.flush_out(true)
             if w.found_any : atomic_store(stats.found_any, true)
@@ -1096,7 +1092,7 @@ fn run_find_worker(
 
 #else
 
-+ fn walk_find_root(root_path: String, opts: CliOptions, matcher: FindMatcher, w: FindWorker, fast_exit_ok: bool) {
++ fn walk_find_root(root_path: String, opts: imut CliOptions, matcher: FindMatcher, w: FindWorker, fast_exit_ok: bool) {
     if opts.has_max_depth && opts.max_depth == 0 : return
     let root_ig, root_in_repo = build_root_ignore(root_path, opts)
     let disp_prefix = make_display_prefix(root_path, opts)

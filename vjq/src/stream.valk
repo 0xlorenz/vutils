@@ -224,7 +224,7 @@ fn flatten_pipes(e: Expr, out: Array[Expr]) {
     out.append(e)
 }
 
-+ fn compile_stream_plan(expr: Expr, opts: CliOptions) StreamPlan {
++ fn compile_stream_plan(expr: Expr, opts: imut CliOptions) StreamPlan {
     let plan = StreamPlan {}
     if opts.slurp || opts.null_input || opts.raw_input || opts.arg_vars.length > 0 : return plan
 
@@ -400,7 +400,7 @@ fn eval_direct_pred(data: ptr, pred: DirectPred, sl: *RawSlice) (bool, bool) $in
     return (true, c >= 0)
 }
 
-fn can_emit_raw_slice(data: ptr, sl: *RawSlice, raw_str: bool, opts: CliOptions) bool $inline {
+fn can_emit_raw_slice(data: ptr, sl: *RawSlice, raw_str: bool, opts: imut CliOptions) bool $inline {
     if sl.present == 0 : return true
     let ch = @ptrv(data, u8, sl.start)
     if ch == '{' || ch == '[' : return false
@@ -413,7 +413,7 @@ fn emit_raw_field_value(
     sl: *RawSlice,
     raw_str: bool,
     out: ByteBuffer,
-    opts: CliOptions
+    opts: imut CliOptions
 ) bool $inline {
     if sl.present == 0 {
         if opts.use_color : out.write_string(ANSI_NULL)
@@ -462,7 +462,7 @@ fn emit_raw_field_value(
     obj_start: uint,
     len: uint,
     plan: StreamPlan,
-    opts: CliOptions,
+    opts: imut CliOptions,
     out: ByteBuffer,
     st: *RunStats
 ) (i32, uint) {
@@ -724,7 +724,7 @@ fn locate_target_array(data: ptr, len: uint, has_prefix: bool, prefix: String) (
     len: uint,
     expr: Expr,
     plan: StreamPlan,
-    opts: CliOptions,
+    opts: imut CliOptions,
     st: *RunStats
 ) bool {
     if plan.kind == PlanKind.none : return false

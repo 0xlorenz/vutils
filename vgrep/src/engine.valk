@@ -80,7 +80,7 @@ class SearchEngine {
     + base_regex: ?regex.Regex (null)
     + shared_regex: ?regex.Regex (null)
 
-    + static fn build(opts: CliOptions) (SearchEngine, ?String) {
+    + static fn build(opts: imut CliOptions) (SearchEngine, ?String) {
         let eng = SearchEngine {
             ignore_case: opts.effective_ignore_case
             word_regexp: opts.word_regexp
@@ -843,7 +843,7 @@ fn extract_regex_range_hint(p: String, ignore_case: bool) (bool, u8, u8) {
     return (false, 0, 0)
 }
 
-fn build_combined_regex(opts: CliOptions) String {
+fn build_combined_regex(opts: imut CliOptions) String {
     let buf = ByteBuffer.new(64)
     if opts.line_regexp : buf.write_string("^(?:")
     else if opts.word_regexp : buf.write_string("\\b(?:")
@@ -1616,7 +1616,7 @@ fn line_start_of(data: ptr, floor: uint, at: uint) uint $inline {
 // ============================================================================
 + fn search_slice_emit(
     eng: SearchEngine,
-    opts: CliOptions,
+    opts: imut CliOptions,
     path_ptr: ptr,
     path_len: uint,
     data: ptr,
@@ -1645,7 +1645,7 @@ fn line_start_of(data: ptr, floor: uint, at: uint) uint $inline {
 
 fn emit_fast_jump(
     eng: SearchEngine,
-    opts: CliOptions,
+    opts: imut CliOptions,
     path_ptr: ptr,
     path_len: uint,
     data: ptr,
@@ -1762,7 +1762,7 @@ fn emit_fast_jump(
 
 fn emit_line_by_line(
     eng: SearchEngine,
-    opts: CliOptions,
+    opts: imut CliOptions,
     path_ptr: ptr,
     path_len: uint,
     data: ptr,
@@ -1870,7 +1870,7 @@ fn emit_line_by_line(
     return (matched_lines, total_subs, started)
 }
 
-fn write_heading(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: CliOptions) $inline {
+fn write_heading(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: imut CliOptions) $inline {
     if opts.use_color : out.write_string(ANSI_PATH)
     write_raw_bytes(out, path_ptr, path_len)
     if opts.use_color : out.write_string(ANSI_RESET)
@@ -1883,7 +1883,7 @@ fn write_raw_bytes(out: ByteBuffer, p: ptr, len: uint) $inline {
     out.write(view)
 }
 
-fn write_line_prefix(out: ByteBuffer, opts: CliOptions, path_ptr: ptr, path_len: uint, line_num: uint, col: uint, byte_off: uint, sep: u8) $inline {
+fn write_line_prefix(out: ByteBuffer, opts: imut CliOptions, path_ptr: ptr, path_len: uint, line_num: uint, col: uint, byte_off: uint, sep: u8) $inline {
     if opts.show_filename && !opts.show_heading {
         if opts.use_color : out.write_string(ANSI_PATH)
         write_raw_bytes(out, path_ptr, path_len)
@@ -1906,7 +1906,7 @@ fn write_line_prefix(out: ByteBuffer, opts: CliOptions, path_ptr: ptr, path_len:
     }
 }
 
-fn emit_context_line(opts: CliOptions, path_ptr: ptr, path_len: uint, data: ptr, ls: uint, le: uint, full_end: uint, line_num: uint, byte_off: uint, out: ByteBuffer) {
+fn emit_context_line(opts: imut CliOptions, path_ptr: ptr, path_len: uint, data: ptr, ls: uint, le: uint, full_end: uint, line_num: uint, byte_off: uint, out: ByteBuffer) {
     if opts.json_mode {
         json_emit_context(out, opts, path_ptr, path_len, data.@offset(ls), full_end - ls, line_num, byte_off)
         return
@@ -1957,7 +1957,7 @@ fn expand_literal_replace(template: String, matched_ptr: ptr, matched_len: uint)
 // Returns number of submatches on this line (at least 1 for inverted matches).
 fn emit_matched_line(
     eng: SearchEngine,
-    opts: CliOptions,
+    opts: imut CliOptions,
     path_ptr: ptr,
     path_len: uint,
     data: ptr,
@@ -2105,7 +2105,7 @@ fn write_replaced_line(out: ByteBuffer, data: ptr, ls: uint, le: uint, starts: A
     if cur < le : write_raw_bytes(out, data.@offset(cur), le - cur)
 }
 
-fn collect_line_spans(eng: SearchEngine, opts: CliOptions, data: ptr, ls: uint, le: uint, hint_ms: uint, hint_me: uint, starts: Array[uint], ends: Array[uint], repls: Array[String]) {
+fn collect_line_spans(eng: SearchEngine, opts: imut CliOptions, data: ptr, ls: uint, le: uint, hint_ms: uint, hint_me: uint, starts: Array[uint], ends: Array[uint], repls: Array[String]) {
     let want_repl = opts.has_replace
     if eng.kind == EngineKind.literal {
         let nd = eng.lit

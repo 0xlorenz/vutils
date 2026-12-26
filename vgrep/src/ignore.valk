@@ -863,7 +863,7 @@ class FileFilter {
     + type_exc_globs: Array[String] (.{})
     + active: bool (false)
 
-    + static fn build(opts: CliOptions) (FileFilter, ?String) {
+    + static fn build(opts: imut CliOptions) (FileFilter, ?String) {
         let f = FileFilter {}
 
         each opts.globs as raw {
@@ -1058,7 +1058,7 @@ fn ancestor_rel_prefix(ancestor_dir: String, target_abs: String) String {
     return ""
 }
 
-+ fn collect_root_ignore_dump(root_dir: String, opts: CliOptions) RootIgnoreDump {
++ fn collect_root_ignore_dump(root_dir: String, opts: imut CliOptions) RootIgnoreDump {
     let dump = RootIgnoreDump {}
 
     each opts.ignore_files as fpath {
@@ -1151,7 +1151,7 @@ fn ancestor_rel_prefix(ancestor_dir: String, target_abs: String) String {
 }
 
 // Discover git repo root & load ancestor .gitignore / .git/info/exclude / global gitignore
-+ fn load_root_ignore(root_dir: String, opts: CliOptions) (IgnoreNode, bool) {
++ fn load_root_ignore(root_dir: String, opts: imut CliOptions) (IgnoreNode, bool) {
     let dump = collect_root_ignore_dump(root_dir, opts)
     return (ignore_node_from_dump(dump), dump.in_repo)
 }

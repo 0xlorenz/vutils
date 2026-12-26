@@ -5,12 +5,13 @@ use valk.fs
 fn main(args: Array[String]) i32 {
     sys_ignore_sigpipe_default()
 
-    let opts, cli_err = parse_cli(args)
+    let raw_opts, cli_err = parse_cli(args)
     if isset(cli_err) {
         let msg = cli_err + "\n"
         sys_write_all(2, msg.data, msg.bytes)
         return 1
     }
+    let opts: imut CliOptions = raw_opts
 
     if opts.show_help {
         print_help()

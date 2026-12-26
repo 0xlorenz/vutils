@@ -483,7 +483,7 @@ fn last_slash_idx(s: String) uint {
 }
 
 // Collect ancestor ignore files & global gitignore for a root directory
-+ fn build_root_ignore(root_path: String, opts: CliOptions) (IgnoreNode, bool) {
++ fn build_root_ignore(root_path: String, opts: imut CliOptions) (IgnoreNode, bool) {
     let root_ig = IgnoreNode.root()
     if opts.no_ignore : return (root_ig, false)
 

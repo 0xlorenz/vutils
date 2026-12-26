@@ -10,26 +10,65 @@ fn main(args: Array[String]) i32 {
     sys_ignore_sigpipe_default()
 
     let t0 = time.mono_ns()
-    let opts, cli_err = parse_cli(args)
+    let raw_opts, cli_err = parse_cli(args)
     if isset(cli_err) {
         let msg = cli_err + "\n"
         sys_write_all(2, msg.data, msg.bytes)
         return 2
     }
 
-    if opts.show_help {
+    if raw_opts.show_help {
         print_help()
         return 0
     }
-    if opts.show_version {
+    if raw_opts.show_version {
         let v = "vgrep " + VGREP_VERSION + "\n"
         sys_write_all(1, v.data, v.bytes)
         return 0
     }
-    if opts.show_type_list {
+    if raw_opts.show_type_list {
         print_type_list()
         return 0
     }
+
+    // Determine paths vs stdin (matches ripgrep/bgrep behavior):
+    // With no paths, read stdin if fd 0 is a pipe/file/socket; otherwise search "."
+    let read_stdin = false
+    if raw_opts.paths.length == 0 {
+        if raw_opts.mode != OutputMode.files_only && sys_stdin_is_readable_input() {
+            read_stdin = true
+        } else {
+            raw_opts.paths.append(".")
+        }
+    }
+
+    // Resolve show_filename default (matches ripgrep):
+    // - --json or --vimgrep -> always show filename
+    // - Multiple paths OR any directory path -> show filenames
+    // - Single file or stdin -> hide filenames unless -H
+    if raw_opts.json_mode || raw_opts.vimgrep {
+        raw_opts.show_filename = true
+    } else if raw_opts.with_filename_set {
+        raw_opts.show_filename = raw_opts.with_filename
+    } else if read_stdin {
+        raw_opts.show_filename = false
+    } else if raw_opts.paths.length > 1 {
+        raw_opts.show_filename = true
+    } else {
+        let p0 = raw_opts.paths[0]
+        if p0 == "-" {
+            raw_opts.show_filename = false
+        } else {
+            raw_opts.show_filename = fs.is_dir(p0)
+        }
+    }
+
+    // Stdin line-number default: off on tty unless explicitly asked with -n (kept on for --json)
+    if read_stdin && !raw_opts.line_number_set && !raw_opts.column && !raw_opts.vimgrep && !raw_opts.json_mode {
+        raw_opts.show_line_number = false
+    }
+
+    let opts: imut CliOptions = raw_opts
 
     let filter, filt_err = FileFilter.build(opts)
     if isset(filt_err) {
@@ -43,43 +82,6 @@ fn main(args: Array[String]) i32 {
         let msg = eng_err + "\n"
         sys_write_all(2, msg.data, msg.bytes)
         return 2
-    }
-
-    // Determine paths vs stdin (matches ripgrep/bgrep behavior):
-    // With no paths, read stdin if fd 0 is a pipe/file/socket; otherwise search "."
-    let read_stdin = false
-    if opts.paths.length == 0 {
-        if opts.mode != OutputMode.files_only && sys_stdin_is_readable_input() {
-            read_stdin = true
-        } else {
-            opts.paths.append(".")
-        }
-    }
-
-    // Resolve show_filename default (matches ripgrep):
-    // - --json or --vimgrep -> always show filename
-    // - Multiple paths OR any directory path -> show filenames
-    // - Single file or stdin -> hide filenames unless -H
-    if opts.json_mode || opts.vimgrep {
-        opts.show_filename = true
-    } else if opts.with_filename_set {
-        opts.show_filename = opts.with_filename
-    } else if read_stdin {
-        opts.show_filename = false
-    } else if opts.paths.length > 1 {
-        opts.show_filename = true
-    } else {
-        let p0 = opts.paths[0]
-        if p0 == "-" {
-            opts.show_filename = false
-        } else {
-            opts.show_filename = fs.is_dir(p0)
-        }
-    }
-
-    // Stdin line-number default: off on tty unless explicitly asked with -n (kept on for --json)
-    if read_stdin && !opts.line_number_set && !opts.column && !opts.vimgrep && !opts.json_mode {
-        opts.show_line_number = false
     }
 
     let w = WorkerState.new(opts, eng, filter, null)

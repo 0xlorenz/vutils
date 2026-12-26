@@ -19,7 +19,7 @@ value MAX_WALK_DEPTH (4096)
 // Per-worker reusable buffers (zero GC allocations in hot file loop!)
 // ============================================================================
 class WorkerState {
-    + opts: CliOptions
+    + opts: imut CliOptions
     + eng: SearchEngine
     + filter: FileFilter
     + read_buf: ptr
@@ -41,7 +41,7 @@ class WorkerState {
     // Per-worker Linux io_uring batch reader (lazy-initialized)
     + uring: UringBatcher (UringBatcher {})
 
-    + static fn new(opts: CliOptions, eng: SearchEngine, filter: FileFilter, out_mutex: ?imut core.Mutex) WorkerState {
+    + static fn new(opts: imut CliOptions, eng: SearchEngine, filter: FileFilter, out_mutex: ?imut core.Mutex) WorkerState {
         let rcap = opts.mode == OutputMode.files_only ? 8192.to(uint) : READ_BLOCK
         let ocap: uint = opts.quiet ? 0 : 1024
         return WorkerState {
@@ -131,7 +131,7 @@ class AtomicWalkStats {
 // so every worker reads opts/eng/filter/root_ig directly by pointer with ZERO copies!)
 // ============================================================================
 class SharedRunContext {
-    + opts: CliOptions
+    + opts: imut CliOptions
     + eng: SearchEngine
     + filter: FileFilter
     + root_ig: IgnoreNode
@@ -351,7 +351,7 @@ fn alloc_raw_file_batch(
 // Search a buffer already in memory (single-read fast path or whole file)
 // Returns (matched, matched_lines, submatches)
 // ============================================================================
-fn emit_binary_match(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, len: uint, nul_at: uint, opts: CliOptions, eng: SearchEngine) (bool, uint, uint) {
+fn emit_binary_match(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, len: uint, nul_at: uint, opts: imut CliOptions, eng: SearchEngine) (bool, uint, uint) {
     if !opts.quiet {
         if opts.json_mode {
             let before = w.out_buf.length
@@ -462,14 +462,14 @@ fn search_whole_buffer(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr,
     return (lines > 0, lines, subs)
 }
 
-fn write_path_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: CliOptions) $inline {
+fn write_path_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: imut CliOptions) $inline {
     if opts.use_color : out.write_string(ANSI_PATH)
     write_raw_bytes(out, path_ptr, path_len)
     if opts.use_color : out.write_string(ANSI_RESET)
     out.write_byte(opts.null_sep ? 0 : '\n')
 }
 
-fn write_path_parts(out: ByteBuffer, prefix_ptr: ptr, prefix_len: uint, leaf_ptr: ptr, leaf_len: uint, opts: CliOptions) $inline {
+fn write_path_parts(out: ByteBuffer, prefix_ptr: ptr, prefix_len: uint, leaf_ptr: ptr, leaf_len: uint, opts: imut CliOptions) $inline {
     if opts.use_color : out.write_string(ANSI_PATH)
     if prefix_len > 0 : write_raw_bytes(out, prefix_ptr, prefix_len)
     write_raw_bytes(out, leaf_ptr, leaf_len)
@@ -477,7 +477,7 @@ fn write_path_parts(out: ByteBuffer, prefix_ptr: ptr, prefix_len: uint, leaf_ptr
     out.write_byte(opts.null_sep ? 0 : '\n')
 }
 
-fn write_count_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, cnt: uint, opts: CliOptions) $inline {
+fn write_count_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, cnt: uint, opts: imut CliOptions) $inline {
     if opts.show_filename {
         if opts.use_color : out.write_string(ANSI_PATH)
         write_raw_bytes(out, path_ptr, path_len)
@@ -777,13 +777,13 @@ class SingleFileSliceResult {
 }
 
 class SingleFileShared {
-    + opts: CliOptions
+    + opts: imut CliOptions
     + eng: SearchEngine
     + file_path: String
     + results: Array[SingleFileSliceResult] (.{})
 }
 
-+ fn search_explicit_file_linux(path: String, opts: CliOptions, eng: SearchEngine, filter: FileFilter, raw_args: Array[String], out_mutex: ?imut core.Mutex, stats_out: WorkerState, fast_exit_ok: bool (false)) {
++ fn search_explicit_file_linux(path: String, opts: imut CliOptions, eng: SearchEngine, filter: FileFilter, raw_args: Array[String], out_mutex: ?imut core.Mutex, stats_out: WorkerState, fast_exit_ok: bool (false)) {
     let fd = sys_open_file(path.data_cstring.@cast(ptr))
     if fd < 0 {
         stats_out.emit_error(path + ": failed to open file")
@@ -864,7 +864,7 @@ fn run_mapped_slice(
     slice_i: uint,
     num_slices: uint,
     fpath: String,
-    lopts: CliOptions,
+    lopts: imut CliOptions,
     leng: SearchEngine,
     stop_flag: imut AtomicWalkStats
 ) SingleFileSliceResult {
@@ -930,7 +930,7 @@ fn run_mapped_slice(
     }
 }
 
-fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOptions, eng: SearchEngine, raw_args: Array[String], threads: uint, stats_out: WorkerState, fast_exit_ok: bool) bool {
+fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: imut CliOptions, eng: SearchEngine, raw_args: Array[String], threads: uint, stats_out: WorkerState, fast_exit_ok: bool) bool {
     // Check binary NUL in first 64 KiB upfront
     if !opts.text_mode {
         let chk = size < READ_BLOCK ? size : READ_BLOCK
@@ -973,7 +973,6 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
         file_path: path
     }) ! return false
 
-    let opts_addr = opts.@cast(uint)
     let eng_addr = eng.@cast(uint)
     let is_regex_eng = eng.kind == EngineKind.regex
 
@@ -987,11 +986,10 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
     while wi < num_slices {
         let slice_i = wi
         let th = thread.Thread[void].start(fn() {
-            let lopts = opts_addr.@cast(CliOptions)
             let base_eng = eng_addr.@cast(SearchEngine)
             let leng = is_regex_eng ? base_eng.clone_for_worker() : base_eng
 
-            let res = run_mapped_slice(raw_ptr_int.@cast(ptr), s_arr[slice_i], e_arr[slice_i], slice_i, num_slices, path, lopts, leng, stop_flag)
+            let res = run_mapped_slice(raw_ptr_int.@cast(ptr), s_arr[slice_i], e_arr[slice_i], slice_i, num_slices, path, opts, leng, stop_flag)
             lock shared_lock as sh {
                 sh.results.append(res)
             }
@@ -1053,8 +1051,6 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
             write_heading(stats_out.out_buf, path.data, path.bytes, opts)
             stats_out.flush_out(true)
         }
-        let prev_heading = opts.show_heading
-        opts.show_heading = false
         let running_base: uint = 1
         let si: uint = 0
         while si < num_slices {
@@ -1067,7 +1063,6 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
             running_base += ordered_nl[si]
             si++
         }
-        opts.show_heading = prev_heading
         if opts.show_heading && opts.show_filename : stats_out.out_buf.write_byte('\n')
         stats_out.flush_out(true)
         stats_out.files_searched++
@@ -1123,7 +1118,7 @@ fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOption
     return true
 }
 
-fn search_pread_parallel(fd: i32, size: uint, path: String, opts: CliOptions, eng: SearchEngine, threads: uint, stats_out: WorkerState) bool {
+fn search_pread_parallel(fd: i32, size: uint, path: String, opts: imut CliOptions, eng: SearchEngine, threads: uint, stats_out: WorkerState) bool {
     // Check binary NUL in first 64 KiB via pread
     if !opts.text_mode {
         let chk = size < READ_BLOCK ? size : READ_BLOCK
@@ -1181,7 +1176,6 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: CliOptions, en
         file_path: path
     }) ! return false
 
-    let opts_addr = opts.@cast(uint)
     let eng_addr = eng.@cast(uint)
     let is_regex_eng = eng.kind == EngineKind.regex
 
@@ -1222,7 +1216,7 @@ fn search_pread_parallel(fd: i32, size: uint, path: String, opts: CliOptions, en
     while wi < num_slices {
         let slice_i = wi
         let th = thread.Thread[void].start(fn() {
-            let lopts = opts_addr.@cast(CliOptions)
+            let lopts = opts
             let base_eng = eng_addr.@cast(SearchEngine)
             let leng = is_regex_eng ? base_eng.clone_for_worker() : base_eng
 
@@ -1437,7 +1431,7 @@ fn read_small_file_at(dirfd: i32, name_cstr: ptr, tmp_buf: ptr) String {
 // ============================================================================
 // Directory Walk Entry Point (Parallel work-stealing OR Sequential / Sorted)
 // ============================================================================
-+ fn resolve_thread_count(opts: CliOptions) uint {
++ fn resolve_thread_count(opts: imut CliOptions) uint {
     if opts.threads > 0 : return opts.threads
     #if OS == "linux"
     let logical = sys_cpu_count()
@@ -1457,7 +1451,7 @@ fn read_small_file_at(dirfd: i32, name_cstr: ptr, tmp_buf: ptr) String {
 
 + fn walk_and_search_dir(
     root_path: String,
-    opts: CliOptions,
+    opts: imut CliOptions,
     eng: SearchEngine,
     filter: FileFilter,
     raw_args: Array[String],
@@ -2347,7 +2341,7 @@ fn walk_linux_parallel(
     display_prefix: String,
     root_in_repo: bool,
     root_ig: IgnoreNode,
-    opts: CliOptions,
+    opts: imut CliOptions,
     eng: SearchEngine,
     filter: FileFilter,
     threads: uint,
@@ -2394,7 +2388,6 @@ fn walk_linux_parallel(
         root_ig: dir_ig
     }) ! { sys_close(dirfd); return }
 
-    let opts_addr = opts.@cast(uint)
     let eng_addr = eng.@cast(uint)
     let filter_addr = filter.@cast(uint)
     let dir_ig_addr = dir_ig.@cast(uint)
@@ -2566,12 +2559,11 @@ fn walk_linux_parallel(
     while wi < spawn_threads {
         let my_wid = wi
         let th = thread.Thread[void].start(fn() {
-            let lopts = opts_addr.@cast(CliOptions)
             let base_eng = eng_addr.@cast(SearchEngine)
             let leng = is_regex_eng ? base_eng.clone_for_worker() : base_eng
             let lfilt = filter_addr.@cast(FileFilter)
 
-            let w = WorkerState.new(lopts, leng, lfilt, out_mutex)
+            let w = WorkerState.new(opts, leng, lfilt, out_mutex)
             run_walk_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wakers)
 
             w.flush_out(true)
@@ -2736,7 +2728,7 @@ fn walk_portable_sequential(root_path: String, display_prefix: String, root_ig: 
     w.flush_out(true)
 }
 
-fn walk_sorted_dir(root_path: String, display_prefix: String, root_ig: IgnoreNode, root_in_repo: bool, opts: CliOptions, w: WorkerState) {
+fn walk_sorted_dir(root_path: String, display_prefix: String, root_ig: IgnoreNode, root_in_repo: bool, opts: imut CliOptions, w: WorkerState) {
     let found_paths = Array[String]{}
     let found_disps = Array[String]{}
     collect_sorted_files(root_path, display_prefix, "", 1, root_in_repo, root_ig, opts, w, found_paths, found_disps)
@@ -2773,7 +2765,7 @@ fn collect_sorted_files(
     depth: uint,
     in_repo: bool,
     cur_ig: IgnoreNode,
-    opts: CliOptions,
+    opts: imut CliOptions,
     w: WorkerState,
     out_paths: Array[String],
     out_disps: Array[String]

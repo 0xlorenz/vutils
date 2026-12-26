@@ -507,7 +507,7 @@ fn last_slash_idx(s: String) uint {
     out.write(view)
 }
 
-+ fn matches_exclude(globs: Array[String], parent_rel_p: ptr, parent_rel_len: uint, leaf_p: ptr, leaf_len: uint, rel_buf: ByteBuffer) bool {
++ fn matches_exclude(globs: imut Array[String], parent_rel_p: ptr, parent_rel_len: uint, leaf_p: ptr, leaf_len: uint, rel_buf: ByteBuffer) bool {
     if globs.length == 0 : return false
     let built_rel = false
     each globs as g {
@@ -529,7 +529,7 @@ fn last_slash_idx(s: String) uint {
     return false
 }
 
-+ fn build_root_ignore(root_path: String, opts: CliOptions) (IgnoreNode, bool) {
++ fn build_root_ignore(root_path: String, opts: imut CliOptions) (IgnoreNode, bool) {
     let root_ig = IgnoreNode.root()
     if opts.no_ignore : return (root_ig, false)
 

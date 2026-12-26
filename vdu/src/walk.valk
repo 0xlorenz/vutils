@@ -58,7 +58,7 @@ value ANSI_RED ("\x1b[31m")
     return pi == plen
 }
 
-fn matches_exclude(globs: Array[String], path_p: ptr, path_len: uint, leaf_p: ptr, leaf_len: uint) bool {
+fn matches_exclude(globs: imut Array[String], path_p: ptr, path_len: uint, leaf_p: ptr, leaf_len: uint) bool {
     each globs as g {
         if g.contains("/") {
             if glob_match_bytes(g.data, g.bytes, path_p, path_len) : return true
@@ -401,12 +401,8 @@ class InodeSets {
     }
 }
 
-class SharedDuCtx {
-    + opts: CliOptions
-}
-
 class DuWorker {
-    + opts: CliOptions
+    + opts: imut CliOptions
     + dent_buf: ptr
     + buckets: ptr
     + buckets_cap: uint
@@ -414,7 +410,7 @@ class DuWorker {
     + path_scratch_cap: uint
     + had_error: bool (false)
 
-    + static fn new(opts: CliOptions, init_buckets: uint) DuWorker {
+    + static fn new(opts: imut CliOptions, init_buckets: uint) DuWorker {
         let bcap = init_buckets < 16 ? 16 : init_buckets
         return DuWorker {
             opts: opts
@@ -506,7 +502,7 @@ fn stat_bytes(st: DuStat, apparent: bool) uint $inline {
 
 #if OS == "linux"
 
-fn should_count_inode(st: DuStat, opts: CliOptions, inode_lock: Lock[InodeSets]) bool $inline {
+fn should_count_inode(st: DuStat, opts: imut CliOptions, inode_lock: Lock[InodeSets]) bool $inline {
     if opts.count_links || st.nlink <= 1 : return true
     let first = false
     lock inode_lock as sets {
@@ -803,7 +799,7 @@ fn process_dir_job_linux(
 fn du_worker_loop(
     wid: uint,
     num_workers: uint,
-    shared_addr: uint,
+    opts: imut CliOptions,
     init_buckets: uint,
     deques: imut Array[imut WorkDeque],
     overflow_lock: Lock[Array[uint]],
@@ -811,8 +807,7 @@ fn du_worker_loop(
     tree_lock: Lock[DuTree],
     inode_lock: Lock[InodeSets]
 ) {
-    let shared = shared_addr.@cast(SharedDuCtx)
-    let w = DuWorker.new(shared.opts, init_buckets)
+    let w = DuWorker.new(opts, init_buckets)
     let my_deque = deques[wid]
     let parallel = num_workers > 1
     let steal_cursor: uint = (wid + 1) % num_workers
@@ -876,7 +871,7 @@ fn du_worker_loop(
     atomic(stats.finished_workers + 1)
 }
 
-fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry]) {
+fn scan_root_linux(root_path: String, opts: imut CliOptions) (bool, Array[NodeEntry]) {
     let clean = root_path
     while clean.bytes > 1 && clean.get(clean.bytes - 1) == '/' {
         clean = clean.range(0, clean.bytes - 1)
@@ -1124,8 +1119,6 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
             return (false, Array[NodeEntry]{})
         }
         let stats: imut AtomicDuStats = AtomicDuStats {}
-        let shared = SharedDuCtx { opts: opts }
-        let shared_addr = shared.@cast(uint)
 
         atomic_store(stats.active_jobs, root_jobs.length.to(int))
         let rr: uint = 0
@@ -1138,7 +1131,7 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
         }
 
         if nthreads == 1 {
-            du_worker_loop(0, 1, shared_addr, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
+            du_worker_loop(0, 1, opts, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
         } else {
             let workers = Array[thread.Thread[void]]{}
             let spawned: int = 1
@@ -1146,7 +1139,7 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
             while wi < nthreads {
                 let my_id = wi
                 let t = thread.start(fn() {
-                    du_worker_loop(my_id, nthreads, shared_addr, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
+                    du_worker_loop(my_id, nthreads, opts, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
                 }) ! {
                     wi++
                     continue
@@ -1155,7 +1148,7 @@ fn scan_root_linux(root_path: String, opts: CliOptions) (bool, Array[NodeEntry])
                 spawned++
                 wi++
             }
-            du_worker_loop(0, nthreads, shared_addr, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
+            du_worker_loop(0, nthreads, opts, init_b, deques, overflow_lock, stats, tree_lock, inode_lock)
 
             while atomic_load(stats.finished_workers) < spawned {
                 sys_sched_yield()
@@ -1191,7 +1184,7 @@ fn walk_dir_portable(
     dir_path: String,
     depth: uint,
     bid: u32,
-    opts: CliOptions
+    opts: imut CliOptions
 ) {
     let iter = fs.read_dir(dir_path) ! return
     let max_d = opts.max_depth
@@ -1220,7 +1213,7 @@ fn walk_dir_portable(
     iter.close() _
 }
 
-fn scan_root_portable(root_path: String, opts: CliOptions) (bool, Array[NodeEntry]) {
+fn scan_root_portable(root_path: String, opts: imut CliOptions) (bool, Array[NodeEntry]) {
     if !fs.exists(root_path) {
         let msg = "vdu: cannot access '" + root_path + "'\n"
         sys_write_all(2, msg.data, msg.bytes)
@@ -1251,7 +1244,7 @@ fn scan_root_portable(root_path: String, opts: CliOptions) (bool, Array[NodeEntr
 // ============================================================================
 // Sorting & Output Rendering (table, tree, plain, json, csv)
 // ============================================================================
-fn node_before(a: NodeEntry, b: NodeEntry, opts: CliOptions) bool {
+fn node_before(a: NodeEntry, b: NodeEntry, opts: imut CliOptions) bool {
     let less = false
     if opts.sort_by == SortBy.size {
         less = a.bytes != b.bytes ? (a.bytes > b.bytes) : (a.path < b.path)
@@ -1265,7 +1258,7 @@ fn node_before(a: NodeEntry, b: NodeEntry, opts: CliOptions) bool {
     return opts.reverse ? !less : less
 }
 
-fn sort_nodes(arr: Array[NodeEntry], opts: CliOptions) {
+fn sort_nodes(arr: Array[NodeEntry], opts: imut CliOptions) {
     if arr.length <= 1 : return
     let gap = arr.length / 2
     while gap > 0 {
@@ -1343,7 +1336,7 @@ fn render_tree_recursive(
     parent_id: uint,
     root_total: uint,
     prefix: String,
-    opts: CliOptions,
+    opts: imut CliOptions,
     emitted: *uint
 ) {
     let kids = Array[NodeEntry]{}
@@ -1401,7 +1394,7 @@ fn render_tree_recursive(
     }
 }
 
-fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: CliOptions) {
+fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: imut CliOptions) {
     if nodes.length == 0 : return
     let root = nodes[0]
 
@@ -1572,7 +1565,7 @@ fn render_root(out: ByteBuffer, nodes: Array[NodeEntry], opts: CliOptions) {
     out.write_byte('\n')
 }
 
-+ fn run_vdu(opts: CliOptions) i32 {
++ fn run_vdu(opts: imut CliOptions) i32 {
     let had_err = false
     let out = ByteBuffer.new(4096)
     let grand_bytes: uint = 0

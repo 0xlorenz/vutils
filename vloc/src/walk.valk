@@ -217,15 +217,9 @@ fn deque_steal(d: imut WorkDeque) uint $inline {
     return 0
 }
 
-class SharedLocCtx {
-    + opts: CliOptions
-    + langs: Array[LangInfo]
-    + root_ig: IgnoreNode
-}
-
 class LocWorker {
-    + opts: CliOptions
-    + langs: Array[LangInfo]
+    + opts: imut CliOptions
+    + langs: imut Array[LangInfo]
     + dent_buf: ptr
     + read_buf: ptr
     + read_cap: uint
@@ -236,7 +230,7 @@ class LocWorker {
     + raw_files_cap: uint (0)
     + had_error: bool (false)
 
-    + static fn new(opts: CliOptions, langs: Array[LangInfo]) LocWorker {
+    + static fn new(opts: imut CliOptions, langs: imut Array[LangInfo]) LocWorker {
         let tsz = MAX_LANGS * size_of(LangTotals)
         let tp = mem.calloc(tsz)
         return LocWorker {
@@ -428,7 +422,7 @@ fn read_and_count_at(w: LocWorker, dirfd: i32, leaf_p: ptr, leaf_len: uint, lang
     w.record_counts(lang_id, fc, disp_p, disp_len, leaf_p, leaf_len)
 }
 
-fn load_dir_ignore_linux(dirfd: i32, parent_ig: IgnoreNode, base_rel_len: uint, in_repo: bool, opts: CliOptions, read_buf: ptr) IgnoreNode {
+fn load_dir_ignore_linux(dirfd: i32, parent_ig: IgnoreNode, base_rel_len: uint, in_repo: bool, opts: imut CliOptions, read_buf: ptr) IgnoreNode {
     if opts.no_ignore : return parent_ig
     let node: ?IgnoreNode = null
 
@@ -736,16 +730,15 @@ fn process_dir_job_linux(
 fn loc_worker_loop(
     wid: uint,
     num_workers: uint,
-    shared_addr: uint,
+    opts: imut CliOptions,
+    langs: imut Array[LangInfo],
     deques: imut Array[imut WorkDeque],
     overflow_lock: Lock[Array[uint]],
     stats: imut AtomicLocStats,
     ig_keep_lock: Lock[Array[IgnoreNode]],
-    merge_mutex: imut core.Mutex,
-    results_addr: uint
+    results_lock: Lock[LocResults]
 ) {
-    let shared = shared_addr.@cast(SharedLocCtx)
-    let w = LocWorker.new(shared.opts, shared.langs)
+    let w = LocWorker.new(opts, langs)
     let my_deque = deques[wid]
     let parallel = num_workers > 1
     let is_idle = false
@@ -812,32 +805,33 @@ fn loc_worker_loop(
     if is_idle : atomic(stats.idle_workers - 1)
 
     let rf_p, rf_len = w.detach_raw_files()
-    merge_mutex.lock()
-    let res = results_addr.@cast(LocResults)
-    res.merge_totals(w.totals)
-    if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
-    if w.had_error : res.had_error = true
-    merge_mutex.unlock()
+    lock results_lock as res {
+        res.merge_totals(w.totals)
+        if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
+        if w.had_error : res.had_error = true
+    }
 
     w.free_buffers()
     atomic(stats.finished_workers + 1)
 }
 
-fn walk_root_linux(root_path: String, opts: CliOptions, langs: Array[LangInfo], out_results: LocResults) {
+fn walk_root_linux(root_path: String, opts: imut CliOptions, langs: imut Array[LangInfo], results_lock: Lock[LocResults]) {
     let ok, kind, _ = sys_stat_path_kind(root_path.data, true)
     if !ok {
         let msg = "vloc: cannot access '" + root_path + "'\n"
         sys_write_all(2, msg.data, msg.bytes)
-        out_results.had_error = true
+        lock results_lock as res : res.had_error = true
         return
     }
     if kind == KIND_REG {
         let w = LocWorker.new(opts, langs)
         count_single_file_path(w, root_path)
-        out_results.merge_totals(w.totals)
         let rf_p, rf_len = w.detach_raw_files()
-        if rf_len > 0 : out_results.add_raw_file_chunk(rf_p, rf_len)
-        if w.had_error : out_results.had_error = true
+        lock results_lock as res {
+            res.merge_totals(w.totals)
+            if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
+            if w.had_error : res.had_error = true
+        }
         w.free_buffers()
         return
     }
@@ -1025,10 +1019,12 @@ fn walk_root_linux(root_path: String, opts: CliOptions, langs: Array[LangInfo], 
     sys_close(dirfd)
     if heap_dents : mem.free(dents)
 
-    out_results.merge_totals(main_w.totals)
     let rf_p, rf_len = main_w.detach_raw_files()
-    if rf_len > 0 : out_results.add_raw_file_chunk(rf_p, rf_len)
-    if main_w.had_error : out_results.had_error = true
+    lock results_lock as res {
+        res.merge_totals(main_w.totals)
+        if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
+        if main_w.had_error : res.had_error = true
+    }
     main_w.free_buffers()
 
     if root_jobs.length == 0 : return
@@ -1055,11 +1051,7 @@ fn walk_root_linux(root_path: String, opts: CliOptions, langs: Array[LangInfo], 
 
     let overflow_lock = Lock[Array[uint]].new(.{}) ! return
     let ig_keep_lock = Lock[Array[IgnoreNode]].new(root_ig_keep) ! return
-    let merge_mutex: imut core.Mutex = core.Mutex.new() ! return
     let stats: imut AtomicLocStats = AtomicLocStats {}
-    let shared = SharedLocCtx { opts: opts, langs: langs, root_ig: root_ig }
-    let shared_addr = shared.@cast(uint)
-    let results_addr = out_results.@cast(uint)
 
     atomic_store(stats.active_jobs, root_jobs.length.to(int))
     let rr: uint = 0
@@ -1072,7 +1064,7 @@ fn walk_root_linux(root_path: String, opts: CliOptions, langs: Array[LangInfo], 
     }
 
     if nthreads == 1 {
-        loc_worker_loop(0, 1, shared_addr, deques, overflow_lock, stats, ig_keep_lock, merge_mutex, results_addr)
+        loc_worker_loop(0, 1, opts, langs, deques, overflow_lock, stats, ig_keep_lock, results_lock)
     } else {
         let workers = Array[thread.Thread[void]]{}
         let spawned: int = 1
@@ -1080,7 +1072,7 @@ fn walk_root_linux(root_path: String, opts: CliOptions, langs: Array[LangInfo], 
         while wi < nthreads {
             let my_id = wi
             let t = thread.start(fn() {
-                loc_worker_loop(my_id, nthreads, shared_addr, deques, overflow_lock, stats, ig_keep_lock, merge_mutex, results_addr)
+                loc_worker_loop(my_id, nthreads, opts, langs, deques, overflow_lock, stats, ig_keep_lock, results_lock)
             }) ! {
                 wi++
                 continue
@@ -1089,7 +1081,7 @@ fn walk_root_linux(root_path: String, opts: CliOptions, langs: Array[LangInfo], 
             spawned++
             wi++
         }
-        loc_worker_loop(0, nthreads, shared_addr, deques, overflow_lock, stats, ig_keep_lock, merge_mutex, results_addr)
+        loc_worker_loop(0, nthreads, opts, langs, deques, overflow_lock, stats, ig_keep_lock, results_lock)
 
         while atomic_load(stats.finished_workers) < spawned {
             sys_sched_yield()
@@ -1180,11 +1172,11 @@ fn walk_dir_portable(
     }
 }
 
-fn walk_root_portable(root_path: String, opts: CliOptions, langs: Array[LangInfo], out_results: LocResults) {
+fn walk_root_portable(root_path: String, opts: imut CliOptions, langs: imut Array[LangInfo], results_lock: Lock[LocResults]) {
     if !fs.exists(root_path) {
         let msg = "vloc: cannot access '" + root_path + "'\n"
         sys_write_all(2, msg.data, msg.bytes)
-        out_results.had_error = true
+        lock results_lock as res : res.had_error = true
         return
     }
     let w = LocWorker.new(opts, langs)
@@ -1195,10 +1187,12 @@ fn walk_root_portable(root_path: String, opts: CliOptions, langs: Array[LangInfo
         let disp = make_display_prefix(root_path)
         walk_dir_portable(w, root_path, disp, "", 0, root_ig, in_repo)
     }
-    out_results.merge_totals(w.totals)
     let rf_p, rf_len = w.detach_raw_files()
-    if rf_len > 0 : out_results.add_raw_file_chunk(rf_p, rf_len)
-    if w.had_error : out_results.had_error = true
+    lock results_lock as res {
+        res.merge_totals(w.totals)
+        if rf_len > 0 : res.add_raw_file_chunk(rf_p, rf_len)
+        if w.had_error : res.had_error = true
+    }
     w.free_buffers()
 }
 
@@ -1308,7 +1302,7 @@ fn write_json_escaped(out: ByteBuffer, s: String) {
     out.write_byte('"')
 }
 
-fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], opts: CliOptions) {
+fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], opts: imut CliOptions) {
     let out = ByteBuffer.new(4096)
 
     if opts.output_format == OutputFormat.csv {
@@ -1514,15 +1508,15 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
     sys_write_all(1, out.data, out.length)
 }
 
-+ fn run_vloc(opts: CliOptions) i32 {
-    let langs = lang_table()
-    let results = LocResults.new()
++ fn run_vloc(opts: imut CliOptions) i32 {
+    let langs: imut Array[LangInfo] = lang_table()
+    let results_lock = Lock[LocResults].new(LocResults.new()) ! return 1
 
     each opts.paths as p {
         #if OS == "linux"
-        walk_root_linux(p, opts, langs, results)
+        walk_root_linux(p, opts, langs, results_lock)
         #else
-        walk_root_portable(p, opts, langs, results)
+        walk_root_portable(p, opts, langs, results_lock)
         #end
     }
 
@@ -1533,30 +1527,40 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
     let tot_comments: uint = 0
     let tot_code: uint = 0
     let tot_bytes: uint = 0
+    let files_out = Array[FileRecord]{}
+    let rc: i32 = 0
 
-    let i: uint = 0
-    while i < langs.length {
-        let s = results.totals.@offset(i * size_of(LangTotals)).@cast(*LangTotals)
-        if s.files > 0 {
-            let lines = s.blanks + s.comments + s.code
-            rows.append(LangRow {
-                id: i
-                name: langs[i].name
-                files: s.files
-                lines: lines
-                blanks: s.blanks
-                comments: s.comments
-                code: s.code
-                bytes: s.bytes
-            })
-            tot_files += s.files
-            tot_lines += lines
-            tot_blanks += s.blanks
-            tot_comments += s.comments
-            tot_code += s.code
-            tot_bytes += s.bytes
+    lock results_lock as results {
+        let i: uint = 0
+        while i < langs.length {
+            let s = results.totals.@offset(i * size_of(LangTotals)).@cast(*LangTotals)
+            if s.files > 0 {
+                let lines = s.blanks + s.comments + s.code
+                rows.append(LangRow {
+                    id: i
+                    name: langs[i].name
+                    files: s.files
+                    lines: lines
+                    blanks: s.blanks
+                    comments: s.comments
+                    code: s.code
+                    bytes: s.bytes
+                })
+                tot_files += s.files
+                tot_lines += lines
+                tot_blanks += s.blanks
+                tot_comments += s.comments
+                tot_code += s.code
+                tot_bytes += s.bytes
+            }
+            i++
         }
-        i++
+        if opts.show_files {
+            results.materialize_files()
+            each results.files as f : files_out.append(clone f)
+        }
+        rc = results.had_error ? 1 : 0
+        results.free_totals()
     }
 
     sort_rows(rows, opts.sort_by)
@@ -1571,9 +1575,6 @@ fn render_results(rows: Array[LangRow], tot: LangRow, files: Array[FileRecord], 
         bytes: tot_bytes
     }
 
-    if opts.show_files : results.materialize_files()
-    render_results(rows, tot, results.files, opts)
-    let rc: i32 = results.had_error ? 1 : 0
-    results.free_totals()
+    render_results(rows, tot, files_out, opts)
     return rc
 }

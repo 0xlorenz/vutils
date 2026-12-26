@@ -3,7 +3,7 @@
 use valk.mem
 use valk.thread
 
-fn bind_cli_vars(ctx: EvalCtx, opts: CliOptions) bool {
+fn bind_cli_vars(ctx: EvalCtx, opts: imut CliOptions) bool {
     let doc = ctx.doc
     each opts.arg_vars as av {
         if av.is_json {
@@ -27,7 +27,7 @@ fn bind_cli_vars(ctx: EvalCtx, opts: CliOptions) bool {
     return true
 }
 
-fn emit_output_val(doc: JsonDoc, id: u32, out: ByteBuffer, opts: CliOptions) $inline {
+fn emit_output_val(doc: JsonDoc, id: u32, out: ByteBuffer, opts: imut CliOptions) $inline {
     let n = doc.node_ptr(id)
     if opts.raw_output && (n.tag == J_STR_RAW || n.tag == J_STR_OWNED) {
         let sp, sl = doc.str_slice(id)
@@ -44,7 +44,7 @@ struct RunStats {
     + ok: bool (true)
 }
 
-fn eval_and_emit_one(doc: JsonDoc, expr: Expr, root_id: u32, opts: CliOptions, out: ByteBuffer, st: *RunStats) bool {
+fn eval_and_emit_one(doc: JsonDoc, expr: Expr, root_id: u32, opts: imut CliOptions, out: ByteBuffer, st: *RunStats) bool {
     let ctx = EvalCtx { doc: doc }
     if !bind_cli_vars(ctx, opts) { st.ok = false; return false }
     let results = Array[u32]{}
@@ -108,7 +108,7 @@ class NdjsonShared {
     + src: ptr
     + expr: Expr
     + plan: StreamPlan
-    + opts: CliOptions
+    + opts: imut CliOptions
     + starts: ptr
     + ends: ptr
     + results: ptr
@@ -179,7 +179,7 @@ fn uint_s(v: uint) String {
     return String.copy_from_ptr((@ref(buf)).@cast(ptr).@offset(idx), 24 - idx)
 }
 
-fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, opts: CliOptions, st: *RunStats) {
+fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, opts: imut CliOptions, st: *RunStats) {
     let nthreads = opts.threads
     if nthreads == 0 {
         nthreads = sys_cpu_count()
@@ -252,7 +252,7 @@ fn process_ndjson_parallel(data: ptr, len: uint, expr: Expr, plan: StreamPlan, o
     mem.free(results)
 }
 
-fn process_buffer(data: ptr, len: uint, expr: Expr, opts: CliOptions, st: *RunStats) {
+fn process_buffer(data: ptr, len: uint, expr: Expr, opts: imut CliOptions, st: *RunStats) {
     if opts.raw_input {
         let doc = JsonDoc.new(256)
         doc.reset(data, len)
@@ -390,7 +390,7 @@ fn process_buffer(data: ptr, len: uint, expr: Expr, opts: CliOptions, st: *RunSt
 fn main(args: Array[String]) i32 {
     sys_ignore_sigpipe_default()
 
-    let opts = parse_cli(args)
+    let opts: imut CliOptions = parse_cli(args)
     if opts.show_help { print_usage(); return 0 }
     if opts.show_version { print_version(); return 0 }
     if opts.parse_error.bytes > 0 {

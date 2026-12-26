@@ -78,7 +78,7 @@ test "vjq: CLI option parsing" {
 test "vjq: direct-byte streaming projection (duplicate keys, escapes, fallback)" {
     let f, ferr = parse_filter(".[] | select(.status >= 500) | .id")
     assert(ferr.bytes == 0)
-    let opts = CliOptions { raw_output: true, compact: true }
+    let opts: imut CliOptions = CliOptions { raw_output: true, compact: true }
     let plan = compile_stream_plan(f, opts)
     assert(plan.kind == PlanKind.direct_project)
     assert(plan.is_array_iter)

@@ -332,7 +332,7 @@ class FindMatcher {
     + excludes: Array[ExcludeRule] (.{})
     + has_exclude_slash: bool (false)
 
-    + static fn build(opts: CliOptions) (FindMatcher, ?String) {
+    + static fn build(opts: imut CliOptions) (FindMatcher, ?String) {
         let p, err = SingleMatcher.build(opts.has_pattern ? opts.pattern : "", opts.pattern_mode, opts.case_mode)
         if isset(err) : return (FindMatcher { primary: p }, err)
 
