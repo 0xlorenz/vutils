@@ -1,0 +1,1186 @@
+@unsafe
+
+use valk.core
+use valk.fs
+use valk.mem
+use valk.sync
+use valk.thread
+
+value DENT_BUF_SIZE (32768)
+value OUT_FLUSH_CAP (32768)
+value DEQUE_CAP (1024)
+value DEQUE_MASK (1023)
+value MAX_WALK_DEPTH (4096)
+
+// ANSI colors matching fd/LS_COLORS defaults
+value ANSI_RESET ("\x1b[0m")
+value ANSI_DIR ("\x1b[1;34m")
+value ANSI_LINK ("\x1b[1;36m")
+value ANSI_EXEC ("\x1b[1;32m")
+
+class AtomicFindStats {
+    + active_jobs: int (0)
+    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
+    + idle_workers: int (0)
+    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
+    + overflow_count: int (0)
+    _r0: int (0); _r1: int (0); _r2: int (0); _r3: int (0); _r4: int (0); _r5: int (0); _r6: int (0)
+    + finished_workers: int (0)
+    _s0: int (0); _s1: int (0); _s2: int (0); _s3: int (0); _s4: int (0); _s5: int (0); _s6: int (0)
+    + total_found: uint (0)
+    _t0: int (0); _t1: int (0); _t2: int (0); _t3: int (0); _t4: int (0); _t5: int (0); _t6: int (0)
+    + stop_flag: bool (false)
+    + done: bool (false)
+    + found_any: bool (false)
+    + had_error: bool (false)
+}
+
+class SharedFindCtx {
+    + opts: CliOptions
+    + matcher: FindMatcher
+    + root_ig: IgnoreNode
+}
+
+class WorkDeque {
+    + top: int (0)
+    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
+    + bottom: int (0)
+    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
+    + ring_addr: uint (0)
+}
+
+fn deque_push(d: atomic WorkDeque, item: uint) bool $inline {
+    let b = atomic_load(d.bottom)
+    let t = atomic_load(d.top)
+    if b - t >= DEQUE_CAP : return false
+    let ring = atomic_load(d.ring_addr).@cast(ptr)
+    @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
+    atomic_store(d.bottom, b + 1)
+    return true
+}
+
+fn deque_pop(d: atomic WorkDeque) uint $inline {
+    let b = atomic_load(d.bottom) - 1
+    atomic_store(d.bottom, b)
+    let t = atomic_load(d.top)
+    if t <= b {
+        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
+        if t == b {
+            if !atomic_cas(d.top, t, t + 1) : item = 0
+            atomic_store(d.bottom, t + 1)
+        }
+        return item
+    }
+    atomic_store(d.bottom, t)
+    return 0
+}
+
+fn deque_steal(d: atomic WorkDeque) uint $inline {
+    let t = atomic_load(d.top)
+    let b = atomic_load(d.bottom)
+    if t < b {
+        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
+        if atomic_cas(d.top, t, t + 1) : return item
+    }
+    return 0
+}
+
+// Raw packed directory job: header + path\0 + disp + rel
+struct RawDirJob {
+    in_repo: u8
+    _p0: u8
+    _p1: u16
+    path_len: u32
+    disp_len: u32
+    rel_len: u32
+    depth: uint
+    ig_addr: uint
+    root_dev: uint
+}
+
+fn alloc_dir_job_child(
+    parent_path_p: ptr,
+    parent_path_len: uint,
+    parent_disp_p: ptr,
+    parent_disp_len: uint,
+    parent_rel_p: ptr,
+    parent_rel_len: uint,
+    leaf_p: ptr,
+    leaf_len: uint,
+    depth: uint,
+    in_repo: bool,
+    ig_addr: uint,
+    root_dev: uint
+) uint {
+    let is_slash_root = parent_path_len == 1 && @ptrv(parent_path_p, u8, 0) == '/'
+    let path_len = is_slash_root ? (1 + leaf_len) : (parent_path_len + 1 + leaf_len)
+    let disp_len = parent_disp_len + leaf_len + 1
+    let rel_len = parent_rel_len > 0 ? (parent_rel_len + 1 + leaf_len) : leaf_len
+
+    let hdr = size_of(RawDirJob)
+    let p = mem.alloc(hdr + path_len + 1 + disp_len + rel_len)
+    let j = p.@cast(*RawDirJob)
+    j.in_repo = in_repo ? 1 : 0
+    j._p0 = 0
+    j._p1 = 0
+    j.path_len = path_len.to(u32)
+    j.disp_len = disp_len.to(u32)
+    j.rel_len = rel_len.to(u32)
+    j.depth = depth
+    j.ig_addr = ig_addr
+    j.root_dev = root_dev
+
+    let dst = p.@offset(hdr)
+    if is_slash_root {
+        @ptrv(dst, u8, 0) = '/'
+        mem.copy_bytes(leaf_p, dst.@offset(1), leaf_len)
+    } else {
+        mem.copy_bytes(parent_path_p, dst, parent_path_len)
+        @ptrv(dst, u8, parent_path_len) = '/'
+        mem.copy_bytes(leaf_p, dst.@offset(parent_path_len + 1), leaf_len)
+    }
+    @ptrv(dst, u8, path_len) = 0
+
+    let dd = dst.@offset(path_len + 1)
+    if parent_disp_len > 0 : mem.copy_bytes(parent_disp_p, dd, parent_disp_len)
+    mem.copy_bytes(leaf_p, dd.@offset(parent_disp_len), leaf_len)
+    @ptrv(dd, u8, parent_disp_len + leaf_len) = '/'
+
+    let rd = dd.@offset(disp_len)
+    if parent_rel_len > 0 {
+        mem.copy_bytes(parent_rel_p, rd, parent_rel_len)
+        @ptrv(rd, u8, parent_rel_len) = '/'
+        mem.copy_bytes(leaf_p, rd.@offset(parent_rel_len + 1), leaf_len)
+    } else {
+        mem.copy_bytes(leaf_p, rd, leaf_len)
+    }
+    return p.@cast(uint)
+}
+
+class FindWorker {
+    + opts: CliOptions
+    + matcher: FindMatcher
+    + dent_buf: ptr
+    + scratch: ptr
+    + out_buf: ByteBuffer
+    + rel_buf: ByteBuffer
+    + disp_buf: ByteBuffer
+    + fmt_buf: ByteBuffer
+    + out_mutex: ?atomic core.Mutex (null)
+    + batch_paths: Array[String] (.{})
+    + found_any: bool (false)
+    + had_error: bool (false)
+
+    + static fn new(opts: CliOptions, matcher: FindMatcher, out_mutex: ?atomic core.Mutex) FindWorker {
+        return FindWorker {
+            opts: opts
+            matcher: matcher
+            dent_buf: mem.alloc(DENT_BUF_SIZE)
+            scratch: mem.alloc(8192)
+            out_buf: ByteBuffer.new(opts.quiet ? 0 : 4096)
+            rel_buf: ByteBuffer.new(256)
+            disp_buf: ByteBuffer.new(256)
+            fmt_buf: ByteBuffer.new(256)
+            out_mutex: out_mutex
+        }
+    }
+
+    + fn free_buffers() {
+        mem.free(this.dent_buf)
+        mem.free(this.scratch)
+    }
+
+    + fn flush_out(force: bool) {
+        let len = this.out_buf.length
+        if len == 0 : return
+        if !force && len < OUT_FLUSH_CAP : return
+        let m = this.out_mutex
+        if isset(m) {
+            m.lock()
+            sys_write_all(1, this.out_buf.data, len)
+            m.unlock()
+        } else {
+            sys_write_all(1, this.out_buf.data, len)
+        }
+        this.out_buf.clear()
+    }
+
+    + fn emit_error(msg: String) {
+        this.had_error = true
+        if !this.opts.show_errors : return
+        let line = "vfind: " + msg + "\n"
+        let m = this.out_mutex
+        if isset(m) {
+            m.lock()
+            sys_write_all(2, line.data, line.bytes)
+            m.unlock()
+        } else {
+            sys_write_all(2, line.data, line.bytes)
+        }
+    }
+}
+
+fn make_display_prefix(root_path: String, opts: CliOptions) String {
+    if opts.absolute_path {
+        let abs = fs.resolve(root_path)
+        while abs.bytes > 1 && abs.get(abs.bytes - 1) == '/' : abs = abs.range(0, abs.bytes - 1)
+        return abs == "/" ? "/" : (abs + "/")
+    }
+    if root_path == "." || root_path == "./" {
+        return opts.effective_strip_prefix ? "" : "./"
+    }
+    let p = root_path
+    while p.bytes > 1 && p.get(p.bytes - 1) == '/' : p = p.range(0, p.bytes - 1)
+    if p == "/" : return "/"
+    return p + "/"
+}
+
+fn emit_matched_entry(
+    w: FindWorker,
+    disp_p: ptr,
+    disp_len: uint,
+    leaf_p: ptr,
+    leaf_len: uint,
+    kind: u8,
+    stats: ?atomic AtomicFindStats
+) bool $inline {
+    let opts = w.opts
+    w.found_any = true
+
+    if opts.quiet {
+        if isset(stats) {
+            atomic_store(stats.found_any, true)
+            atomic_store(stats.stop_flag, true)
+        }
+        return false
+    }
+
+    if opts.max_results > 0 && isset(stats) {
+        let prev = atomic(stats.total_found + 1)
+        if prev >= opts.max_results {
+            atomic_store(stats.stop_flag, true)
+            return false
+        }
+        if prev + 1 >= opts.max_results {
+            atomic_store(stats.stop_flag, true)
+        }
+    }
+
+    if opts.exec_mode == 1 {
+        w.disp_buf.clear()
+        if disp_len > 0 : write_raw_bytes(w.disp_buf, disp_p, disp_len)
+        write_raw_bytes(w.disp_buf, leaf_p, leaf_len)
+        run_exec_single(opts.exec_cmd, w.disp_buf.to_string(), w.fmt_buf)
+        return true
+    }
+
+    if opts.exec_mode == 2 {
+        w.disp_buf.clear()
+        if disp_len > 0 : write_raw_bytes(w.disp_buf, disp_p, disp_len)
+        write_raw_bytes(w.disp_buf, leaf_p, leaf_len)
+        w.batch_paths.append(w.disp_buf.to_string())
+        return true
+    }
+
+    let term: u8 = opts.print0 ? 0 : '\n'
+    if opts.has_format {
+        w.disp_buf.clear()
+        if disp_len > 0 : write_raw_bytes(w.disp_buf, disp_p, disp_len)
+        write_raw_bytes(w.disp_buf, leaf_p, leaf_len)
+        w.fmt_buf.clear()
+        expand_template(opts.format_str, w.disp_buf.to_string(), w.fmt_buf)
+        write_raw_bytes(w.out_buf, w.fmt_buf.data, w.fmt_buf.length)
+        w.out_buf.write_byte(term)
+        w.flush_out(false)
+        return true
+    }
+
+    // Ultra-fast direct path emit: ZERO intermediate buffer copy!
+    if opts.path_sep.bytes == 0 {
+        if opts.use_color {
+            if disp_len > 0 : write_raw_bytes(w.out_buf, disp_p, disp_len)
+            if kind == KIND_DIR {
+                w.out_buf.write_string(ANSI_DIR)
+                write_raw_bytes(w.out_buf, leaf_p, leaf_len)
+                w.out_buf.write_string(ANSI_RESET)
+            } else if kind == KIND_LNK {
+                w.out_buf.write_string(ANSI_LINK)
+                write_raw_bytes(w.out_buf, leaf_p, leaf_len)
+                w.out_buf.write_string(ANSI_RESET)
+            } else {
+                write_raw_bytes(w.out_buf, leaf_p, leaf_len)
+            }
+            w.out_buf.write_byte(term)
+        } else {
+            if disp_len > 0 : write_raw_bytes(w.out_buf, disp_p, disp_len)
+            write_raw_bytes(w.out_buf, leaf_p, leaf_len)
+            w.out_buf.write_byte(term)
+        }
+        w.flush_out(false)
+        return true
+    }
+
+    // Custom --path-separator
+    let sep = opts.path_sep
+    let i: uint = 0
+    while i < disp_len {
+        let ch = @ptrv(disp_p, u8, i)
+        if ch == '/' : w.out_buf.write_string(sep)
+        else : w.out_buf.write_byte(ch)
+        i++
+    }
+    write_raw_bytes(w.out_buf, leaf_p, leaf_len)
+    w.out_buf.write_byte(term)
+    w.flush_out(false)
+    return true
+}
+
+fn check_type_and_stat(
+    opts: CliOptions,
+    dirfd: i32,
+    leaf_p: ptr,
+    kind: u8,
+    cached_stat: StatInfo,
+    scratch: ptr
+) bool $inline {
+    let tmask = opts.type_mask
+    let need_stat = opts.needs_stat()
+
+    if !need_stat {
+        if tmask == 0 : return true
+        if kind == KIND_REG : return (tmask & TF_FILE) != 0
+        if kind == KIND_DIR : return (tmask & TF_DIR) != 0
+        if kind == KIND_LNK : return (tmask & TF_SYMLINK) != 0
+        if kind == KIND_SOCK : return (tmask & TF_SOCK) != 0
+        if kind == KIND_FIFO : return (tmask & TF_PIPE) != 0
+        if kind == KIND_CHR : return (tmask & TF_CHAR) != 0
+        if kind == KIND_BLK : return (tmask & TF_BLK) != 0
+        return false
+    }
+
+    #if OS == "linux"
+    let st = cached_stat.ok ? cached_stat : sys_fstatat_full(dirfd, leaf_p, opts.follow_links)
+    if !st.ok : return false
+
+    if tmask != 0 {
+        let tok = false
+        if kind == KIND_REG && (tmask & TF_FILE) != 0 : tok = true
+        if kind == KIND_DIR && (tmask & TF_DIR) != 0 : tok = true
+        if kind == KIND_LNK && (tmask & TF_SYMLINK) != 0 : tok = true
+        if kind == KIND_SOCK && (tmask & TF_SOCK) != 0 : tok = true
+        if kind == KIND_FIFO && (tmask & TF_PIPE) != 0 : tok = true
+        if kind == KIND_CHR && (tmask & TF_CHAR) != 0 : tok = true
+        if kind == KIND_BLK && (tmask & TF_BLK) != 0 : tok = true
+        if kind == KIND_REG && (tmask & TF_EXEC) != 0 && (st.mode & 0c111) != 0 : tok = true
+        if (tmask & TF_EMPTY) != 0 {
+            if kind == KIND_REG && st.size == 0 : tok = true
+            else if kind == KIND_DIR && sys_dir_is_empty(dirfd, leaf_p, scratch) : tok = true
+        }
+        if !tok : return false
+    }
+
+    if opts.size_filters.length > 0 {
+        if kind != KIND_REG : return false
+        each opts.size_filters as sf {
+            if sf.cmp == SizeCmp.gt && st.size < sf.bytes : return false
+            if sf.cmp == SizeCmp.lt && st.size > sf.bytes : return false
+            if sf.cmp == SizeCmp.eq && st.size != sf.bytes : return false
+        }
+    }
+
+    if opts.has_changed_within && st.mtime_sec < opts.changed_within_sec : return false
+    if opts.has_changed_before && st.mtime_sec > opts.changed_before_sec : return false
+    return true
+    #else
+    return true
+    #end
+}
+
+fn check_entry_match(
+    w: FindWorker,
+    dirfd: i32,
+    disp_p: ptr,
+    disp_len: uint,
+    leaf_p: ptr,
+    leaf_len: uint,
+    kind: u8,
+    cached_stat: StatInfo
+) bool $inline {
+    let opts = w.opts
+    let m = w.matcher
+
+    // Fast type check before extension/pattern/stat!
+    let tmask = opts.type_mask
+    if tmask != 0 && !opts.needs_stat() {
+        let tok = false
+        if kind == KIND_REG && (tmask & TF_FILE) != 0 : tok = true
+        else if kind == KIND_DIR && (tmask & TF_DIR) != 0 : tok = true
+        else if kind == KIND_LNK && (tmask & TF_SYMLINK) != 0 : tok = true
+        else if kind == KIND_SOCK && (tmask & TF_SOCK) != 0 : tok = true
+        else if kind == KIND_FIFO && (tmask & TF_PIPE) != 0 : tok = true
+        else if kind == KIND_CHR && (tmask & TF_CHAR) != 0 : tok = true
+        else if kind == KIND_BLK && (tmask & TF_BLK) != 0 : tok = true
+        if !tok : return false
+    }
+
+    // Extension filter (applies to files/symlinks, not dirs, matching fd)
+    if m.ext_dots.length > 0 {
+        if kind == KIND_DIR : return false
+        if !m.ext_matches(leaf_p, leaf_len) : return false
+    }
+
+    // Name / full-path pattern match
+    if m.primary.kind != MatcherKind.all || m.and_matchers.length > 0 {
+        if opts.full_path {
+            w.disp_buf.clear()
+            if disp_len > 0 : write_raw_bytes(w.disp_buf, disp_p, disp_len)
+            write_raw_bytes(w.disp_buf, leaf_p, leaf_len)
+            if !m.name_matches(w.disp_buf.data, w.disp_buf.length) : return false
+        } else {
+            if !m.name_matches(leaf_p, leaf_len) : return false
+        }
+    }
+
+    // Size / mtime / executable / empty checks (stat only if needed!)
+    if opts.needs_stat() {
+        if !check_type_and_stat(opts, dirfd, leaf_p, kind, cached_stat, w.scratch) : return false
+    }
+
+    return true
+}
+
+// ============================================================================
+// Command execution for -x (--exec) and -X (--exec-batch)
+// ============================================================================
+fn run_exec_single(cmd_tpl: Array[String], path: String, buf: ByteBuffer) {
+    if cmd_tpl.length == 0 : return
+    let has_ph = false
+    each cmd_tpl as a {
+        if a.contains("{") : { has_ph = true; break }
+    }
+    let argv = Array[String]{}
+    each cmd_tpl as a {
+        if has_ph {
+            buf.clear()
+            expand_template(a, path, buf)
+            argv.append(buf.to_string())
+        } else {
+            argv.append(a)
+        }
+    }
+    if !has_ph : argv.append(path)
+    run_spawn_wait(argv)
+}
+
++ fn run_exec_batch(cmd_tpl: Array[String], paths: Array[String], batch_size: uint) {
+    if cmd_tpl.length == 0 || paths.length == 0 : return
+    let bsz = batch_size > 0 ? batch_size : 4096.to(uint)
+    let has_ph = false
+    each cmd_tpl as a {
+        if a.contains("{") : { has_ph = true; break }
+    }
+    let buf = ByteBuffer.new(256)
+    let off: uint = 0
+    while off < paths.length {
+        let end = off + bsz
+        if end > paths.length : end = paths.length
+        let argv = Array[String]{}
+        if !has_ph {
+            each cmd_tpl as a : argv.append(a)
+            let k = off
+            while k < end { argv.append(paths[k]); k++ }
+        } else {
+            each cmd_tpl as a {
+                if a.contains("{") {
+                    let k = off
+                    while k < end {
+                        buf.clear()
+                        expand_template(a, paths[k], buf)
+                        argv.append(buf.to_string())
+                        k++
+                    }
+                } else {
+                    argv.append(a)
+                }
+            }
+        }
+        run_spawn_wait(argv)
+        off = end
+    }
+}
+
+fn run_spawn_wait(argv: Array[String]) {
+    if argv.length == 0 : return
+    let prog = argv[0]
+    let args = Array[String]{}
+    let i: uint = 1
+    while i < argv.length { args.append(argv[i]); i++ }
+    let p = core.Process.start(prog, args) ! return
+    p.wait() _
+}
+
+// ============================================================================
+// Linux zero-copy in-place getdents64 parallel work-stealing walker!
+// ============================================================================
+#if OS == "linux"
+
+fn read_small_file_at(dirfd: i32, name_cstr: ptr, tmp_buf: ptr) String {
+    let fd = sys_open_file_at(dirfd, name_cstr)
+    if fd < 0 : return ""
+    let out = ByteBuffer.new(512)
+    while true {
+        let nr = sys_read(fd, tmp_buf, 8192)
+        if nr <= 0 : break
+        write_raw_bytes(out, tmp_buf, nr.to(uint))
+        if nr < 8192 : break
+    }
+    sys_close(fd)
+    return out.length > 0 ? out.into_string() : ""
+}
+
+// Read entire directory into raw getdents64 bytes:
+// Fast path (99.9% of dirs): 1 syscall directly into `dent_buf` -> ZERO allocation, ZERO copy!
+// Large dir (> 32 KiB dirents): spills into a temporary growable buffer (freed after dir finishes).
+fn read_dir_raw(dirfd: i32, dent_buf: ptr) (ptr, uint, bool) {
+    let n1 = sys_getdents64(dirfd, dent_buf, DENT_BUF_SIZE)
+    if n1 <= 0 : return (dent_buf, 0, false)
+    let len1 = n1.to(uint)
+    // Try second read: for 99.9% of dirs this returns 0 immediately!
+    let spill: ptr = null.@cast(ptr)
+    let spill_cap: uint = 0
+    let total = len1
+    while true {
+        if spill.@cast(uint) == 0 {
+            let room = DENT_BUF_SIZE - total
+            if room >= 4096 {
+                let n2 = sys_getdents64(dirfd, dent_buf.@offset(total), room)
+                if n2 <= 0 : return (dent_buf, total, false)
+                total += n2.to(uint)
+                continue
+            }
+            // Spill to heap buffer
+            spill_cap = DENT_BUF_SIZE * 4
+            spill = mem.alloc(spill_cap)
+            mem.copy_bytes(dent_buf, spill, total)
+        }
+        if spill_cap - total < DENT_BUF_SIZE {
+            let ncap = spill_cap * 2
+            spill = mem.resize(spill, spill_cap, ncap)
+            spill_cap = ncap
+        }
+        let n = sys_getdents64(dirfd, spill.@offset(total), DENT_BUF_SIZE)
+        if n <= 0 : return (spill, total, true)
+        total += n.to(uint)
+    }
+}
+
+fn scan_dir_meta(buf: ptr, total: uint, check_ignore: bool, ignore_contain: Array[String]) (bool, bool, bool, bool, bool) {
+    // Returns (has_git, has_gi, has_ig, has_fdi, skip_dir)
+    let has_git = false
+    let has_gi = false
+    let has_ig = false
+    let has_fdi = false
+    let has_ic = ignore_contain.length > 0
+    if !check_ignore && !has_ic : return (false, false, false, false, false)
+
+    let bpos: uint = 0
+    while bpos < total {
+        let rec = buf.@offset(bpos)
+        let reclen = @ptrv(rec, u16, 8).to(uint)
+        let np = rec.@offset(19)
+        let b0 = @ptrv(np, u8, 0)
+        if check_ignore && b0 == '.' {
+            let nlen = np.@cast(cstring).length()
+            if nlen == 4 && mem.equals_bytes(np, ".git".data, 4) : has_git = true
+            else if nlen == 10 && mem.equals_bytes(np, ".gitignore".data, 10) : has_gi = true
+            else if nlen == 7 && mem.equals_bytes(np, ".ignore".data, 7) : has_ig = true
+            else if nlen == 9 && mem.equals_bytes(np, ".fdignore".data, 9) : has_fdi = true
+        }
+        if has_ic {
+            let nlen = np.@cast(cstring).length()
+            each ignore_contain as icn {
+                if icn.bytes == nlen && mem.equals_bytes(np, icn.data, nlen) {
+                    return (has_git, has_gi, has_ig, has_fdi, true)
+                }
+            }
+        }
+        if reclen == 0 : break
+        bpos += reclen
+    }
+    return (has_git, has_gi, has_ig, has_fdi, false)
+}
+
+fn publish_job(
+    my_deque: atomic WorkDeque,
+    job_addr: uint,
+    overflow_lock: atomic Lock[Array[uint]],
+    stats: atomic AtomicFindStats,
+    wake_mutex: atomic core.Mutex,
+    wake_cond: atomic sync.Cond
+) $inline {
+    atomic(stats.active_jobs + 1)
+    if !deque_push(my_deque, job_addr) {
+        lock overflow_lock as ov : ov.append(job_addr)
+        atomic(stats.overflow_count + 1)
+    }
+    if atomic_load(stats.idle_workers) > 0 {
+        wake_mutex.lock()
+        wake_cond.signal()
+        wake_mutex.unlock()
+    }
+}
+
+fn finish_job(
+    stats: atomic AtomicFindStats,
+    wake_mutex: atomic core.Mutex,
+    wake_cond: atomic sync.Cond
+) $inline {
+    let rem = atomic(stats.active_jobs - 1) - 1
+    if rem <= 0 {
+        wake_mutex.lock()
+        atomic_store(stats.done, true)
+        wake_cond.broadcast()
+        wake_mutex.unlock()
+    }
+}
+
+fn run_find_worker(
+    wid: uint,
+    num_workers: uint,
+    w: FindWorker,
+    deques: atomic Array[atomic WorkDeque],
+    overflow_lock: atomic Lock[Array[uint]],
+    ig_keep: atomic Lock[Array[IgnoreNode]],
+    stats: atomic AtomicFindStats,
+    wake_mutex: atomic core.Mutex,
+    wake_cond: atomic sync.Cond
+) {
+    let opts = w.opts
+    let my_deque = deques[wid]
+    let check_ignore = !opts.no_ignore
+    let need_excl_rel = w.matcher.has_exclude_slash
+    let has_excl = w.matcher.excludes.length > 0
+
+    while true {
+        if atomic_load(stats.stop_flag) : break
+
+        let job_addr = deque_pop(my_deque)
+        if job_addr == 0 {
+            if atomic_load(stats.overflow_count) > 0 {
+                lock overflow_lock as ov {
+                    if ov.length > 0 {
+                        let last = ov.length - 1
+                        job_addr = ov[last]
+                        ov.remove(last)
+                        atomic(stats.overflow_count - 1)
+                    }
+                }
+            }
+            if job_addr == 0 && num_workers > 1 {
+                let pass: uint = 0
+                while pass < 32 && job_addr == 0 {
+                    let k: uint = 1
+                    while k < num_workers {
+                        let victim = (wid + k) % num_workers
+                        job_addr = deque_steal(deques[victim])
+                        if job_addr != 0 : break
+                        k++
+                    }
+                    if job_addr != 0 || atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) : break
+                    if (pass & 7) == 7 : sys_sched_yield()
+                    pass++
+                }
+            }
+        }
+
+        if job_addr == 0 {
+            if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) : break
+            wake_mutex.lock()
+            atomic(stats.idle_workers + 1)
+            if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) {
+                atomic_store(stats.done, true)
+                wake_cond.broadcast()
+                atomic(stats.idle_workers - 1)
+                wake_mutex.unlock()
+                break
+            }
+            let any_q = atomic_load(stats.overflow_count) > 0
+            if !any_q {
+                let di: uint = 0
+                while di < num_workers {
+                    let d = deques[di]
+                    if atomic_load(d.top) < atomic_load(d.bottom) { any_q = true; break }
+                    di++
+                }
+            }
+            if any_q {
+                atomic(stats.idle_workers - 1)
+                wake_mutex.unlock()
+                continue
+            }
+            wake_cond.wait(wake_mutex, 0) _
+            atomic(stats.idle_workers - 1)
+            wake_mutex.unlock()
+            continue
+        }
+
+        let job_ptr = job_addr.@cast(ptr)
+        let dj = job_ptr.@cast(*RawDirJob)
+        let hdr = size_of(RawDirJob)
+        let dj_path_p = job_ptr.@offset(hdr)
+        let dj_path_len = dj.path_len.to(uint)
+        let dj_disp_p = dj_path_p.@offset(dj_path_len + 1)
+        let dj_disp_len = dj.disp_len.to(uint)
+        let dj_rel_p = dj_disp_p.@offset(dj_disp_len)
+        let dj_rel_len = dj.rel_len.to(uint)
+        let dj_depth = dj.depth
+        let dj_root_dev = dj.root_dev
+        let cur_ig_addr = dj.ig_addr
+
+        let dirfd = sys_open_dir(dj_path_p)
+        if dirfd < 0 {
+            w.emit_error(String.copy_from_ptr(dj_path_p, dj_path_len) + ": failed to open directory")
+            mem.free(job_ptr)
+            finish_job(stats, wake_mutex, wake_cond)
+            continue
+        }
+
+        let raw_buf, raw_total, raw_owned = read_dir_raw(dirfd, w.dent_buf)
+        let has_git, has_gi, has_ig, has_fdi, skip_dir = scan_dir_meta(raw_buf, raw_total, check_ignore, opts.ignore_contain)
+        if skip_dir {
+            if raw_owned : mem.free(raw_buf)
+            sys_close(dirfd)
+            mem.free(job_ptr)
+            finish_job(stats, wake_mutex, wake_cond)
+            continue
+        }
+
+        let in_repo = (dj.in_repo != 0) || has_git
+        let dir_ig = cur_ig_addr.@cast(IgnoreNode)
+        if check_ignore && ((has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) || has_ig || has_fdi) {
+            let gi_s = (has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) ? read_small_file_at(dirfd, ".gitignore".data_cstring.@cast(ptr), w.scratch) : ""
+            let ig_s = has_ig ? read_small_file_at(dirfd, ".ignore".data_cstring.@cast(ptr), w.scratch) : ""
+            let fdi_s = has_fdi ? read_small_file_at(dirfd, ".fdignore".data_cstring.@cast(ptr), w.scratch) : ""
+            if gi_s.bytes > 0 || ig_s.bytes > 0 || fdi_s.bytes > 0 {
+                let child_ig = IgnoreNode.child(dir_ig, dj_rel_len)
+                if gi_s.bytes > 0 : child_ig.add_bytes(gi_s.data, gi_s.bytes, TIER_GITIGNORE)
+                if ig_s.bytes > 0 : child_ig.add_bytes(ig_s.data, ig_s.bytes, TIER_IGNORE)
+                if fdi_s.bytes > 0 : child_ig.add_bytes(fdi_s.data, fdi_s.bytes, TIER_FDIGNORE)
+                if child_ig.has_rules {
+                    lock ig_keep as kept : kept.append(child_ig)
+                    dir_ig = child_ig
+                    cur_ig_addr = child_ig.@cast(uint)
+                }
+            }
+        }
+
+        // Zero-copy in-place pass directly over getdents64 records!
+        let bpos: uint = 0
+        while bpos < raw_total {
+            if atomic_load(stats.stop_flag) : break
+            let rec = raw_buf.@offset(bpos)
+            let reclen = @ptrv(rec, u16, 8).to(uint)
+            let d_type = @ptrv(rec, u8, 18)
+            let lptr = rec.@offset(19)
+            if reclen == 0 : break
+            bpos += reclen
+
+            let b0 = @ptrv(lptr, u8, 0)
+            if b0 == '.' {
+                let b1 = @ptrv(lptr, u8, 1)
+                if b1 == 0 : continue
+                if b1 == '.' && @ptrv(lptr, u8, 2) == 0 : continue
+            }
+
+            let llen = lptr.@cast(cstring).length()
+            let is_dot = b0 == '.'
+            // Always skip .git directory unless --hidden (and even with --hidden, fd ignores .git unless -I!)
+            if is_dot && llen == 4 && mem.equals_bytes(lptr, ".git".data, 4) && !opts.no_ignore : continue
+
+            let kind = sys_dt_to_kind(d_type)
+            let st = StatInfo {}
+            if kind == KIND_UNKNOWN || (kind == KIND_LNK && opts.follow_links) {
+                st = sys_fstatat_full(dirfd, lptr, opts.follow_links)
+                if !st.ok : continue
+                kind = st.kind
+            }
+
+            let is_dir = kind == KIND_DIR
+            let verdict = check_ignore ? dir_ig.check_lazy(dj_rel_p, dj_rel_len, lptr, llen, is_dir, w.rel_buf) : 0.to(u8)
+            if verdict == 1 : continue
+            if is_dot && !opts.hidden && verdict != 2 : continue
+
+            if has_excl {
+                let rp = lptr
+                let rl = llen
+                if need_excl_rel {
+                    w.rel_buf.clear()
+                    if dj_rel_len > 0 {
+                        write_raw_bytes(w.rel_buf, dj_rel_p, dj_rel_len)
+                        w.rel_buf.write_byte('/')
+                    }
+                    write_raw_bytes(w.rel_buf, lptr, llen)
+                    rp = w.rel_buf.data
+                    rl = w.rel_buf.length
+                }
+                if w.matcher.is_excluded(rp, rl, lptr, llen, is_dir) : continue
+            }
+
+            let matched = false
+            if dj_depth >= opts.min_depth {
+                if check_entry_match(w, dirfd, dj_disp_p, dj_disp_len, lptr, llen, kind, st) {
+                    matched = true
+                    if !emit_matched_entry(w, dj_disp_p, dj_disp_len, lptr, llen, kind, stats) : break
+                }
+            }
+
+            if is_dir && !(opts.prune && matched) {
+                if opts.has_max_depth && dj_depth >= opts.max_depth : continue
+                if dj_depth >= MAX_WALK_DEPTH : continue
+                if opts.one_file_system {
+                    if !st.ok : st = sys_fstatat_full(dirfd, lptr, opts.follow_links)
+                    if st.ok && st.dev != dj_root_dev : continue
+                }
+                let child = alloc_dir_job_child(
+                    dj_path_p, dj_path_len, dj_disp_p, dj_disp_len, dj_rel_p, dj_rel_len,
+                    lptr, llen, dj_depth + 1, in_repo, cur_ig_addr, dj_root_dev
+                )
+                publish_job(my_deque, child, overflow_lock, stats, wake_mutex, wake_cond)
+            }
+        }
+
+        if raw_owned : mem.free(raw_buf)
+        sys_close(dirfd)
+        mem.free(job_ptr)
+        finish_job(stats, wake_mutex, wake_cond)
+    }
+}
+
++ fn walk_find_root(root_path: String, opts: CliOptions, matcher: FindMatcher, stats_out: FindWorker, fast_exit_ok: bool) {
+    if opts.has_max_depth && opts.max_depth == 0 : return
+
+    let root_ig, root_in_repo = build_root_ignore(root_path, opts)
+    let disp_prefix = make_display_prefix(root_path, opts)
+
+    let root_dev: uint = 0
+    if opts.one_file_system {
+        let st = sys_stat_path_full(root_path.data_cstring.@cast(ptr), true)
+        if st.ok : root_dev = st.dev
+    }
+
+    let dirfd = sys_open_dir(root_path.data_cstring.@cast(ptr))
+    if dirfd < 0 {
+        stats_out.emit_error(root_path + ": failed to open directory")
+        return
+    }
+
+    let raw_buf, raw_total, raw_owned = read_dir_raw(dirfd, stats_out.dent_buf)
+    let check_ignore = !opts.no_ignore
+    let has_git, has_gi, has_ig, has_fdi, skip_dir = scan_dir_meta(raw_buf, raw_total, check_ignore, opts.ignore_contain)
+    if skip_dir {
+        if raw_owned : mem.free(raw_buf)
+        sys_close(dirfd)
+        return
+    }
+
+    let in_repo = root_in_repo || has_git
+    let dir_ig = root_ig
+    if check_ignore && ((has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) || has_ig || has_fdi) {
+        let gi_s = (has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) ? read_small_file_at(dirfd, ".gitignore".data_cstring.@cast(ptr), stats_out.scratch) : ""
+        let ig_s = has_ig ? read_small_file_at(dirfd, ".ignore".data_cstring.@cast(ptr), stats_out.scratch) : ""
+        let fdi_s = has_fdi ? read_small_file_at(dirfd, ".fdignore".data_cstring.@cast(ptr), stats_out.scratch) : ""
+        if gi_s.bytes > 0 || ig_s.bytes > 0 || fdi_s.bytes > 0 {
+            let child_ig = IgnoreNode.child(root_ig, 0)
+            if gi_s.bytes > 0 : child_ig.add_bytes(gi_s.data, gi_s.bytes, TIER_GITIGNORE)
+            if ig_s.bytes > 0 : child_ig.add_bytes(ig_s.data, ig_s.bytes, TIER_IGNORE)
+            if fdi_s.bytes > 0 : child_ig.add_bytes(fdi_s.data, fdi_s.bytes, TIER_FDIGNORE)
+            if child_ig.has_rules : dir_ig = child_ig
+        }
+    }
+
+    let ctx_lock: atomic Lock[SharedFindCtx] = Lock[SharedFindCtx].new(SharedFindCtx {
+        opts: opts
+        matcher: matcher
+        root_ig: dir_ig
+    }) ! { if raw_owned : mem.free(raw_buf); sys_close(dirfd); return }
+
+    let opts_addr = opts.@cast(uint)
+    let matcher_addr = matcher.@cast(uint)
+    let dir_ig_addr = dir_ig.@cast(uint)
+    let has_regex = matcher.has_regex
+    let has_excl = matcher.excludes.length > 0
+
+    let root_jobs = Array[uint]{}
+    let stats: atomic AtomicFindStats = AtomicFindStats {}
+
+    // Process depth-1 entries inline on main thread and collect child dir jobs!
+    let bpos: uint = 0
+    while bpos < raw_total {
+        if atomic_load(stats.stop_flag) : break
+        let rec = raw_buf.@offset(bpos)
+        let reclen = @ptrv(rec, u16, 8).to(uint)
+        let d_type = @ptrv(rec, u8, 18)
+        let lptr = rec.@offset(19)
+        if reclen == 0 : break
+        bpos += reclen
+
+        let b0 = @ptrv(lptr, u8, 0)
+        if b0 == '.' {
+            let b1 = @ptrv(lptr, u8, 1)
+            if b1 == 0 : continue
+            if b1 == '.' && @ptrv(lptr, u8, 2) == 0 : continue
+        }
+
+        let llen = lptr.@cast(cstring).length()
+        let is_dot = b0 == '.'
+        if is_dot && llen == 4 && mem.equals_bytes(lptr, ".git".data, 4) && !opts.no_ignore : continue
+
+        let kind = sys_dt_to_kind(d_type)
+        let st = StatInfo {}
+        if kind == KIND_UNKNOWN || (kind == KIND_LNK && opts.follow_links) {
+            st = sys_fstatat_full(dirfd, lptr, opts.follow_links)
+            if !st.ok : continue
+            kind = st.kind
+        }
+
+        let is_dir = kind == KIND_DIR
+        let verdict = check_ignore ? dir_ig.check_lazy(null.@cast(ptr), 0, lptr, llen, is_dir, stats_out.rel_buf) : 0.to(u8)
+        if verdict == 1 : continue
+        if is_dot && !opts.hidden && verdict != 2 : continue
+        if has_excl && matcher.is_excluded(lptr, llen, lptr, llen, is_dir) : continue
+
+        let matched = false
+        if 1 >= opts.min_depth {
+            if check_entry_match(stats_out, dirfd, disp_prefix.data, disp_prefix.bytes, lptr, llen, kind, st) {
+                matched = true
+                if !emit_matched_entry(stats_out, disp_prefix.data, disp_prefix.bytes, lptr, llen, kind, stats) : break
+            }
+        }
+
+        if is_dir && !(opts.prune && matched) {
+            if opts.has_max_depth && 1 >= opts.max_depth : continue
+            if opts.one_file_system {
+                if !st.ok : st = sys_fstatat_full(dirfd, lptr, opts.follow_links)
+                if st.ok && st.dev != root_dev : continue
+            }
+            let job = alloc_dir_job_child(
+                root_path.data, root_path.bytes, disp_prefix.data, disp_prefix.bytes,
+                null.@cast(ptr), 0, lptr, llen, 2, in_repo, dir_ig_addr, root_dev
+            )
+            root_jobs.append(job)
+        }
+    }
+
+    if raw_owned : mem.free(raw_buf)
+    sys_close(dirfd)
+
+    if root_jobs.length == 0 || atomic_load(stats.stop_flag) {
+        each root_jobs as jb : mem.free(jb.@cast(ptr))
+        stats_out.flush_out(true)
+        return
+    }
+
+    // Choose optimal thread count:
+    // - Pure metadata walk (no stat/exec): 4 threads hits peak latency (~1.5 ms on repos)
+    // - Stat-heavy (-S, --changed-*, -t x/e) or wide trees (>= 24 dirs) or -x exec: scale up to logical cores (cap 12)
+    let logical = sys_cpu_count()
+    let spawn_threads: uint = opts.threads > 0 ? opts.threads : (logical > 12 ? 12.to(uint) : logical)
+    if opts.threads == 0 {
+        let heavy = opts.needs_stat() || opts.exec_mode == 1 || root_jobs.length >= 24
+        let cap: uint = heavy ? (logical > 12 ? 12 : logical) : 4
+        if spawn_threads > cap : spawn_threads = cap
+    }
+    if root_jobs.length < spawn_threads : spawn_threads = root_jobs.length
+    if spawn_threads == 0 : spawn_threads = 1
+
+    atomic_store(stats.active_jobs, root_jobs.length.to(int))
+
+    let local_deques = Array[atomic WorkDeque]{}
+    let di: uint = 0
+    while di < spawn_threads {
+        let ring = mem.alloc(DEQUE_CAP * size_of(uint))
+        let dq: atomic WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
+        local_deques.append(dq)
+        di++
+    }
+    let deques: atomic Array[atomic WorkDeque] = local_deques
+
+    let overflow_lock: atomic Lock[Array[uint]] = Lock[Array[uint]].new(.{}) ! return
+    let ig_keep: atomic Lock[Array[IgnoreNode]] = Lock[Array[IgnoreNode]].new(.{}) ! return
+    let batch_lock: atomic Lock[Array[String]] = Lock[Array[String]].new(.{}) ! return
+    let wake_mutex: atomic core.Mutex = core.Mutex.new() !!
+    let wake_cond: atomic sync.Cond = sync.Cond.new() !!
+    let out_mutex: atomic core.Mutex = core.Mutex.new() !!
+
+    let rr: uint = 0
+    each root_jobs as jb {
+        if !deque_push(deques[rr % spawn_threads], jb) {
+            lock overflow_lock as ov : ov.append(jb)
+            atomic(stats.overflow_count + 1)
+        }
+        rr++
+    }
+
+    let expected_helpers: int = (spawn_threads - 1).to(int)
+    let workers = Array[thread.Thread[void]]{}
+    let wi: uint = 1
+    while wi < spawn_threads {
+        let my_wid = wi
+        let th = thread.Thread[void].start(fn() {
+            let lopts = opts_addr.@cast(CliOptions)
+            let base_m = matcher_addr.@cast(FindMatcher)
+            let lm = has_regex ? base_m.clone_for_worker() : base_m
+            let w = FindWorker.new(lopts, lm, out_mutex)
+            run_find_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+            w.flush_out(true)
+            if w.found_any : atomic_store(stats.found_any, true)
+            if w.had_error : atomic_store(stats.had_error, true)
+            if w.batch_paths.length > 0 {
+                lock batch_lock as bp {
+                    each w.batch_paths as p : bp.append(p)
+                }
+            }
+            let done_n = atomic(stats.finished_workers + 1) + 1
+            if done_n >= expected_helpers {
+                wake_mutex.lock()
+                wake_cond.broadcast()
+                wake_mutex.unlock()
+            }
+            if !fast_exit_ok : w.free_buffers()
+        }) ! break
+        workers.append(th)
+        wi++
+    }
+
+    // Main thread acts as worker 0 immediately!
+    stats_out.out_mutex = out_mutex
+    let prev_m = stats_out.matcher
+    if has_regex : stats_out.matcher = matcher.clone_for_worker()
+    run_find_worker(0, spawn_threads, stats_out, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+    stats_out.matcher = prev_m
+    stats_out.flush_out(true)
+    stats_out.out_mutex = null
+
+    if fast_exit_ok && workers.length == spawn_threads - 1 {
+        let spin: uint = 0
+        while atomic_load(stats.finished_workers) < expected_helpers && spin < 64 {
+            if (spin & 7) == 7 : sys_sched_yield()
+            spin++
+        }
+        if atomic_load(stats.finished_workers) < expected_helpers {
+            wake_mutex.lock()
+            while atomic_load(stats.finished_workers) < expected_helpers {
+                wake_cond.wait(wake_mutex, 0) _
+            }
+            wake_mutex.unlock()
+        }
+    } else {
+        each workers as th : th.await()
+        di = 0
+        while di < spawn_threads {
+            let d = deques[di]
+            while true {
+                let left = deque_pop(d)
+                if left == 0 : break
+                mem.free(left.@cast(ptr))
+            }
+            mem.free(atomic_load(d.ring_addr).@cast(ptr))
+            di++
+        }
+        lock overflow_lock as ov {
+            each ov as left : mem.free(left.@cast(ptr))
+        }
+    }
+
+    lock ctx_lock as _ {}
+
+    if atomic_load(stats.found_any) : stats_out.found_any = true
+    if atomic_load(stats.had_error) : stats_out.had_error = true
+    if opts.exec_mode == 2 {
+        lock batch_lock as bp {
+            each bp as p : stats_out.batch_paths.append(p)
+        }
+    }
+}
+
+#else
+
++ fn walk_find_root(root_path: String, opts: CliOptions, matcher: FindMatcher, w: FindWorker, fast_exit_ok: bool) {
+    if opts.has_max_depth && opts.max_depth == 0 : return
+    let root_ig, root_in_repo = build_root_ignore(root_path, opts)
+    let disp_prefix = make_display_prefix(root_path, opts)
+
+    let sp = Array[String]{ root_path }
+    let sd = Array[String]{ disp_prefix }
+    let sr = Array[String]{ "" }
+    let sdepth = Array[uint]{ 1 }
+    let srepo = Array[bool]{ root_in_repo }
+    let sig = Array[IgnoreNode]{ root_ig }
+
+    while sp.length > 0 {
+        let idx = sp.length - 1
+        let dpath = sp[idx]; sp.remove(idx)
+        let ddisp = sd[idx]; sd.remove(idx)
+        let drel = sr[idx]; sr.remove(idx)
+        let depth = sdepth[idx]; sdepth.remove(idx)
+        let in_repo = srepo[idx]; srepo.remove(idx)
+        let cur_ig = sig[idx]; sig.remove(idx)
+
+        let iter = fs.read_dir(dpath) ! { w.emit_error(dpath + ": failed to open directory"); continue }
+        let names = Array[String]{}
+        let has_git = false; let has_gi = false; let has_ig = false; let has_fdi = false
+        while true {
+            let entry = iter.next() ! break
+            if !isset(entry) : break
+            if entry == ".git" : has_git = true
+            else if entry == ".gitignore" : has_gi = true
+            else if entry == ".ignore" : has_ig = true
+            else if entry == ".fdignore" : has_fdi = true
+            names.append(entry)
+        }
+        iter.close() _
+        if has_git : in_repo = true
+
+        let dir_ig = cur_ig
+        if !opts.no_ignore && ((has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) || has_ig || has_fdi) {
+            let child_ig = IgnoreNode.child(cur_ig, drel.bytes)
+            if has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs : child_ig.add_file(fs.add(dpath, ".gitignore"), TIER_GITIGNORE)
+            if has_ig : child_ig.add_file(fs.add(dpath, ".ignore"), TIER_IGNORE)
+            if has_fdi : child_ig.add_file(fs.add(dpath, ".fdignore"), TIER_FDIGNORE)
+            if child_ig.has_rules : dir_ig = child_ig
+        }
+
+        each names as name {
+            if name == ".git" && !opts.no_ignore : continue
+            let full = fs.add(dpath, name)
+            let is_dir = fs.is_dir(full)
+            let kind: u8 = is_dir ? KIND_DIR : KIND_REG
+            let is_dot = name.bytes > 0 && name.get(0) == '.'
+            let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check_lazy(drel.data, drel.bytes, name.data, name.bytes, is_dir, w.rel_buf)
+            if verdict == 1 : continue
+            if is_dot && !opts.hidden && verdict != 2 : continue
+
+            let matched = false
+            if depth >= opts.min_depth {
+                if check_entry_match(w, -1, ddisp.data, ddisp.bytes, name.data, name.bytes, kind, StatInfo {}) {
+                    matched = true
+                    if !emit_matched_entry(w, ddisp.data, ddisp.bytes, name.data, name.bytes, kind, null) : return
+                }
+            }
+            if is_dir && !(opts.prune && matched) {
+                if opts.has_max_depth && depth >= opts.max_depth : continue
+                sp.append(full)
+                sd.append(ddisp + name + "/")
+                sr.append(drel.bytes > 0 ? (drel + "/" + name) : name)
+                sdepth.append(depth + 1)
+                srepo.append(in_repo)
+                sig.append(dir_ig)
+            }
+        }
+    }
+    w.flush_out(true)
+}
+
+#end

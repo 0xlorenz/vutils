@@ -1,0 +1,84 @@
+@unsafe
+
+use valk.fs
+
+fn main(args: Array[String]) i32 {
+    sys_ignore_sigpipe_default()
+
+    let opts, cli_err = parse_cli(args)
+    if isset(cli_err) {
+        let msg = cli_err + "\n"
+        sys_write_all(2, msg.data, msg.bytes)
+        return 1
+    }
+
+    if opts.show_help {
+        print_help()
+        return 0
+    }
+    if opts.show_version {
+        let v = "vfind " + VFIND_VERSION + "\n"
+        sys_write_all(1, v.data, v.bytes)
+        return 0
+    }
+
+    if opts.base_dir.bytes > 0 {
+        if !sys_chdir(opts.base_dir) {
+            let msg = "vfind: could not change directory to '" + opts.base_dir + "'\n"
+            sys_write_all(2, msg.data, msg.bytes)
+            return 1
+        }
+    }
+
+    let matcher, merr = FindMatcher.build(opts)
+    if isset(merr) {
+        let msg = merr + "\n"
+        sys_write_all(2, msg.data, msg.bytes)
+        return 1
+    }
+
+    let w = FindWorker.new(opts, matcher, null)
+    let single_fast = opts.paths.length == 1 && opts.exec_mode == 0
+
+    each opts.paths as p {
+        if opts.quiet && w.found_any : break
+        #if OS == "linux"
+        let st = sys_stat_path_full(p.data_cstring.@cast(ptr), true)
+        if !st.ok {
+            let msg = "vfind: '" + p + "': No such file or directory\n"
+            sys_write_all(2, msg.data, msg.bytes)
+            w.had_error = true
+            continue
+        }
+        if st.kind != KIND_DIR {
+            let msg = "vfind: '" + p + "' is not a directory\n"
+            sys_write_all(2, msg.data, msg.bytes)
+            w.had_error = true
+            continue
+        }
+        walk_find_root(p, opts, matcher, w, single_fast)
+        #else
+        if !fs.exists(p) || !fs.is_dir(p) {
+            let msg = "vfind: '" + p + "' is not an accessible directory\n"
+            sys_write_all(2, msg.data, msg.bytes)
+            w.had_error = true
+            continue
+        }
+        walk_find_root(p, opts, matcher, w, false)
+        #end
+    }
+
+    w.flush_out(true)
+
+    if opts.exec_mode == 2 && w.batch_paths.length > 0 {
+        run_exec_batch(opts.exec_cmd, w.batch_paths, opts.batch_size)
+    }
+
+    let code: i32 = opts.quiet ? (w.found_any ? 0 : 1) : (w.had_error ? 1 : 0)
+    #if OS == "linux"
+    sys_fast_exit(code)
+    #else
+    w.free_buffers()
+    return code
+    #end
+}

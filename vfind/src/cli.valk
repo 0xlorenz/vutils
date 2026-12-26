@@ -1,0 +1,620 @@
+@unsafe
+
+use valk.time
+
+value VFIND_VERSION ("0.1.0")
+
+// Type filter bitmask (0 = all types allowed)
+value TF_FILE (1)
+value TF_DIR (2)
+value TF_SYMLINK (4)
+value TF_EXEC (8)
+value TF_EMPTY (16)
+value TF_SOCK (32)
+value TF_PIPE (64)
+value TF_CHAR (128)
+value TF_BLK (256)
+
+enum CaseMode: u8 {
+    smart
+    sensitive
+    insensitive
+}
+
+enum PatternMode: u8 {
+    regex
+    glob
+    fixed
+    exact
+}
+
+enum ColorChoice: u8 {
+    auto
+    always
+    never
+}
+
+enum StripPrefixMode: u8 {
+    auto
+    always
+    never
+}
+
+enum SizeCmp: u8 {
+    gt  // +N (strictly greater or >= depending on unit; matches fd: >=)
+    lt  // -N (<=)
+    eq  // N  (==)
+}
+
+class SizeFilter {
+    + cmp: SizeCmp
+    + bytes: uint
+}
+
+class CliOptions {
+    + pattern: String ("")
+    + has_pattern: bool (false)
+    + and_patterns: Array[String] (.{})
+    + paths: Array[String] (.{})
+    + search_paths_explicit: bool (false)
+
+    // Matching
+    + pattern_mode: PatternMode (PatternMode.regex)
+    + case_mode: CaseMode (CaseMode.smart)
+    + full_path: bool (false)
+
+    // Traversal & Ignore
+    + hidden: bool (false)
+    + no_ignore: bool (false)
+    + no_ignore_vcs: bool (false)
+    + no_ignore_parent: bool (false)
+    + require_git: bool (true)
+    + follow_links: bool (false)
+    + one_file_system: bool (false)
+    + prune: bool (false)
+    + has_max_depth: bool (false)
+    + max_depth: uint (0)
+    + min_depth: uint (0)
+    + ignore_files: Array[String] (.{})
+    + ignore_contain: Array[String] (.{})
+
+    // Filters
+    + type_mask: u32 (0)
+    + extensions: Array[String] (.{})
+    + excludes: Array[String] (.{})
+    + size_filters: Array[SizeFilter] (.{})
+    + has_changed_within: bool (false)
+    + changed_within_sec: i64 (0)
+    + has_changed_before: bool (false)
+    + changed_before_sec: i64 (0)
+
+    // Output & Exec
+    + absolute_path: bool (false)
+    + print0: bool (false)
+    + color_choice: ColorChoice (ColorChoice.auto)
+    + use_color: bool (false)
+    + strip_cwd_prefix: StripPrefixMode (StripPrefixMode.auto)
+    + effective_strip_prefix: bool (true)
+    + has_format: bool (false)
+    + format_str: String ("")
+    + path_sep: String ("")
+    + base_dir: String ("")
+    + max_results: uint (0)
+    + quiet: bool (false)
+    + show_errors: bool (false)
+    + threads: uint (0)
+    + exec_mode: u8 (0) // 0=none, 1=-x per result, 2=-X batch
+    + exec_cmd: Array[String] (.{})
+    + batch_size: uint (0)
+
+    // Immediate actions
+    + show_help: bool (false)
+    + show_version: bool (false)
+
+    + fn needs_stat() bool {
+        return this.size_filters.length > 0
+            || this.has_changed_within
+            || this.has_changed_before
+            || (this.type_mask & (TF_EXEC | TF_EMPTY)) != 0
+    }
+}
+
++ fn parse_size_filter(raw: String) ?SizeFilter {
+    if raw.bytes == 0 : return null
+    let pos: uint = 0
+    let cmp = SizeCmp.eq
+    let c0 = raw.get(0)
+    if c0 == '+' { cmp = SizeCmp.gt; pos = 1 }
+    else if c0 == '-' { cmp = SizeCmp.lt; pos = 1 }
+    if pos >= raw.bytes : return null
+
+    let num: uint = 0
+    let digits: uint = 0
+    while pos < raw.bytes {
+        let ch = raw.get(pos)
+        if ch >= '0' && ch <= '9' {
+            num = num * 10 + (ch - '0').to(uint)
+            digits++
+            pos++
+        } else {
+            break
+        }
+    }
+    if digits == 0 : return null
+
+    let unit = raw.range(pos, raw.bytes - pos).lower()
+    let mult: uint = 1
+    if unit == "" || unit == "b" : mult = 1
+    else if unit == "k" : mult = 1000
+    else if unit == "ki" || unit == "kib" : mult = 1024
+    else if unit == "m" : mult = 1000000
+    else if unit == "mi" || unit == "mib" : mult = 1048576
+    else if unit == "g" : mult = 1000000000
+    else if unit == "gi" || unit == "gib" : mult = 1073741824
+    else if unit == "t" : mult = 1000000000000
+    else if unit == "ti" || unit == "tib" : mult = 1099511627776
+    else : return null
+
+    return SizeFilter { cmp: cmp, bytes: num * mult }
+}
+
+// Parse duration like "10s", "5min", "2h", "7d", "3w", "1y" into seconds relative to now,
+// or an ISO date "YYYY-MM-DD" into Unix timestamp seconds!
++ fn parse_time_threshold(raw: String, now_sec: i64) ?i64 {
+    let s = raw.trim()
+    if s.bytes == 0 : return null
+
+    // ISO date YYYY-MM-DD (optional HH:MM:SS)
+    if s.bytes >= 10 && s.get(4) == '-' && s.get(7) == '-' {
+        let yr = parse_uint_slice(s, 0, 4)
+        let mo = parse_uint_slice(s, 5, 2)
+        let dy = parse_uint_slice(s, 8, 2)
+        if yr < 1970 || mo < 1 || mo > 12 || dy < 1 || dy > 31 : return null
+        let hr: uint = 0
+        let mn: uint = 0
+        let sc: uint = 0
+        if s.bytes >= 19 && (s.get(10) == ' ' || s.get(10) == 'T') && s.get(13) == ':' && s.get(16) == ':' {
+            hr = parse_uint_slice(s, 11, 2)
+            mn = parse_uint_slice(s, 14, 2)
+            sc = parse_uint_slice(s, 17, 2)
+        }
+        return days_from_civil(yr.to(i64), mo.to(i64), dy.to(i64)) * 86400 + hr.to(i64) * 3600 + mn.to(i64) * 60 + sc.to(i64)
+    }
+
+    // Relative duration: <number><unit> (e.g., 30s, 15m, 15min, 2h, 1day, 2weeks)
+    let pos: uint = 0
+    let val: uint = 0
+    let digits: uint = 0
+    while pos < s.bytes {
+        let ch = s.get(pos)
+        if ch >= '0' && ch <= '9' {
+            val = val * 10 + (ch - '0').to(uint)
+            digits++
+            pos++
+        } else {
+            break
+        }
+    }
+    if digits == 0 : return null
+    let unit = s.range(pos, s.bytes - pos).trim().lower()
+    let sec: i64 = 0
+    if unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" : sec = val.to(i64)
+    else if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" : sec = val.to(i64) * 60
+    else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" : sec = val.to(i64) * 3600
+    else if unit == "d" || unit == "day" || unit == "days" : sec = val.to(i64) * 86400
+    else if unit == "w" || unit == "wk" || unit == "wks" || unit == "week" || unit == "weeks" : sec = val.to(i64) * 604800
+    else if unit == "y" || unit == "yr" || unit == "yrs" || unit == "year" || unit == "years" : sec = val.to(i64) * 31536000
+    else : return null
+
+    return now_sec - sec
+}
+
+fn parse_uint_slice(s: String, off: uint, len: uint) uint {
+    let v: uint = 0
+    let i: uint = 0
+    while i < len && off + i < s.bytes {
+        let ch = s.get(off + i)
+        if ch < '0' || ch > '9' : return 0
+        v = v * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return v
+}
+
+// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01)
+fn days_from_civil(y_in: i64, m: i64, d: i64) i64 {
+    let y = m <= 2 ? y_in - 1 : y_in
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let mp = m > 2 ? m - 3 : m + 9
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+fn parse_type_flag(val: String) u32 {
+    let s = val.lower()
+    if s == "f" || s == "file" : return TF_FILE
+    if s == "d" || s == "dir" || s == "directory" : return TF_DIR
+    if s == "l" || s == "symlink" : return TF_SYMLINK
+    if s == "x" || s == "executable" : return TF_EXEC
+    if s == "e" || s == "empty" : return TF_EMPTY
+    if s == "s" || s == "socket" : return TF_SOCK
+    if s == "p" || s == "pipe" : return TF_PIPE
+    if s == "c" || s == "char-device" : return TF_CHAR
+    if s == "b" || s == "block-device" : return TF_BLK
+    return 0
+}
+
+fn parse_uint_strict(s: String) ?uint {
+    if s.bytes == 0 : return null
+    let v: uint = 0
+    let i: uint = 0
+    while i < s.bytes {
+        let ch = s.get(i)
+        if ch < '0' || ch > '9' : return null
+        v = v * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return v
+}
+
++ fn parse_cli(args: Array[String]) (CliOptions, ?String) {
+    let opts = CliOptions {}
+    let end_of_flags = false
+    let positionals = Array[String]{}
+    let now_sec: i64 = (time.unix_ms() / 1000).to(i64)
+
+    let i: uint = 1
+    while i < args.length {
+        let a = args[i]
+        i++
+
+        if end_of_flags || a.bytes == 0 || a.get(0) != '-' || a == "-" {
+            positionals.append(a)
+            continue
+        }
+        if a == "--" {
+            end_of_flags = true
+            continue
+        }
+
+        // Long flags
+        if a.bytes >= 2 && a.get(1) == '-' {
+            let eq = a.index_of_byte('=') ! a.bytes
+            let name = a.range(2, eq - 2)
+            let has_eq = eq < a.bytes
+            let eq_val = has_eq ? a.range(eq + 1, a.bytes - eq - 1) : ""
+
+            if name == "help" { opts.show_help = true; return (opts, null) }
+            if name == "version" { opts.show_version = true; return (opts, null) }
+            if name == "hidden" { opts.hidden = true; continue }
+            if name == "no-hidden" { opts.hidden = false; continue }
+            if name == "no-ignore" { opts.no_ignore = true; continue }
+            if name == "ignore" { opts.no_ignore = false; continue }
+            if name == "no-ignore-vcs" { opts.no_ignore_vcs = true; continue }
+            if name == "ignore-vcs" { opts.no_ignore_vcs = false; continue }
+            if name == "no-ignore-parent" { opts.no_ignore_parent = true; continue }
+            if name == "ignore-parent" { opts.no_ignore_parent = false; continue }
+            if name == "no-require-git" { opts.require_git = false; continue }
+            if name == "require-git" { opts.require_git = true; continue }
+            if name == "unrestricted" { opts.hidden = true; opts.no_ignore = true; continue }
+            if name == "case-sensitive" { opts.case_mode = CaseMode.sensitive; continue }
+            if name == "ignore-case" { opts.case_mode = CaseMode.insensitive; continue }
+            if name == "glob" { opts.pattern_mode = PatternMode.glob; continue }
+            if name == "regex" { opts.pattern_mode = PatternMode.regex; continue }
+            if name == "fixed-strings" { opts.pattern_mode = PatternMode.fixed; continue }
+            if name == "exact" { opts.pattern_mode = PatternMode.exact; continue }
+            if name == "full-path" { opts.full_path = true; continue }
+            if name == "absolute-path" { opts.absolute_path = true; continue }
+            if name == "relative-path" { opts.absolute_path = false; continue }
+            if name == "follow" { opts.follow_links = true; continue }
+            if name == "no-follow" { opts.follow_links = false; continue }
+            if name == "one-file-system" || name == "mount" || name == "xdev" { opts.one_file_system = true; continue }
+            if name == "prune" { opts.prune = true; continue }
+            if name == "print0" { opts.print0 = true; continue }
+            if name == "quiet" || name == "has-results" { opts.quiet = true; continue }
+            if name == "show-errors" { opts.show_errors = true; continue }
+
+            if name == "strip-cwd-prefix" {
+                let v = has_eq ? eq_val : "always"
+                if v == "always" : opts.strip_cwd_prefix = StripPrefixMode.always
+                else if v == "never" : opts.strip_cwd_prefix = StripPrefixMode.never
+                else if v == "auto" : opts.strip_cwd_prefix = StripPrefixMode.auto
+                else : return (opts, "vfind: invalid --strip-cwd-prefix value: " + v)
+                continue
+            }
+
+            if name == "exec" || name == "exec-batch" {
+                opts.exec_mode = name == "exec" ? 1 : 2
+                opts.exec_cmd.clear()
+                while i < args.length {
+                    let arg = args[i]
+                    i++
+                    if arg == ";" : break
+                    opts.exec_cmd.append(arg)
+                }
+                if opts.exec_cmd.length == 0 : return (opts, "vfind: --" + name + " requires a command")
+                continue
+            }
+
+            // Options taking a value
+            let val = ""
+            if has_eq {
+                val = eq_val
+            } else {
+                if i >= args.length : return (opts, "vfind: --" + name + " requires a value")
+                val = args[i]
+                i++
+            }
+
+            if name == "and" { opts.and_patterns.append(val); continue }
+            if name == "type" {
+                let b = parse_type_flag(val)
+                if b == 0 : return (opts, "vfind: unknown --type: " + val)
+                opts.type_mask = opts.type_mask | b
+                continue
+            }
+            if name == "extension" {
+                let ext_s = val.starts_with(".") ? val.range(1, val.bytes - 1) : val
+                opts.extensions.append(ext_s.lower())
+                continue
+            }
+            if name == "exclude" { opts.excludes.append(val); continue }
+            if name == "ignore-file" { opts.ignore_files.append(val); continue }
+            if name == "ignore-contain" { opts.ignore_contain.append(val); continue }
+            if name == "search-path" { opts.paths.append(val); opts.search_paths_explicit = true; continue }
+            if name == "base-directory" { opts.base_dir = val; continue }
+            if name == "path-separator" { opts.path_sep = val; continue }
+            if name == "format" { opts.has_format = true; opts.format_str = val; continue }
+            if name == "max-depth" {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid --max-depth: " + val)
+                opts.has_max_depth = true
+                opts.max_depth = n
+                continue
+            }
+            if name == "min-depth" {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid --min-depth: " + val)
+                opts.min_depth = n
+                continue
+            }
+            if name == "exact-depth" {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid --exact-depth: " + val)
+                opts.min_depth = n
+                opts.has_max_depth = true
+                opts.max_depth = n
+                continue
+            }
+            if name == "size" {
+                let sf = parse_size_filter(val)
+                if !isset(sf) : return (opts, "vfind: invalid --size: " + val)
+                opts.size_filters.append(sf)
+                continue
+            }
+            if name == "changed-within" || name == "newer" {
+                let ts = parse_time_threshold(val, now_sec)
+                if !isset(ts) : return (opts, "vfind: invalid --changed-within: " + val)
+                opts.has_changed_within = true
+                opts.changed_within_sec = ts
+                continue
+            }
+            if name == "changed-before" || name == "older" {
+                let ts = parse_time_threshold(val, now_sec)
+                if !isset(ts) : return (opts, "vfind: invalid --changed-before: " + val)
+                opts.has_changed_before = true
+                opts.changed_before_sec = ts
+                continue
+            }
+            if name == "color" {
+                if val == "auto" : opts.color_choice = ColorChoice.auto
+                else if val == "always" : opts.color_choice = ColorChoice.always
+                else if val == "never" : opts.color_choice = ColorChoice.never
+                else : return (opts, "vfind: invalid --color: " + val)
+                continue
+            }
+            if name == "threads" {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid --threads: " + val)
+                opts.threads = n
+                continue
+            }
+            if name == "max-results" {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid --max-results: " + val)
+                opts.max_results = n
+                continue
+            }
+            if name == "batch-size" {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid --batch-size: " + val)
+                opts.batch_size = n
+                continue
+            }
+            return (opts, "vfind: unknown option: --" + name)
+        }
+
+        // Short flags (supporting clustering like -HI or -e valk)
+        let j: uint = 1
+        while j < a.bytes {
+            let ch = a.get(j)
+            j++
+            if ch == 'h' { opts.show_help = true; return (opts, null) }
+            if ch == 'V' { opts.show_version = true; return (opts, null) }
+            if ch == 'H' { opts.hidden = true; continue }
+            if ch == 'I' { opts.no_ignore = true; continue }
+            if ch == 'u' { opts.hidden = true; opts.no_ignore = true; continue }
+            if ch == 's' { opts.case_mode = CaseMode.sensitive; continue }
+            if ch == 'i' { opts.case_mode = CaseMode.insensitive; continue }
+            if ch == 'g' { opts.pattern_mode = PatternMode.glob; continue }
+            if ch == 'F' { opts.pattern_mode = PatternMode.fixed; continue }
+            if ch == 'p' { opts.full_path = true; continue }
+            if ch == 'a' { opts.absolute_path = true; continue }
+            if ch == 'L' { opts.follow_links = true; continue }
+            if ch == '0' { opts.print0 = true; continue }
+            if ch == '1' { opts.max_results = 1; continue }
+            if ch == 'q' { opts.quiet = true; continue }
+
+            if ch == 'x' || ch == 'X' {
+                opts.exec_mode = ch == 'x' ? 1 : 2
+                opts.exec_cmd.clear()
+                if j < a.bytes : opts.exec_cmd.append(a.range(j, a.bytes - j))
+                while i < args.length {
+                    let arg = args[i]
+                    i++
+                    if arg == ";" : break
+                    opts.exec_cmd.append(arg)
+                }
+                if opts.exec_cmd.length == 0 : return (opts, "vfind: -" + (ch == 'x' ? "x" : "X") + " requires a command")
+                break
+            }
+
+            // Short flags taking a value
+            let val = ""
+            if j < a.bytes {
+                val = a.range(j, a.bytes - j)
+                j = a.bytes
+            } else {
+                if i >= args.length : return (opts, "vfind: -" + String.copy_from_ptr(@ref(ch).@cast(ptr), 1) + " requires a value")
+                val = args[i]
+                i++
+            }
+
+            if ch == 't' {
+                let b = parse_type_flag(val)
+                if b == 0 : return (opts, "vfind: unknown -t type: " + val)
+                opts.type_mask = opts.type_mask | b
+                continue
+            }
+            if ch == 'e' {
+                let ext_s = val.starts_with(".") ? val.range(1, val.bytes - 1) : val
+                opts.extensions.append(ext_s.lower())
+                continue
+            }
+            if ch == 'E' { opts.excludes.append(val); continue }
+            if ch == 'd' {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid -d depth: " + val)
+                opts.has_max_depth = true
+                opts.max_depth = n
+                continue
+            }
+            if ch == 'S' {
+                let sf = parse_size_filter(val)
+                if !isset(sf) : return (opts, "vfind: invalid -S size: " + val)
+                opts.size_filters.append(sf)
+                continue
+            }
+            if ch == 'c' {
+                if val == "auto" : opts.color_choice = ColorChoice.auto
+                else if val == "always" : opts.color_choice = ColorChoice.always
+                else if val == "never" : opts.color_choice = ColorChoice.never
+                else : return (opts, "vfind: invalid -c color: " + val)
+                continue
+            }
+            if ch == 'j' {
+                let n = parse_uint_strict(val)
+                if !isset(n) : return (opts, "vfind: invalid -j threads: " + val)
+                opts.threads = n
+                continue
+            }
+            if ch == 'C' { opts.base_dir = val; continue }
+            return (opts, "vfind: unknown option: -" + String.copy_from_ptr(@ref(ch).@cast(ptr), 1))
+        }
+    }
+
+    // Resolve positional arguments (matches fd):
+    // - If --search-path was given, at most 1 positional is the pattern
+    // - Otherwise, positional[0] is the pattern and positional[1..] are search paths
+    if opts.search_paths_explicit {
+        if positionals.length >= 1 {
+            opts.pattern = positionals[0]
+            opts.has_pattern = true
+        }
+        if positionals.length > 1 {
+            let pi: uint = 1
+            while pi < positionals.length {
+                opts.paths.append(positionals[pi])
+                pi++
+            }
+        }
+    } else if positionals.length > 0 {
+        opts.pattern = positionals[0]
+        opts.has_pattern = true
+        let pi: uint = 1
+        while pi < positionals.length {
+            opts.paths.append(positionals[pi])
+            pi++
+        }
+    }
+
+    if opts.paths.length == 0 {
+        opts.paths.append(".")
+    }
+
+    // Color & strip-cwd-prefix defaults (matching fd)
+    let tty = sys_is_tty(1)
+    if opts.color_choice == ColorChoice.always : opts.use_color = true
+    else if opts.color_choice == ColorChoice.never : opts.use_color = false
+    else : opts.use_color = tty && !opts.print0 && opts.exec_mode == 0 && !opts.has_format
+
+    if opts.strip_cwd_prefix == StripPrefixMode.always : opts.effective_strip_prefix = true
+    else if opts.strip_cwd_prefix == StripPrefixMode.never : opts.effective_strip_prefix = false
+    else : opts.effective_strip_prefix = !(opts.print0 || opts.exec_mode != 0)
+
+    return (opts, null)
+}
+
++ fn print_help() {
+    let h = "vfind " + VFIND_VERSION + " - fast cross-platform file finder (fd-compatible)\n\n" +
+        "USAGE:\n    vfind [OPTIONS] [pattern] [path]...\n\n" +
+        "OPTIONS:\n" +
+        "  -H, --hidden                Include hidden files and directories\n" +
+        "  -I, --no-ignore             Do not respect .gitignore/.ignore/.fdignore files\n" +
+        "      --no-ignore-vcs         Do not respect .gitignore files\n" +
+        "      --no-ignore-parent      Do not respect ignore files in parent directories\n" +
+        "      --no-require-git        Respect .gitignore even outside a git repository\n" +
+        "  -u, --unrestricted          Alias for --hidden --no-ignore\n" +
+        "  -s, --case-sensitive        Case-sensitive search (default: smart-case)\n" +
+        "  -i, --ignore-case           Case-insensitive search\n" +
+        "  -g, --glob                  Glob-based matching instead of regex\n" +
+        "      --regex                 Regex matching (default)\n" +
+        "  -F, --fixed-strings         Treat pattern as a literal substring\n" +
+        "      --exact                 Exact filename/path literal match\n" +
+        "      --and <pattern>         Require additional pattern to also match\n" +
+        "  -p, --full-path             Match against full path instead of filename\n" +
+        "  -t, --type <type>           Filter by type: f, d, l, x, e, s, p, c, b\n" +
+        "  -e, --extension <ext>       Filter by file extension (repeatable)\n" +
+        "  -E, --exclude <glob>        Exclude entries matching glob (repeatable)\n" +
+        "  -d, --max-depth <N>         Set maximum search depth\n" +
+        "      --min-depth <N>         Set minimum search depth\n" +
+        "      --exact-depth <N>       Only show entries at exact depth N\n" +
+        "  -L, --follow                Follow symbolic links\n" +
+        "      --one-file-system       Do not cross filesystem boundaries\n" +
+        "      --prune                 Do not traverse into matching directories\n" +
+        "  -S, --size <+-><N><unit>    Filter by file size (e.g. +10k, -2Mi)\n" +
+        "      --changed-within <t>    Modified within duration/date (e.g. 2h, 7d, 2026-01-01)\n" +
+        "      --changed-before <t>    Modified before duration/date\n" +
+        "  -a, --absolute-path         Show absolute paths\n" +
+        "  -0, --print0                Separate results with NUL instead of newline\n" +
+        "  -c, --color <when>          auto, always, never [default: auto]\n" +
+        "      --strip-cwd-prefix      auto, always, never\n" +
+        "      --format <template>     Format output ({}, {/}, {//}, {.}, {/.})\n" +
+        "  -1, --max-results <N>       Stop after N matches\n" +
+        "  -q, --quiet                 Exit 0 if any match found, else 1\n" +
+        "  -x, --exec <cmd>... ;       Execute command per match\n" +
+        "  -X, --exec-batch <cmd>... ; Execute command with batched matches\n" +
+        "      --batch-size <N>        Max args per -X batch\n" +
+        "      --ignore-file <path>    Add custom .gitignore-format ignore file\n" +
+        "      --ignore-contain <f>    Ignore directories containing entry <f>\n" +
+        "      --search-path <path>    Explicit search path (repeatable)\n" +
+        "  -C, --base-directory <dir>  Change working directory before searching\n" +
+        "      --path-separator <sep>  Override output path separator\n" +
+        "      --show-errors           Print filesystem permission/open errors\n" +
+        "  -j, --threads <N>           Number of worker threads\n" +
+        "  -h, --help                  Show this help\n" +
+        "  -V, --version               Show version\n"
+    sys_write_all(1, h.data, h.bytes)
+}

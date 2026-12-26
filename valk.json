@@ -13,6 +13,22 @@
             "dir": "vgrep",
             "args": "--debug"
         },
-        "test": "valk build ./vgrep --test --run"
+        "vfind": {
+            "dir": "vfind",
+            "args": "--release --cpu native",
+            "global": true
+        },
+        "vfind-portable": {
+            "dir": "vfind",
+            "args": "--release"
+        },
+        "vfind-debug": {
+            "dir": "vfind",
+            "args": "--debug"
+        },
+        "test": [
+            "valk build ./vgrep --test --run",
+            "valk build ./vfind --test --run"
+        ]
     }
 }

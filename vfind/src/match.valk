@@ -1,0 +1,497 @@
+@unsafe
+
+use valk.mem
+use valk.regex
+
+enum MatcherKind: u8 {
+    all           // empty or "." regex -> always matches
+    literal       // fast substring match (case-sensitive or ASCII-folded)
+    exact         // exact full string match
+    glob          // linear-time glob match
+    suffix        // fast suffix match (e.g. `*.valk` or `\.valk$`)
+    prefix        // fast prefix match (e.g. `test_*` or `^test_`)
+    regex_full    // valk.regex.Regex (lazy per-worker clone)
+}
+
++ fn ascii_lower_byte(b: u8) u8 $inline {
+    return (b >= 'A' && b <= 'Z') ? (b + 32) : b
+}
+
++ fn has_uppercase_ascii(s: String) bool {
+    let i: uint = 0
+    while i < s.bytes {
+        let b = s.get(i)
+        if b >= 'A' && b <= 'Z' : return true
+        i++
+    }
+    return false
+}
+
+fn is_pure_literal_regex(p: String) bool {
+    let i: uint = 0
+    while i < p.bytes {
+        let b = p.get(i)
+        if b == '.' || b == '*' || b == '+' || b == '?' || b == '(' || b == ')'
+            || b == '[' || b == ']' || b == '{' || b == '}' || b == '|'
+            || b == '^' || b == '$' || b == '\\' {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+fn contains_bytes(hay: ptr, hlen: uint, needle: ptr, nlen: uint, ic: bool) bool $inline {
+    if nlen == 0 : return true
+    if hlen < nlen : return false
+    let limit = hlen - nlen
+    let b0 = @ptrv(needle, u8, 0)
+    if !ic {
+        let i: uint = 0
+        while i <= limit {
+            if @ptrv(hay, u8, i) == b0 {
+                if nlen == 1 || mem.equals_bytes(hay.@offset(i + 1), needle.@offset(1), nlen - 1) : return true
+            }
+            i++
+        }
+        return false
+    }
+    let i: uint = 0
+    while i <= limit {
+        if ascii_lower_byte(@ptrv(hay, u8, i)) == b0 {
+            let k: uint = 1
+            while k < nlen && ascii_lower_byte(@ptrv(hay, u8, i + k)) == @ptrv(needle, u8, k) : k++
+            if k == nlen : return true
+        }
+        i++
+    }
+    return false
+}
+
+fn equals_bytes_ic(a: ptr, b: ptr, len: uint, ic: bool) bool $inline {
+    if !ic : return mem.equals_bytes(a, b, len)
+    let i: uint = 0
+    while i < len {
+        if ascii_lower_byte(@ptrv(a, u8, i)) != @ptrv(b, u8, i) : return false
+        i++
+    }
+    return true
+}
+
+// Linear-time wildcard glob matcher (*, ?, [abc], [a-z], [!abc], \esc)
++ fn glob_match_bytes(pat: ptr, plen: uint, txt: ptr, tlen: uint, ic: bool) bool {
+    let pi: uint = 0
+    let ti: uint = 0
+    let star_p: uint = uint.$max
+    let star_t: uint = 0
+
+    while ti < tlen {
+        if pi < plen {
+            let pc = @ptrv(pat, u8, pi)
+            if pc == '*' {
+                while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+                if pi == plen : return true
+                star_p = pi
+                star_t = ti
+                continue
+            }
+            if pc == '?' {
+                pi++
+                ti++
+                continue
+            }
+            if pc == '[' {
+                let end_br = pi + 1
+                if end_br < plen && (@ptrv(pat, u8, end_br) == '!' || @ptrv(pat, u8, end_br) == '^') : end_br++
+                if end_br < plen && @ptrv(pat, u8, end_br) == ']' : end_br++
+                while end_br < plen && @ptrv(pat, u8, end_br) != ']' : end_br++
+                if end_br < plen {
+                    let ch = @ptrv(txt, u8, ti)
+                    let cmp_ch = ic ? ascii_lower_byte(ch) : ch
+                    let k = pi + 1
+                    let neg = false
+                    if k < end_br && (@ptrv(pat, u8, k) == '!' || @ptrv(pat, u8, k) == '^') {
+                        neg = true
+                        k++
+                    }
+                    let matched = false
+                    while k < end_br {
+                        let lo = @ptrv(pat, u8, k)
+                        let lo_c = ic ? ascii_lower_byte(lo) : lo
+                        if k + 2 < end_br && @ptrv(pat, u8, k + 1) == '-' {
+                            let hi = @ptrv(pat, u8, k + 2)
+                            let hi_c = ic ? ascii_lower_byte(hi) : hi
+                            if cmp_ch >= lo_c && cmp_ch <= hi_c : matched = true
+                            k += 3
+                        } else {
+                            if cmp_ch == lo_c : matched = true
+                            k++
+                        }
+                    }
+                    if matched != neg {
+                        pi = end_br + 1
+                        ti++
+                        continue
+                    }
+                }
+            } else {
+                let target = pc
+                let next_p = pi + 1
+                if pc == '\\' && pi + 1 < plen {
+                    target = @ptrv(pat, u8, pi + 1)
+                    next_p = pi + 2
+                }
+                let tc = @ptrv(txt, u8, ti)
+                let eq = ic ? (ascii_lower_byte(tc) == ascii_lower_byte(target)) : (tc == target)
+                if eq {
+                    pi = next_p
+                    ti++
+                    continue
+                }
+            }
+        }
+
+        if star_p != uint.$max {
+            star_t++
+            ti = star_t
+            pi = star_p
+            continue
+        }
+        return false
+    }
+
+    while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+    return pi == plen
+}
+
+class SingleMatcher {
+    + kind: MatcherKind (MatcherKind.all)
+    + ignore_case: bool (false)
+    + lit: String ("") // lowercased if ignore_case
+    + raw_glob: String ("")
+    + base_regex: ?regex.Regex (null)
+    + shared_regex: ?regex.Regex (null)
+
+    + static fn build(pat: String, mode: PatternMode, case_mode: CaseMode) (SingleMatcher, ?String) {
+        let ic = case_mode == CaseMode.insensitive || (case_mode == CaseMode.smart && !has_uppercase_ascii(pat))
+        let m = SingleMatcher { ignore_case: ic }
+
+        if pat.bytes == 0 {
+            m.kind = MatcherKind.all
+            return (m, null)
+        }
+
+        if mode == PatternMode.exact {
+            m.kind = MatcherKind.exact
+            m.lit = ic ? pat.lower() : pat
+            return (m, null)
+        }
+
+        if mode == PatternMode.fixed {
+            m.kind = MatcherKind.literal
+            m.lit = ic ? pat.lower() : pat
+            return (m, null)
+        }
+
+        if mode == PatternMode.glob {
+            if pat == "*" || pat == "**" {
+                m.kind = MatcherKind.all
+                return (m, null)
+            }
+            // Fast specializations for common globs like `*.valk` or `test_*`
+            let no_meta_rest = true
+            if pat.bytes >= 2 && pat.get(0) == '*' {
+                let rest = pat.range(1, pat.bytes - 1)
+                let i: uint = 0
+                while i < rest.bytes {
+                    let b = rest.get(i)
+                    if b == '*' || b == '?' || b == '[' || b == '\\' { no_meta_rest = false; break }
+                    i++
+                }
+                if no_meta_rest {
+                    m.kind = MatcherKind.suffix
+                    m.lit = ic ? rest.lower() : rest
+                    return (m, null)
+                }
+            }
+            if pat.bytes >= 2 && pat.get(pat.bytes - 1) == '*' {
+                let rest = pat.range(0, pat.bytes - 1)
+                no_meta_rest = true
+                let i: uint = 0
+                while i < rest.bytes {
+                    let b = rest.get(i)
+                    if b == '*' || b == '?' || b == '[' || b == '\\' { no_meta_rest = false; break }
+                    i++
+                }
+                if no_meta_rest {
+                    m.kind = MatcherKind.prefix
+                    m.lit = ic ? rest.lower() : rest
+                    return (m, null)
+                }
+            }
+            m.kind = MatcherKind.glob
+            m.raw_glob = pat
+            return (m, null)
+        }
+
+        // Regex mode
+        if pat == "." || pat == ".*" {
+            m.kind = MatcherKind.all
+            return (m, null)
+        }
+        if is_pure_literal_regex(pat) {
+            m.kind = MatcherKind.literal
+            m.lit = ic ? pat.lower() : pat
+            return (m, null)
+        }
+        // Fast prefix `^foo` or suffix `foo$` literal regexes!
+        if pat.bytes >= 2 && pat.get(0) == '^' && is_pure_literal_regex(pat.range(1, pat.bytes - 1)) {
+            let rest = pat.range(1, pat.bytes - 1)
+            m.kind = MatcherKind.prefix
+            m.lit = ic ? rest.lower() : rest
+            return (m, null)
+        }
+        if pat.bytes >= 2 && pat.get(pat.bytes - 1) == '$' && is_pure_literal_regex(pat.range(0, pat.bytes - 1)) {
+            let rest = pat.range(0, pat.bytes - 1)
+            m.kind = MatcherKind.suffix
+            m.lit = ic ? rest.lower() : rest
+            return (m, null)
+        }
+
+        let flags = ic ? "i" : ""
+        let re = regex.Regex.new(pat, flags) ! {
+            return (m, "vfind: invalid regex: " + pat)
+        }
+        m.kind = MatcherKind.regex_full
+        m.base_regex = re
+        return (m, null)
+    }
+
+    + fn clone_for_worker() SingleMatcher {
+        return SingleMatcher {
+            kind: this.kind
+            ignore_case: this.ignore_case
+            lit: this.lit
+            raw_glob: this.raw_glob
+            base_regex: null
+            shared_regex: isset(this.base_regex) ? this.base_regex : this.shared_regex
+        }
+    }
+
+    fn ensure_regex() ?regex.Regex $inline {
+        let re = this.base_regex
+        if isset(re) : return re
+        let sr = this.shared_regex
+        if !isset(sr) : return null
+        let c = sr.clone()
+        this.base_regex = c
+        return c
+    }
+
+    + fn matches(data: ptr, len: uint) bool $inline {
+        let k = this.kind
+        if k == MatcherKind.all : return true
+        if k == MatcherKind.literal {
+            return contains_bytes(data, len, this.lit.data, this.lit.bytes, this.ignore_case)
+        }
+        if k == MatcherKind.suffix {
+            let n = this.lit.bytes
+            if len < n : return false
+            return equals_bytes_ic(data.@offset(len - n), this.lit.data, n, this.ignore_case)
+        }
+        if k == MatcherKind.prefix {
+            let n = this.lit.bytes
+            if len < n : return false
+            return equals_bytes_ic(data, this.lit.data, n, this.ignore_case)
+        }
+        if k == MatcherKind.exact {
+            if len != this.lit.bytes : return false
+            return equals_bytes_ic(data, this.lit.data, len, this.ignore_case)
+        }
+        if k == MatcherKind.glob {
+            return glob_match_bytes(this.raw_glob.data, this.raw_glob.bytes, data, len, this.ignore_case)
+        }
+        let re = this.ensure_regex()
+        if !isset(re) : return false
+        let view: local &[u8] = [u8]{ owner: null, data: data.@cast(*[u8]), length: len }
+        return re.is_match(view)
+    }
+}
+
+class ExcludeRule {
+    + pat: String
+    + dir_only: bool
+    + has_slash: bool
+}
+
+class FindMatcher {
+    + primary: SingleMatcher
+    + and_matchers: Array[SingleMatcher] (.{})
+    + has_regex: bool (false)
+    + ext_dots: Array[String] (.{}) // pre-formatted ".ext" lowercased for zero-alloc suffix check
+    + excludes: Array[ExcludeRule] (.{})
+    + has_exclude_slash: bool (false)
+
+    + static fn build(opts: CliOptions) (FindMatcher, ?String) {
+        let p, err = SingleMatcher.build(opts.has_pattern ? opts.pattern : "", opts.pattern_mode, opts.case_mode)
+        if isset(err) : return (FindMatcher { primary: p }, err)
+
+        let fm = FindMatcher {
+            primary: p
+            has_regex: p.kind == MatcherKind.regex_full
+        }
+
+        each opts.and_patterns as ap {
+            let am, aerr = SingleMatcher.build(ap, opts.pattern_mode, opts.case_mode)
+            if isset(aerr) : return (fm, aerr)
+            if am.kind == MatcherKind.regex_full : fm.has_regex = true
+            fm.and_matchers.append(am)
+        }
+
+        each opts.extensions as e {
+            fm.ext_dots.append("." + e)
+        }
+
+        each opts.excludes as ex {
+            let pat = ex
+            let dir_only = false
+            while pat.bytes > 0 && pat.get(pat.bytes - 1) == '/' {
+                dir_only = true
+                pat = pat.range(0, pat.bytes - 1)
+            }
+            if pat.bytes > 0 && pat.get(0) == '/' : pat = pat.range(1, pat.bytes - 1)
+            if pat.bytes == 0 : continue
+            let has_sl = pat.contains("/")
+            if has_sl : fm.has_exclude_slash = true
+            fm.excludes.append(ExcludeRule { pat: pat, dir_only: dir_only, has_slash: has_sl })
+        }
+
+        return (fm, null)
+    }
+
+    + fn clone_for_worker() FindMatcher {
+        let ands = Array[SingleMatcher]{}
+        each this.and_matchers as am : ands.append(am.clone_for_worker())
+        return FindMatcher {
+            primary: this.primary.clone_for_worker()
+            and_matchers: ands
+            has_regex: this.has_regex
+            ext_dots: this.ext_dots
+            excludes: this.excludes
+            has_exclude_slash: this.has_exclude_slash
+        }
+    }
+
+    + fn is_excluded(rel_p: ptr, rel_len: uint, leaf_p: ptr, leaf_len: uint, is_dir: bool) bool $inline {
+        if this.excludes.length == 0 : return false
+        let i: uint = 0
+        while i < this.excludes.length {
+            let r = this.excludes[i]
+            i++
+            if r.dir_only && !is_dir : continue
+            if r.has_slash {
+                if glob_match_bytes(r.pat.data, r.pat.bytes, rel_p, rel_len, false) : return true
+            } else {
+                if glob_match_bytes(r.pat.data, r.pat.bytes, leaf_p, leaf_len, false) : return true
+            }
+        }
+        return false
+    }
+
+    + fn ext_matches(leaf_p: ptr, leaf_len: uint) bool $inline {
+        if this.ext_dots.length == 0 : return true
+        let i: uint = 0
+        while i < this.ext_dots.length {
+            let d = this.ext_dots[i]
+            let n = d.bytes
+            if leaf_len > n {
+                if equals_bytes_ic(leaf_p.@offset(leaf_len - n), d.data, n, true) : return true
+            }
+            i++
+        }
+        return false
+    }
+
+    + fn name_matches(data: ptr, len: uint) bool $inline {
+        if !this.primary.matches(data, len) : return false
+        if this.and_matchers.length == 0 : return true
+        let i: uint = 0
+        while i < this.and_matchers.length {
+            if !this.and_matchers[i].matches(data, len) : return false
+            i++
+        }
+        return true
+    }
+}
+
+// Expand fd format/exec placeholders: {}, {/}, {//}, {.}, {/.}, {{, }}
++ fn expand_template(tpl: String, path: String, out: ByteBuffer) {
+    let i: uint = 0
+    while i < tpl.bytes {
+        let ch = tpl.get(i)
+        if ch == '{' && i + 1 < tpl.bytes {
+            let nxt = tpl.get(i + 1)
+            if nxt == '{' { out.write_byte('{'); i += 2; continue }
+            if nxt == '}' { out.write_string(path); i += 2; continue }
+            if nxt == '/' && i + 2 < tpl.bytes && tpl.get(i + 2) == '}' {
+                // {/} basename
+                let sl = last_slash(path)
+                out.write_string(sl < path.bytes ? path.range(sl + 1, path.bytes - sl - 1) : path)
+                i += 3
+                continue
+            }
+            if nxt == '/' && i + 3 < tpl.bytes && tpl.get(i + 2) == '/' && tpl.get(i + 3) == '}' {
+                // {//} parent dir
+                let sl = last_slash(path)
+                if sl == path.bytes : out.write_string(".")
+                else if sl == 0 : out.write_string("/")
+                else : out.write_string(path.range(0, sl))
+                i += 4
+                continue
+            }
+            if nxt == '.' && i + 2 < tpl.bytes && tpl.get(i + 2) == '}' {
+                // {.} path without extension
+                out.write_string(strip_ext(path))
+                i += 3
+                continue
+            }
+            if nxt == '/' && i + 3 < tpl.bytes && tpl.get(i + 2) == '.' && tpl.get(i + 3) == '}' {
+                // {/.} basename without extension
+                let sl = last_slash(path)
+                let base = sl < path.bytes ? path.range(sl + 1, path.bytes - sl - 1) : path
+                out.write_string(strip_ext(base))
+                i += 4
+                continue
+            }
+        }
+        if ch == '}' && i + 1 < tpl.bytes && tpl.get(i + 1) == '}' {
+            out.write_byte('}')
+            i += 2
+            continue
+        }
+        out.write_byte(ch)
+        i++
+    }
+}
+
+fn last_slash(p: String) uint {
+    let end = p.bytes
+    while end > 1 && p.get(end - 1) == '/' : end--
+    let i = end
+    while i > 0 {
+        i--
+        if p.get(i) == '/' : return i
+    }
+    return p.bytes
+}
+
+fn strip_ext(p: String) String {
+    let sl = last_slash(p)
+    let start = sl < p.bytes ? sl + 1 : 0
+    let i = p.bytes
+    while i > start + 1 {
+        i--
+        if p.get(i) == '.' : return p.range(0, i)
+    }
+    return p
+}

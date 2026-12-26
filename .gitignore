@@ -3,6 +3,10 @@ vgrep-bin
 vgrep-portable
 vgrep-debug
 /vgrep/vgrep
+vfind-bin
+vfind-portable
+vfind-debug
+/vfind/vfind
 /bin/
 /out/
 *.o
