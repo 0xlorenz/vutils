@@ -1,0 +1,2886 @@
+@unsafe
+
+use valk.core
+use valk.fs
+use valk.mem
+use valk.sync
+use valk.thread
+use valk.time
+
+value READ_BLOCK (65536)          // 64 KiB single-read fast path (matches rg binary check window)
+value STREAM_CHUNK (262144)       // 256 KiB L2-resident streaming buffer (allocated lazily)
+value DENT_BUF_SIZE (32768)       // 32 KiB getdents64 buffer (stays below glibc mmap threshold!)
+value OUT_FLUSH_CAP (32768)       // 32 KiB per-worker output buffer (below glibc mmap threshold)
+value HUGE_FILE_MIN (2097152)     // 2 MiB threshold for parallel single-file search
+value PAR_BATCH_FILES (32)        // mini-batch size for large flat directories
+value MAX_WALK_DEPTH (4096)
+
+// ============================================================================
+// Per-worker reusable buffers (zero GC allocations in hot file loop!)
+// ============================================================================
+class WorkerState {
+    + opts: CliOptions
+    + eng: SearchEngine
+    + filter: FileFilter
+    + read_buf: ptr
+    + read_cap: uint
+    + dent_buf: ptr
+    + out_buf: ByteBuffer
+    + out_mutex: ?atomic core.Mutex (null)
+
+    // Local stats (merged into shared stats on exit)
+    + matched_any: bool (false)
+    + had_error: bool (false)
+    + files_searched: uint (0)
+    + files_matched: uint (0)
+    + lines_matched: uint (0)
+    + submatches_matched: uint (0)
+    + bytes_searched: uint (0)
+    + bytes_printed: uint (0)
+
+    // Per-worker Linux io_uring batch reader (lazy-initialized)
+    + uring: UringBatcher (UringBatcher {})
+
+    + static fn new(opts: CliOptions, eng: SearchEngine, filter: FileFilter, out_mutex: ?atomic core.Mutex) WorkerState {
+        let rcap = opts.mode == OutputMode.files_only ? 8192.to(uint) : READ_BLOCK
+        let ocap: uint = opts.quiet ? 0 : 1024
+        return WorkerState {
+            opts: opts
+            eng: eng
+            filter: filter
+            read_buf: mem.alloc(rcap + 64)
+            read_cap: rcap
+            dent_buf: mem.alloc(DENT_BUF_SIZE)
+            out_buf: ByteBuffer.new(ocap)
+            out_mutex: out_mutex
+        }
+    }
+
+    + fn ensure_stream_buf() {
+        if this.read_cap < STREAM_CHUNK {
+            let nb = mem.alloc(STREAM_CHUNK + 64)
+            mem.copy_bytes(this.read_buf, nb, this.read_cap)
+            mem.free(this.read_buf)
+            this.read_buf = nb
+            this.read_cap = STREAM_CHUNK
+        }
+    }
+
+    + fn free_buffers() {
+        this.uring.close()
+        mem.free(this.read_buf)
+        mem.free(this.dent_buf)
+    }
+
+    + fn flush_out(force: bool) {
+        let len = this.out_buf.length
+        if len == 0 : return
+        if !force && len < OUT_FLUSH_CAP : return
+        let m = this.out_mutex
+        if isset(m) {
+            m.lock()
+            sys_write_all(1, this.out_buf.data, len)
+            m.unlock()
+        } else {
+            sys_write_all(1, this.out_buf.data, len)
+        }
+        this.out_buf.clear()
+    }
+
+    + fn emit_error(msg: String) {
+        this.had_error = true
+        if this.opts.no_messages : return
+        let line = "vgrep: " + msg + "\n"
+        let m = this.out_mutex
+        if isset(m) {
+            m.lock()
+            sys_write_all(2, line.data, line.bytes)
+            m.unlock()
+        } else {
+            sys_write_all(2, line.data, line.bytes)
+        }
+    }
+}
+
+// ============================================================================
+// Shared atomic counters for parallel walk (cache-line padded to prevent false sharing)
+// ============================================================================
+class AtomicWalkStats {
+    + active_jobs: int (0)
+    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
+    + idle_workers: int (0)
+    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
+    + overflow_count: int (0)
+    _r0: int (0); _r1: int (0); _r2: int (0); _r3: int (0); _r4: int (0); _r5: int (0); _r6: int (0)
+    + finished_workers: int (0)
+    _s0: int (0); _s1: int (0); _s2: int (0); _s3: int (0); _s4: int (0); _s5: int (0); _s6: int (0)
+    + stop_flag: bool (false)
+    + done: bool (false)
+    + matched_any: bool (false)
+    + had_error: bool (false)
+    + files_searched: uint (0)
+    + files_matched: uint (0)
+    + lines_matched: uint (0)
+    + submatches_matched: uint (0)
+    + bytes_searched: uint (0)
+    + bytes_printed: uint (0)
+}
+
+// ============================================================================
+// Immutable read-only config pinned via Lock (calls gc.share() once on main thread
+// so every worker reads opts/eng/filter/root_ig directly by pointer with ZERO copies!)
+// ============================================================================
+class SharedRunContext {
+    + opts: CliOptions
+    + eng: SearchEngine
+    + filter: FileFilter
+    + root_ig: IgnoreNode
+}
+
+// ============================================================================
+// Lock-free Chase-Lev work-stealing deque + raw packed directory/batch jobs
+// Zero Lock[SharedQueue] contention, zero String/GC allocations per directory!
+// ============================================================================
+value DEQUE_CAP (1024)
+value DEQUE_MASK (1023)
+value JOB_DIR (1)
+value JOB_BATCH (2)
+
+class WorkDeque {
+    + top: int (0)
+    _p0: int (0); _p1: int (0); _p2: int (0); _p3: int (0); _p4: int (0); _p5: int (0); _p6: int (0)
+    + bottom: int (0)
+    _q0: int (0); _q1: int (0); _q2: int (0); _q3: int (0); _q4: int (0); _q5: int (0); _q6: int (0)
+    + ring_addr: uint (0)
+}
+
+fn deque_push(d: atomic WorkDeque, item: uint) bool $inline {
+    let b = atomic_load(d.bottom)
+    let t = atomic_load(d.top)
+    if b - t >= DEQUE_CAP : return false
+    let ring = atomic_load(d.ring_addr).@cast(ptr)
+    @ptrv(ring, uint, (b & DEQUE_MASK).to(uint)) = item
+    atomic_store(d.bottom, b + 1)
+    return true
+}
+
+fn deque_pop(d: atomic WorkDeque) uint $inline {
+    let b = atomic_load(d.bottom) - 1
+    atomic_store(d.bottom, b)
+    let t = atomic_load(d.top)
+    if t <= b {
+        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let item = @ptrv(ring, uint, (b & DEQUE_MASK).to(uint))
+        if t == b {
+            if !atomic_cas(d.top, t, t + 1) : item = 0
+            atomic_store(d.bottom, t + 1)
+        }
+        return item
+    }
+    atomic_store(d.bottom, t)
+    return 0
+}
+
+fn deque_steal(d: atomic WorkDeque) uint $inline {
+    let t = atomic_load(d.top)
+    let b = atomic_load(d.bottom)
+    if t < b {
+        let ring = atomic_load(d.ring_addr).@cast(ptr)
+        let item = @ptrv(ring, uint, (t & DEQUE_MASK).to(uint))
+        if atomic_cas(d.top, t, t + 1) : return item
+    }
+    return 0
+}
+
+// Packed RawDirJob header followed inline by: path\0 + disp + rel
+struct RawDirJob {
+    kind: u8
+    in_repo: u8
+    _pad0: u16
+    path_len: u32
+    disp_len: u32
+    rel_len: u32
+    depth: uint
+    ig_addr: uint
+    root_dev: uint
+}
+
+// Packed RawFileBatch header followed inline by: dir_path\0 + disp + file_count * (u32 len + bytes + '\0')
+struct RawFileBatch {
+    kind: u8
+    _pad0: u8
+    _pad1: u16
+    dir_path_len: u32
+    disp_len: u32
+    file_count: u32
+    names_total: uint
+}
+
+fn alloc_raw_dir_job_child(
+    parent_path_p: ptr,
+    parent_path_len: uint,
+    parent_disp_p: ptr,
+    parent_disp_len: uint,
+    parent_rel_p: ptr,
+    parent_rel_len: uint,
+    leaf_p: ptr,
+    leaf_len: uint,
+    depth: uint,
+    in_repo: bool,
+    ig_addr: uint,
+    root_dev: uint
+) uint {
+    let is_slash_root = parent_path_len == 1 && @ptrv(parent_path_p, u8, 0) == '/'
+    let path_len = is_slash_root ? (1 + leaf_len) : (parent_path_len + 1 + leaf_len)
+    let disp_len = parent_disp_len + leaf_len + 1
+    let rel_len = parent_rel_len > 0 ? (parent_rel_len + 1 + leaf_len) : leaf_len
+
+    let hdr = size_of(RawDirJob)
+    let total = hdr + path_len + 1 + disp_len + rel_len
+    let p = mem.alloc(total)
+    let j = p.@cast(*RawDirJob)
+    j.kind = JOB_DIR
+    j.in_repo = in_repo ? 1 : 0
+    j._pad0 = 0
+    j.path_len = path_len.to(u32)
+    j.disp_len = disp_len.to(u32)
+    j.rel_len = rel_len.to(u32)
+    j.depth = depth
+    j.ig_addr = ig_addr
+    j.root_dev = root_dev
+
+    let dst = p.@offset(hdr)
+    // Write path + '\0'
+    if is_slash_root {
+        @ptrv(dst, u8, 0) = '/'
+        mem.copy_bytes(leaf_p, dst.@offset(1), leaf_len)
+    } else {
+        mem.copy_bytes(parent_path_p, dst, parent_path_len)
+        @ptrv(dst, u8, parent_path_len) = '/'
+        mem.copy_bytes(leaf_p, dst.@offset(parent_path_len + 1), leaf_len)
+    }
+    @ptrv(dst, u8, path_len) = 0
+
+    // Write disp (parent_disp + leaf + '/')
+    let dd = dst.@offset(path_len + 1)
+    if parent_disp_len > 0 : mem.copy_bytes(parent_disp_p, dd, parent_disp_len)
+    mem.copy_bytes(leaf_p, dd.@offset(parent_disp_len), leaf_len)
+    @ptrv(dd, u8, parent_disp_len + leaf_len) = '/'
+
+    // Write rel (parent_rel + '/' + leaf, or leaf)
+    let rd = dd.@offset(disp_len)
+    if parent_rel_len > 0 {
+        mem.copy_bytes(parent_rel_p, rd, parent_rel_len)
+        @ptrv(rd, u8, parent_rel_len) = '/'
+        mem.copy_bytes(leaf_p, rd.@offset(parent_rel_len + 1), leaf_len)
+    } else {
+        mem.copy_bytes(leaf_p, rd, leaf_len)
+    }
+
+    return p.@cast(uint)
+}
+
+fn raw_put_u32(p: ptr, v: u32) $inline {
+    @ptrv(p, u8, 0) = (v & 0xff).to(u8)
+    @ptrv(p, u8, 1) = ((v >> 8) & 0xff).to(u8)
+    @ptrv(p, u8, 2) = ((v >> 16) & 0xff).to(u8)
+    @ptrv(p, u8, 3) = ((v >> 24) & 0xff).to(u8)
+}
+
+fn raw_get_u32(p: ptr) uint $inline {
+    return @ptrv(p, u8, 0).to(uint)
+        | (@ptrv(p, u8, 1).to(uint) << 8)
+        | (@ptrv(p, u8, 2).to(uint) << 16)
+        | (@ptrv(p, u8, 3).to(uint) << 24)
+}
+
+fn alloc_raw_file_batch(
+    dir_path_p: ptr,
+    dir_path_len: uint,
+    disp_p: ptr,
+    disp_len: uint,
+    names_ptr: ptr,
+    entries: Array[ListedEntry],
+    start_i: uint,
+    end_i: uint
+) uint {
+    let names_total: uint = 0
+    let bi = start_i
+    while bi < end_i {
+        names_total += 4 + entries[bi].name_len + 1
+        bi++
+    }
+    let hdr = size_of(RawFileBatch)
+    let total = hdr + dir_path_len + 1 + disp_len + names_total
+    let p = mem.alloc(total)
+    let b = p.@cast(*RawFileBatch)
+    b.kind = JOB_BATCH
+    b._pad0 = 0
+    b._pad1 = 0
+    b.dir_path_len = dir_path_len.to(u32)
+    b.disp_len = disp_len.to(u32)
+    b.file_count = (end_i - start_i).to(u32)
+    b.names_total = names_total
+
+    let dp = p.@offset(hdr)
+    mem.copy_bytes(dir_path_p, dp, dir_path_len)
+    @ptrv(dp, u8, dir_path_len) = 0
+
+    let disp_dst = dp.@offset(dir_path_len + 1)
+    if disp_len > 0 : mem.copy_bytes(disp_p, disp_dst, disp_len)
+
+    let nd = disp_dst.@offset(disp_len)
+    let off: uint = 0
+    bi = start_i
+    while bi < end_i {
+        let fe = entries[bi]
+        raw_put_u32(nd.@offset(off), fe.name_len.to(u32))
+        off += 4
+        mem.copy_bytes(names_ptr.@offset(fe.name_off), nd.@offset(off), fe.name_len)
+        off += fe.name_len
+        @ptrv(nd, u8, off) = 0
+        off++
+        bi++
+    }
+    return p.@cast(uint)
+}
+
+// ============================================================================
+// Search a buffer already in memory (single-read fast path or whole file)
+// Returns (matched, matched_lines, submatches)
+// ============================================================================
+fn emit_binary_match(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, len: uint, nul_at: uint, opts: CliOptions, eng: SearchEngine) (bool, uint, uint) {
+    if !opts.quiet {
+        if opts.json_mode {
+            let before = w.out_buf.length
+            json_emit_begin(w.out_buf, path_ptr, path_len)
+            let printed = w.out_buf.length - before
+            json_emit_end(w.out_buf, path_ptr, path_len, 0, len, printed, 0, 0, true, nul_at)
+            w.bytes_printed += w.out_buf.length - before
+        } else if opts.mode == OutputMode.files_with_matches {
+            write_path_line(w.out_buf, path_ptr, path_len, opts)
+        } else if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
+            let cnt = buffer_count_matches(eng, data, len, opts.mode == OutputMode.count_matches, opts.max_count)
+            write_count_line(w.out_buf, path_ptr, path_len, cnt, opts)
+        } else if opts.mode == OutputMode.normal {
+            let notice = "binary file matches (found \"\\0\" byte around offset " + nul_at.to_string() + ")\n"
+            if opts.show_filename {
+                write_raw_bytes(w.out_buf, path_ptr, path_len)
+                w.out_buf.write_string(": ")
+            }
+            w.out_buf.write_string(notice)
+        }
+    }
+    return (true, 1, 1)
+}
+
+fn search_whole_buffer(w: WorkerState, path_ptr: ptr, path_len: uint, data: ptr, len: uint, is_explicit: bool) (bool, uint, uint) {
+    let opts = w.opts
+    let eng = w.eng
+
+    // Defer binary NUL scan until a match is actually found!
+    // Cuts memory traffic in half on 99%+ of non-matching files.
+    // Eager NUL check is only needed when 0-match files can still emit output (-v, --files-without-match, --include-zero).
+    let eager_nul = !opts.text_mode && (opts.invert_match || opts.mode == OutputMode.files_without_match || opts.include_zero)
+    if eager_nul {
+        let chk_len = len < READ_BLOCK ? len : READ_BLOCK
+        let nul_at = simd_find_nul(data, 0, chk_len)
+        if nul_at < chk_len {
+            if !is_explicit && !opts.binary_mode : return (false, 0, 0)
+            let has = buffer_has_any_match(eng, data, len)
+            if !has : return (false, 0, 0)
+            return emit_binary_match(w, path_ptr, path_len, data, len, nul_at, opts, eng)
+        }
+    }
+
+    let check_nul = !opts.text_mode && !eager_nul
+
+    if opts.quiet {
+        let has = buffer_has_any_match(eng, data, len)
+        if !has : return (false, 0, 0)
+        if check_nul {
+            let chk_len = len < READ_BLOCK ? len : READ_BLOCK
+            if simd_find_nul(data, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
+        }
+        return (true, 1, 1)
+    }
+
+    if !opts.json_mode && opts.mode == OutputMode.files_with_matches {
+        let has = buffer_has_any_match(eng, data, len)
+        if !has : return (false, 0, 0)
+        if check_nul {
+            let chk_len = len < READ_BLOCK ? len : READ_BLOCK
+            if simd_find_nul(data, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
+        }
+        write_path_line(w.out_buf, path_ptr, path_len, opts)
+        return (true, 1, 1)
+    }
+
+    if !opts.json_mode && opts.mode == OutputMode.files_without_match {
+        let has = buffer_has_any_match(eng, data, len)
+        if !has : write_path_line(w.out_buf, path_ptr, path_len, opts)
+        return (!has, !has ? 1 : 0, 0)
+    }
+
+    if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) {
+        let cnt = buffer_count_matches(eng, data, len, opts.mode == OutputMode.count_matches, opts.max_count)
+        if cnt > 0 && check_nul {
+            let chk_len = len < READ_BLOCK ? len : READ_BLOCK
+            if simd_find_nul(data, 0, chk_len) < chk_len && !is_explicit && !opts.binary_mode : return (false, 0, 0)
+        }
+        if cnt > 0 || opts.include_zero {
+            write_count_line(w.out_buf, path_ptr, path_len, cnt, opts)
+        }
+        return (cnt > 0, cnt, cnt)
+    }
+
+    // Normal / vimgrep / -o / context / --json output
+    let t0 = opts.json_mode ? time.mono_ns() : 0
+    let before_len = w.out_buf.length
+    let lines, subs, started = search_slice_emit(eng, opts, path_ptr, path_len, data, len, 1, 0, false, 0, w.out_buf)
+    if lines > 0 && check_nul {
+        let chk_len = len < READ_BLOCK ? len : READ_BLOCK
+        let nul_at = simd_find_nul(data, 0, chk_len)
+        if nul_at < chk_len {
+            w.out_buf.truncate(before_len)
+            if !is_explicit && !opts.binary_mode : return (false, 0, 0)
+            return emit_binary_match(w, path_ptr, path_len, data, len, nul_at, opts, eng)
+        }
+    }
+    if opts.json_mode {
+        if started {
+            let printed_so_far = w.out_buf.length - before_len
+            let elapsed = time.mono_ns() - t0
+            json_emit_end(w.out_buf, path_ptr, path_len, elapsed, len, printed_so_far, lines, subs, false, 0)
+            w.bytes_printed += w.out_buf.length - before_len
+        }
+    } else if started && opts.show_heading && opts.show_filename && w.out_buf.length > before_len {
+        w.out_buf.write_byte('\n')
+    }
+    return (lines > 0, lines, subs)
+}
+
+fn write_path_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: CliOptions) $inline {
+    if opts.use_color : out.write_string(ANSI_PATH)
+    write_raw_bytes(out, path_ptr, path_len)
+    if opts.use_color : out.write_string(ANSI_RESET)
+    out.write_byte(opts.null_sep ? 0 : '\n')
+}
+
+fn write_path_parts(out: ByteBuffer, prefix_ptr: ptr, prefix_len: uint, leaf_ptr: ptr, leaf_len: uint, opts: CliOptions) $inline {
+    if opts.use_color : out.write_string(ANSI_PATH)
+    if prefix_len > 0 : write_raw_bytes(out, prefix_ptr, prefix_len)
+    write_raw_bytes(out, leaf_ptr, leaf_len)
+    if opts.use_color : out.write_string(ANSI_RESET)
+    out.write_byte(opts.null_sep ? 0 : '\n')
+}
+
+fn write_count_line(out: ByteBuffer, path_ptr: ptr, path_len: uint, cnt: uint, opts: CliOptions) $inline {
+    if opts.show_filename {
+        if opts.use_color : out.write_string(ANSI_PATH)
+        write_raw_bytes(out, path_ptr, path_len)
+        if opts.use_color : out.write_string(ANSI_RESET)
+        out.write_byte(opts.null_sep ? 0 : ':')
+    }
+    out.write_uint_ascii(cnt)
+    out.write_byte('\n')
+}
+
+// ============================================================================
+// Linux fast file reader:
+// 1. Single 64 KiB read on warm buffer -> if n < 65536, DONE in 1 open + 1 read!
+// 2. If n == 65536: check NUL immediately; if binary skip without reading rest!
+// 3. Read up to 256 KiB; if still not EOF, stream in 256 KiB L2-resident chunks!
+// ============================================================================
+#if OS == "linux"
+
+fn search_open_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, is_explicit: bool, stop_stats: ?atomic AtomicWalkStats) {
+    let opts = w.opts
+
+    // First read: 64 KiB directly into reusable worker buffer (zero memset, zero fstat!)
+    let n1 = sys_read(fd, w.read_buf, READ_BLOCK)
+    if n1 < 0 {
+        w.emit_error(String.copy_from_ptr(path_ptr, path_len) + ": read error")
+        return
+    }
+    let got1 = n1.to(uint)
+    w.files_searched++
+
+    // -z / --search-zip: auto-detect gzip / zstd magic bytes and stream-decompress in process!
+    if opts.search_zip && got1 >= 2 {
+        let fmt = detect_compressed_format(w.read_buf, got1)
+        if isset(fmt) {
+            let pass_fd = got1 < READ_BLOCK ? -1 : fd
+            search_compressed_stream(w, fmt, w.read_buf, got1, pass_fd, path_ptr, path_len, is_explicit, stop_stats)
+            return
+        }
+    }
+
+    // Fast path (~95%+ of source files): entire file fit in one 64 KiB read!
+    if got1 < READ_BLOCK {
+        w.bytes_searched += got1
+        if got1 == 0 {
+            if !opts.json_mode && opts.mode == OutputMode.files_without_match {
+                write_path_line(w.out_buf, path_ptr, path_len, opts)
+                w.matched_any = true
+                w.files_matched++
+            } else if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) && opts.include_zero {
+                write_count_line(w.out_buf, path_ptr, path_len, 0, opts)
+            }
+            return
+        }
+        let matched, mlines, msubs = search_whole_buffer(w, path_ptr, path_len, w.read_buf, got1, is_explicit)
+        if matched {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += mlines
+            w.submatches_matched += msubs
+            if opts.quiet && isset(stop_stats) : atomic_store(stop_stats.stop_flag, true)
+        }
+        w.flush_out(false)
+        return
+    }
+
+    // File is >= 64 KiB! Check NUL right now before reading any more bytes!
+    if !opts.text_mode && !is_explicit && !opts.binary_mode {
+        if simd_find_nul(w.read_buf, 0, got1) < got1 {
+            w.bytes_searched += got1
+            return
+        }
+    }
+
+    // Fill the rest of the 256 KiB buffer (grow worker read_buf lazily only when file >= 64 KiB!)
+    w.ensure_stream_buf()
+    let filled = got1
+    while filled < STREAM_CHUNK {
+        let nr = sys_read(fd, w.read_buf.@offset(filled), STREAM_CHUNK - filled)
+        if nr <= 0 : break
+        filled += nr.to(uint)
+    }
+
+    // If entire file fit in 256 KiB, handle as a single whole buffer!
+    if filled < STREAM_CHUNK {
+        w.bytes_searched += filled
+        let matched, mlines, msubs = search_whole_buffer(w, path_ptr, path_len, w.read_buf, filled, is_explicit)
+        if matched {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += mlines
+            w.submatches_matched += msubs
+            if opts.quiet && isset(stop_stats) : atomic_store(stop_stats.stop_flag, true)
+        }
+        w.flush_out(false)
+        return
+    }
+
+    // Large file (>= 256 KiB): stream in 256 KiB L2-resident chunks rolling trailing partial line
+    stream_large_fd(w, fd, path_ptr, path_len, filled, is_explicit, stop_stats)
+}
+
+fn stream_large_fd(w: WorkerState, fd: i32, path_ptr: ptr, path_len: uint, initial_len: uint, is_explicit: bool, stop_stats: ?atomic AtomicWalkStats) {
+    let opts = w.opts
+    let eng = w.eng
+
+    // For files with -B/-A context, or explicit binary checks, mmap or grow buffer if possible
+    let cur_buf = w.read_buf
+    let cur_cap = w.read_cap
+    let owned_grow = false
+    let buf_len = initial_len
+    let base_line: uint = 1
+    let base_offset: uint = 0
+    let printed_heading = false
+    let total_matched_lines: uint = 0
+    let total_submatches: uint = 0
+    let total_file_bytes: uint = 0
+    let matched_any = false
+    let eof = false
+    let first_chunk = true
+    let t0 = opts.json_mode ? time.mono_ns() : 0
+    let json_printed_bytes: uint = 0
+
+    while buf_len > 0 || !eof {
+        // Determine complete-lines prefix to process
+        let proc_len = buf_len
+        if !eof {
+            let last_nl = simd_rfind_byte(cur_buf, 0, buf_len, '\n')
+            if last_nl < buf_len {
+                proc_len = last_nl + 1
+            } else {
+                // Single line exceeds current buffer capacity: grow buffer and keep reading
+                let new_cap = cur_cap * 2
+                let new_buf = mem.alloc(new_cap + 64)
+                mem.copy_bytes(cur_buf, new_buf, buf_len)
+                if owned_grow : mem.free(cur_buf)
+                cur_buf = new_buf
+                cur_cap = new_cap
+                owned_grow = true
+                while buf_len < cur_cap {
+                    let nr = sys_read(fd, cur_buf.@offset(buf_len), cur_cap - buf_len)
+                    if nr <= 0 { eof = true; break }
+                    buf_len += nr.to(uint)
+                }
+                continue
+            }
+        }
+
+        if first_chunk {
+            first_chunk = false
+            if !opts.text_mode && !is_explicit && !opts.binary_mode {
+                let chk = proc_len < READ_BLOCK ? proc_len : READ_BLOCK
+                if simd_find_nul(cur_buf, 0, chk) < chk {
+                    if owned_grow : mem.free(cur_buf)
+                    return
+                }
+            }
+        }
+
+        w.bytes_searched += proc_len
+        total_file_bytes += proc_len
+
+        if opts.quiet || (!opts.json_mode && (opts.mode == OutputMode.files_with_matches || opts.mode == OutputMode.files_without_match)) {
+            if buffer_has_any_match(eng, cur_buf, proc_len) {
+                matched_any = true
+                total_matched_lines = 1
+                total_submatches = 1
+                break
+            }
+        } else if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) {
+            let rem = opts.max_count > 0 ? (opts.max_count > total_matched_lines ? opts.max_count - total_matched_lines : 0) : 0
+            let c = buffer_count_matches(eng, cur_buf, proc_len, opts.mode == OutputMode.count_matches, rem)
+            if c > 0 {
+                matched_any = true
+                total_matched_lines += c
+                total_submatches += c
+                if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
+            }
+        } else {
+            let before_out = w.out_buf.length
+            let lines, subs, ph = search_slice_emit(eng, opts, path_ptr, path_len, cur_buf, proc_len, base_line, base_offset, printed_heading, total_matched_lines, w.out_buf)
+            printed_heading = ph
+            if opts.json_mode : json_printed_bytes += w.out_buf.length - before_out
+            if lines > 0 {
+                matched_any = true
+                total_matched_lines += lines
+                total_submatches += subs
+                if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
+            }
+            if opts.show_line_number {
+                base_line += simd_count_byte(cur_buf, 0, proc_len, '\n')
+            }
+            // Keep per-file output grouped atomically under --heading when parallel workers share stdout
+            if !(opts.show_heading && opts.show_filename && isset(w.out_mutex)) {
+                w.flush_out(false)
+            }
+        }
+
+        base_offset += proc_len
+        let carry = buf_len - proc_len
+        if carry > 0 {
+            mem.move_bytes(cur_buf.@offset(proc_len), cur_buf, carry)
+        }
+        buf_len = carry
+
+        if !eof {
+            while buf_len < cur_cap {
+                let nr = sys_read(fd, cur_buf.@offset(buf_len), cur_cap - buf_len)
+                if nr <= 0 { eof = true; break }
+                buf_len += nr.to(uint)
+            }
+        }
+    }
+
+    if owned_grow : mem.free(cur_buf)
+
+    if opts.quiet {
+        if matched_any {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched++
+            w.submatches_matched++
+            if isset(stop_stats) : atomic_store(stop_stats.stop_flag, true)
+        }
+        return
+    }
+
+    if opts.json_mode {
+        if printed_heading {
+            let end_before = w.out_buf.length
+            let elapsed = time.mono_ns() - t0
+            json_emit_end(w.out_buf, path_ptr, path_len, elapsed, total_file_bytes, json_printed_bytes, total_matched_lines, total_submatches, false, 0)
+            w.bytes_printed += json_printed_bytes + (w.out_buf.length - end_before)
+        }
+        if matched_any {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += total_matched_lines
+            w.submatches_matched += total_submatches
+        }
+        w.flush_out(false)
+        return
+    }
+
+    if opts.mode == OutputMode.files_with_matches {
+        if matched_any {
+            write_path_line(w.out_buf, path_ptr, path_len, opts)
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched++
+        }
+    } else if opts.mode == OutputMode.files_without_match {
+        if !matched_any {
+            write_path_line(w.out_buf, path_ptr, path_len, opts)
+            w.matched_any = true
+            w.files_matched++
+        }
+    } else if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
+        if total_matched_lines > 0 || opts.include_zero {
+            write_count_line(w.out_buf, path_ptr, path_len, total_matched_lines, opts)
+        }
+        if total_matched_lines > 0 {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += total_matched_lines
+        }
+    } else {
+        if printed_heading && opts.show_heading && opts.show_filename {
+            w.out_buf.write_byte('\n')
+        }
+        if matched_any {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += total_matched_lines
+        }
+    }
+    w.flush_out(false)
+}
+
+// ============================================================================
+// Parallel single-file search for explicit huge files (>= 2 MiB)!
+// Ripgrep is single-threaded on a single large file; we split the mapped (or
+// pread) file along line boundaries across all CPU cores!
+// ============================================================================
+class MatchChunk {
+    + start: uint
+    + end: uint
+    + rel_line: uint
+}
+
+class SingleFileSliceResult {
+    + slice_idx: uint
+    + matched: bool (false)
+    + matched_lines: uint (0)
+    + nl_count: uint (0)
+    + out_str: String ("")
+    + match_chunks: Array[MatchChunk] (.{})
+}
+
+class SingleFileShared {
+    + opts: CliOptions
+    + eng: SearchEngine
+    + file_path: String
+    + results: Array[SingleFileSliceResult] (.{})
+}
+
++ fn search_explicit_file_linux(path: String, opts: CliOptions, eng: SearchEngine, filter: FileFilter, raw_args: Array[String], out_mutex: ?atomic core.Mutex, stats_out: WorkerState, fast_exit_ok: bool (false)) {
+    let fd = sys_open_file(path.data_cstring.@cast(ptr))
+    if fd < 0 {
+        stats_out.emit_error(path + ": failed to open file")
+        return
+    }
+
+    let ok, kind, size, _, _ = sys_fstat_info(fd)
+
+    // Eligible for parallel single-file search: regular file >= 2 MiB, > 1 thread,
+    // no context lines (-A/-B/-C), no -m max_count, no -z, no --json, not --files-without-match
+    let maybe_parallel = ok && kind == KIND_REG && size >= HUGE_FILE_MIN
+        && !opts.search_zip && !opts.json_mode
+        && opts.before_context == 0 && opts.after_context == 0 && opts.max_count == 0
+        && opts.mode != OutputMode.files_without_match
+
+    if maybe_parallel {
+        let threads = resolve_thread_count(opts)
+        if opts.threads == 0 && threads > 8 : threads = 8
+        if threads > 1 {
+            if !opts.no_mmap {
+                let mapped = sys_mmap_ro(fd, size)
+                if isset(mapped) {
+                    let done = search_mapped_parallel(mapped, size, path, opts, eng, raw_args, threads, stats_out, fast_exit_ok)
+                    // Avoid ~1 ms cross-core TLB shootdown before _exit when this is the sole path
+                    if !done || !fast_exit_ok : sys_munmap(mapped, size)
+                    sys_close(fd)
+                    if done : return
+                    // Fallback to serial if binary NUL found in first 64 KiB
+                    let fd2 = sys_open_file(path.data_cstring.@cast(ptr))
+                    if fd2 >= 0 {
+                        search_open_fd(stats_out, fd2, path.data, path.bytes, true, null)
+                        sys_close(fd2)
+                    }
+                    return
+                }
+            }
+            // Parallel pread fallback when --no-mmap or mmap failed
+            let done = search_pread_parallel(fd, size, path, opts, eng, threads, stats_out)
+            sys_close(fd)
+            if done : return
+            let fd2 = sys_open_file(path.data_cstring.@cast(ptr))
+            if fd2 >= 0 {
+                search_open_fd(stats_out, fd2, path.data, path.bytes, true, null)
+                sys_close(fd2)
+            }
+            return
+        }
+    }
+
+    // Single-threaded mmap fast path for explicit medium/large files (zero kernel read copy!)
+    if ok && kind == KIND_REG && size >= READ_BLOCK && !opts.no_mmap && !opts.search_zip && (opts.use_mmap || size >= STREAM_CHUNK) {
+        let mapped = sys_mmap_ro(fd, size)
+        if isset(mapped) {
+            stats_out.files_searched++
+            stats_out.bytes_searched += size
+            let matched, mlines, msubs = search_whole_buffer(stats_out, path.data, path.bytes, mapped, size, true)
+            if matched {
+                stats_out.matched_any = true
+                stats_out.files_matched++
+                stats_out.lines_matched += mlines
+                stats_out.submatches_matched += msubs
+            }
+            stats_out.flush_out(false)
+            if !fast_exit_ok : sys_munmap(mapped, size)
+            sys_close(fd)
+            return
+        }
+    }
+
+    search_open_fd(stats_out, fd, path.data, path.bytes, true, null)
+    sys_close(fd)
+}
+
+fn run_mapped_slice(
+    mapped: ptr,
+    st: uint,
+    en: uint,
+    slice_i: uint,
+    num_slices: uint,
+    fpath: String,
+    lopts: CliOptions,
+    leng: SearchEngine,
+    stop_flag: atomic AtomicWalkStats
+) SingleFileSliceResult {
+    let slen = en - st
+    let slice_ptr = mapped.@offset(st)
+
+    let matched = false
+    let mlines: uint = 0
+    let nl_count: uint = 0
+    let out_str = ""
+    let mchunks = Array[MatchChunk]{}
+
+    if lopts.quiet || lopts.mode == OutputMode.files_with_matches {
+        if !atomic_load(stop_flag.stop_flag) {
+            if buffer_has_any_match(leng, slice_ptr, slen) {
+                matched = true
+                mlines = 1
+                atomic_store(stop_flag.stop_flag, true)
+            }
+        }
+    } else if lopts.mode == OutputMode.count || lopts.mode == OutputMode.count_matches {
+        mlines = buffer_count_matches(leng, slice_ptr, slen, lopts.mode == OutputMode.count_matches, 0)
+        matched = mlines > 0
+    } else if lopts.show_line_number {
+        // Single-pass L2-fused search + newline count!
+        // Processes 256 KiB line-aligned chunks so the search and newline count
+        // hit L2 cache back-to-back with only ONE RAM sweep and ONE thread pool!
+        let pos: uint = 0
+        let local_line: uint = 0
+        let need_total_nl = slice_i + 1 < num_slices
+        while pos < slen {
+            let chunk_end = pos + STREAM_CHUNK
+            if chunk_end >= slen {
+                chunk_end = slen
+            } else {
+                let nl = simd_find_byte(slice_ptr, chunk_end, slen, '\n')
+                chunk_end = nl < slen ? nl + 1 : slen
+            }
+            let clen = chunk_end - pos
+            let cptr = slice_ptr.@offset(pos)
+            let want_nl = need_total_nl || chunk_end < slen
+            let hit, next_line = collect_matching_lines_in_chunk(leng, cptr, clen, st + pos, local_line, want_nl, mchunks)
+            if hit : matched = true
+            local_line = next_line
+            pos = chunk_end
+        }
+        nl_count = local_line
+    } else {
+        let buf = ByteBuffer.new(4096)
+        let cnt, _, _ = search_slice_emit(leng, lopts, fpath.data, fpath.bytes, slice_ptr, slen, 1, st, true, 0, buf)
+        mlines = cnt
+        matched = cnt > 0
+        if buf.length > 0 : out_str = buf.into_string()
+    }
+
+    return SingleFileSliceResult {
+        slice_idx: slice_i
+        matched: matched
+        matched_lines: mlines
+        nl_count: nl_count
+        out_str: out_str
+        match_chunks: mchunks
+    }
+}
+
+fn search_mapped_parallel(mapped: ptr, size: uint, path: String, opts: CliOptions, eng: SearchEngine, raw_args: Array[String], threads: uint, stats_out: WorkerState, fast_exit_ok: bool) bool {
+    // Check binary NUL in first 64 KiB upfront
+    if !opts.text_mode {
+        let chk = size < READ_BLOCK ? size : READ_BLOCK
+        if simd_find_nul(mapped, 0, chk) < chk : return false
+    }
+
+    // Partition [0..size) into line-aligned slices
+    let starts = Array[uint]{}
+    let ends = Array[uint]{}
+    let cur: uint = 0
+    let k: uint = 1
+    while k < threads {
+        if cur >= size : break
+        let target = (size * k) / threads
+        let seek_from = target > cur ? target : cur
+        let nl = simd_find_byte(mapped, seek_from, size, '\n')
+        let end = nl < size ? nl + 1 : size
+        if end > cur {
+            starts.append(cur)
+            ends.append(end)
+            cur = end
+        }
+        k++
+    }
+    if cur < size {
+        starts.append(cur)
+        ends.append(size)
+    }
+
+    let num_slices = starts.length
+    if num_slices <= 1 : return false
+
+    let raw_ptr_int = mapped.@cast(uint)
+    let s_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
+    let e_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
+    let idx: uint = 0
+    while idx < num_slices {
+        s_arr[idx] = starts[idx]
+        e_arr[idx] = ends[idx]
+        idx++
+    }
+
+    let shared_lock: atomic Lock[SingleFileShared] = Lock[SingleFileShared].new(SingleFileShared {
+        opts: opts
+        eng: eng
+        file_path: path
+    }) ! return false
+
+    let opts_addr = opts.@cast(uint)
+    let eng_addr = eng.@cast(uint)
+    let is_regex_eng = eng.kind == EngineKind.regex
+
+    let stop_flag: atomic AtomicWalkStats = AtomicWalkStats {}
+    let done_mutex: atomic core.Mutex = core.Mutex.new() !!
+    let done_cond: atomic sync.Cond = sync.Cond.new() !!
+    let expected_helpers: int = (num_slices - 1).to(int)
+
+    // Spawn num_slices - 1 worker threads; main thread runs slice 0 directly!
+    let workers = Array[thread.Thread[void]]{}
+    let wi: uint = 1
+    while wi < num_slices {
+        let slice_i = wi
+        let th = thread.Thread[void].start(fn() {
+            let lopts = opts_addr.@cast(CliOptions)
+            let base_eng = eng_addr.@cast(SearchEngine)
+            let leng = is_regex_eng ? base_eng.clone_for_worker() : base_eng
+
+            let res = run_mapped_slice(raw_ptr_int.@cast(ptr), s_arr[slice_i], e_arr[slice_i], slice_i, num_slices, path, lopts, leng, stop_flag)
+            lock shared_lock as sh {
+                sh.results.append(res)
+            }
+            let done_n = atomic(stop_flag.finished_workers + 1) + 1
+            if done_n >= expected_helpers {
+                done_mutex.lock()
+                done_cond.broadcast()
+                done_mutex.unlock()
+            }
+        }) ! break
+        workers.append(th)
+        wi++
+    }
+
+    // Main thread executes slice 0 immediately (zero thread-spawn wait!)
+    let eng0 = is_regex_eng ? eng.clone_for_worker() : eng
+    let res0 = run_mapped_slice(mapped, starts[0], ends[0], 0, num_slices, path, opts, eng0, stop_flag)
+    if fast_exit_ok && workers.length == num_slices - 1 {
+        let spin: uint = 0
+        while atomic_load(stop_flag.finished_workers) < expected_helpers && spin < 64 {
+            if (spin & 7) == 7 : sys_sched_yield()
+            spin++
+        }
+        if atomic_load(stop_flag.finished_workers) < expected_helpers {
+            done_mutex.lock()
+            while atomic_load(stop_flag.finished_workers) < expected_helpers {
+                done_cond.wait(done_mutex, 0) _
+            }
+            done_mutex.unlock()
+        }
+    } else {
+        each workers as th : th.await()
+    }
+
+    // Gather results in exact slice order
+    let ordered_out = Array[String]{ "" x num_slices }
+    let ordered_nl = Array[uint]{ 0 x num_slices }
+    let ordered_chunks = Array[Array[MatchChunk]]{}
+    let ci: uint = 0
+    while ci < num_slices { ordered_chunks.append(.{}); ci++ }
+
+    let total_lines: uint = res0.matched_lines
+    let any_match = res0.matched
+    ordered_out[0] = res0.out_str
+    ordered_nl[0] = res0.nl_count
+    ordered_chunks[0] = res0.match_chunks
+
+    lock shared_lock as sh {
+        each sh.results as r {
+            if r.matched : any_match = true
+            total_lines += r.matched_lines
+            if r.slice_idx < num_slices {
+                ordered_out[r.slice_idx] = r.out_str
+                ordered_nl[r.slice_idx] = r.nl_count
+                let cp = Array[MatchChunk]{}
+                each r.match_chunks as mc : cp.append(MatchChunk { start: mc.start, end: mc.end, rel_line: mc.rel_line })
+                ordered_chunks[r.slice_idx] = cp
+            }
+        }
+    }
+
+    // If single-pass -n mode found matching chunks, emit them with exact global line numbers!
+    if opts.show_line_number && opts.mode == OutputMode.normal && !opts.quiet && any_match {
+        if opts.show_heading && opts.show_filename {
+            write_heading(stats_out.out_buf, path.data, path.bytes, opts)
+            stats_out.flush_out(true)
+        }
+        let prev_heading = opts.show_heading
+        opts.show_heading = false
+        let running_base: uint = 1
+        let si: uint = 0
+        while si < num_slices {
+            let chunks = ordered_chunks[si]
+            each chunks as mc {
+                let cnt, _, _ = search_slice_emit(eng, opts, path.data, path.bytes, mapped.@offset(mc.start), mc.end - mc.start, running_base + mc.rel_line, mc.start, true, 0, stats_out.out_buf)
+                total_lines += cnt
+                stats_out.flush_out(false)
+            }
+            running_base += ordered_nl[si]
+            si++
+        }
+        opts.show_heading = prev_heading
+        if opts.show_heading && opts.show_filename : stats_out.out_buf.write_byte('\n')
+        stats_out.flush_out(true)
+        stats_out.files_searched++
+        stats_out.bytes_searched += size
+        stats_out.matched_any = true
+        stats_out.files_matched++
+        stats_out.lines_matched += total_lines
+        return true
+    }
+
+    stats_out.files_searched++
+    stats_out.bytes_searched += size
+    if any_match {
+        stats_out.matched_any = true
+        stats_out.files_matched++
+        stats_out.lines_matched += total_lines
+    }
+
+    if opts.quiet : return true
+
+    if opts.mode == OutputMode.files_with_matches {
+        if any_match {
+            write_path_line(stats_out.out_buf, path.data, path.bytes, opts)
+            stats_out.flush_out(true)
+        }
+        return true
+    }
+
+    if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
+        if total_lines > 0 || opts.include_zero {
+            write_count_line(stats_out.out_buf, path.data, path.bytes, total_lines, opts)
+            stats_out.flush_out(true)
+        }
+        return true
+    }
+
+    if any_match {
+        if opts.show_heading && opts.show_filename {
+            write_heading(stats_out.out_buf, path.data, path.bytes, opts)
+            stats_out.flush_out(true)
+        }
+        let j: uint = 0
+        while j < num_slices {
+            let chunk = ordered_out[j]
+            if chunk.bytes > 0 : sys_write_all(1, chunk.data, chunk.bytes)
+            j++
+        }
+        if opts.show_heading && opts.show_filename {
+            let nl = "\n"
+            sys_write_all(1, nl.data, 1)
+        }
+    }
+    return true
+}
+
+fn search_pread_parallel(fd: i32, size: uint, path: String, opts: CliOptions, eng: SearchEngine, threads: uint, stats_out: WorkerState) bool {
+    // Check binary NUL in first 64 KiB via pread
+    if !opts.text_mode {
+        let chk = size < READ_BLOCK ? size : READ_BLOCK
+        let n0 = sys_pread(fd, stats_out.read_buf, chk, 0)
+        if n0 <= 0 : return false
+        if simd_find_nul(stats_out.read_buf, 0, n0.to(uint)) < n0.to(uint) : return false
+    }
+
+    // Find line-aligned stripe boundaries using small 4 KiB pread peeks
+    let starts = Array[uint]{}
+    let ends = Array[uint]{}
+    let peek_buf = mem.alloc(4096)
+    let cur: uint = 0
+    let k: uint = 1
+    while k < threads {
+        if cur >= size : break
+        let target = (size * k) / threads
+        let seek_pos = target > cur ? target : cur
+        let end = size
+        while seek_pos < size {
+            let to_read = (size - seek_pos) < 4096 ? (size - seek_pos) : 4096
+            let nr = sys_pread(fd, peek_buf, to_read, seek_pos.to(i64))
+            if nr <= 0 : break
+            let nl = simd_find_byte(peek_buf, 0, nr.to(uint), '\n')
+            if nl < nr.to(uint) {
+                end = seek_pos + nl + 1
+                break
+            }
+            seek_pos += nr.to(uint)
+        }
+        if end > cur {
+            starts.append(cur)
+            ends.append(end)
+            cur = end
+        }
+        k++
+    }
+    mem.free(peek_buf)
+    if cur < size {
+        starts.append(cur)
+        ends.append(size)
+    }
+
+    let num_slices = starts.length
+    if num_slices <= 1 : return false
+
+    let s_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
+    let e_arr: atomic Array[uint] = Array[uint]{ 0 x num_slices }
+    let idx: uint = 0
+    while idx < num_slices {
+        s_arr[idx] = starts[idx]
+        e_arr[idx] = ends[idx]
+        idx++
+    }
+
+    // For parallel pread, if -n is needed we count lines per slice in pass 1 or read in 256 KiB chunks
+    // Keep it super fast and bounded RAM: each worker streams its stripe in 256 KiB pread chunks!
+    let shared_lock: atomic Lock[SingleFileShared] = Lock[SingleFileShared].new(SingleFileShared {
+        opts: opts
+        eng: eng
+        file_path: path
+    }) ! return false
+
+    let opts_addr = opts.@cast(uint)
+    let eng_addr = eng.@cast(uint)
+    let is_regex_eng = eng.kind == EngineKind.regex
+
+    let stop_flag: atomic AtomicWalkStats = AtomicWalkStats {}
+    let bl_arr: atomic Array[uint] = Array[uint]{ 1 x num_slices }
+
+    if opts.show_line_number && opts.mode == OutputMode.normal && !opts.quiet {
+        let nl_counts: atomic Array[uint] = Array[uint]{ 0 x num_slices }
+        thread.parallel_for(num_slices - 1, fn(i: uint) {
+            let b = mem.alloc(STREAM_CHUNK)
+            let p = s_arr[i]
+            let end = e_arr[i]
+            let nls: uint = 0
+            while p < end {
+                let want = (end - p) < STREAM_CHUNK ? (end - p) : STREAM_CHUNK
+                let nr = sys_pread(fd, b, want, p.to(i64))
+                if nr <= 0 : break
+                nls += simd_count_byte(b, 0, nr.to(uint), '\n')
+                p += nr.to(uint)
+            }
+            mem.free(b)
+            nl_counts[i] = nls
+        }, num_slices - 1)
+        let running: uint = 1
+        idx = 0
+        while idx < num_slices {
+            bl_arr[idx] = running
+            if idx + 1 < num_slices : running += nl_counts[idx]
+            idx++
+        }
+    }
+
+    let workers = Array[thread.Thread[void]]{}
+    let wi: uint = 0
+    while wi < num_slices {
+        let slice_i = wi
+        let th = thread.Thread[void].start(fn() {
+            let lopts = opts_addr.@cast(CliOptions)
+            let base_eng = eng_addr.@cast(SearchEngine)
+            let leng = is_regex_eng ? base_eng.clone_for_worker() : base_eng
+
+            let st = s_arr[slice_i]
+            let en = e_arr[slice_i]
+            let buf = mem.alloc(STREAM_CHUNK + 64)
+            let cap: uint = STREAM_CHUNK
+            let out_buf = ByteBuffer.new(4096)
+
+            let cur_off = st
+            let cur_line = bl_arr[slice_i]
+            let carry: uint = 0
+            let matched = false
+            let mlines: uint = 0
+
+            while cur_off < en || carry > 0 {
+                if (lopts.quiet || lopts.mode == OutputMode.files_with_matches) && atomic_load(stop_flag.stop_flag) : break
+                while carry < cap && cur_off < en {
+                    let want = (en - cur_off) < (cap - carry) ? (en - cur_off) : (cap - carry)
+                    let nr = sys_pread(fd, buf.@offset(carry), want, cur_off.to(i64))
+                    if nr <= 0 { cur_off = en; break }
+                    carry += nr.to(uint)
+                    cur_off += nr.to(uint)
+                }
+                let at_end = cur_off >= en
+                let proc = carry
+                if !at_end {
+                    let last_nl = simd_rfind_byte(buf, 0, carry, '\n')
+                    if last_nl < carry {
+                        proc = last_nl + 1
+                    } else {
+                        let ncap = cap * 2
+                        let nbuf = mem.alloc(ncap + 64)
+                        mem.copy_bytes(buf, nbuf, carry)
+                        mem.free(buf)
+                        buf = nbuf
+                        cap = ncap
+                        continue
+                    }
+                }
+                if lopts.quiet || lopts.mode == OutputMode.files_with_matches {
+                    if buffer_has_any_match(leng, buf, proc) {
+                        matched = true
+                        mlines = 1
+                        atomic_store(stop_flag.stop_flag, true)
+                        break
+                    }
+                } else if lopts.mode == OutputMode.count || lopts.mode == OutputMode.count_matches {
+                    let c = buffer_count_matches(leng, buf, proc, lopts.mode == OutputMode.count_matches, 0)
+                    if c > 0 { matched = true; mlines += c }
+                } else {
+                    let cnt, _, _ = search_slice_emit(leng, lopts, path.data, path.bytes, buf, proc, cur_line, cur_off - carry, true, 0, out_buf)
+                    if cnt > 0 { matched = true; mlines += cnt }
+                    if lopts.show_line_number : cur_line += simd_count_byte(buf, 0, proc, '\n')
+                }
+                let rem = carry - proc
+                if rem > 0 : mem.move_bytes(buf.@offset(proc), buf, rem)
+                carry = rem
+            }
+
+            mem.free(buf)
+            let out_str = out_buf.length > 0 ? out_buf.into_string() : ""
+            lock shared_lock as sh {
+                sh.results.append(SingleFileSliceResult {
+                    slice_idx: slice_i
+                    matched: matched
+                    matched_lines: mlines
+                    out_str: out_str
+                })
+            }
+        }) ! break
+        workers.append(th)
+        wi++
+    }
+    each workers as th : th.await()
+
+    let ordered_out = Array[String]{ "" x num_slices }
+    let total_lines: uint = 0
+    let any_match = false
+    lock shared_lock as sh {
+        each sh.results as r {
+            if r.matched : any_match = true
+            total_lines += r.matched_lines
+            if r.slice_idx < num_slices : ordered_out[r.slice_idx] = r.out_str
+        }
+    }
+
+    stats_out.files_searched++
+    stats_out.bytes_searched += size
+    if any_match {
+        stats_out.matched_any = true
+        stats_out.files_matched++
+        stats_out.lines_matched += total_lines
+    }
+
+    if opts.quiet : return true
+    if opts.mode == OutputMode.files_with_matches {
+        if any_match {
+            write_path_line(stats_out.out_buf, path.data, path.bytes, opts)
+            stats_out.flush_out(true)
+        }
+        return true
+    }
+    if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
+        if total_lines > 0 || opts.include_zero {
+            write_count_line(stats_out.out_buf, path.data, path.bytes, total_lines, opts)
+            stats_out.flush_out(true)
+        }
+        return true
+    }
+    if any_match {
+        if opts.show_heading && opts.show_filename {
+            write_heading(stats_out.out_buf, path.data, path.bytes, opts)
+            stats_out.flush_out(true)
+        }
+        let j: uint = 0
+        while j < num_slices {
+            let chunk = ordered_out[j]
+            if chunk.bytes > 0 : sys_write_all(1, chunk.data, chunk.bytes)
+            j++
+        }
+        if opts.show_heading && opts.show_filename {
+            let nl = "\n"
+            sys_write_all(1, nl.data, 1)
+        }
+    }
+    return true
+}
+
+// ============================================================================
+// Linux descriptor-relative directory listing using getdents64 (128 KiB buf!)
+// Zero stat() calls when d_type is DT_REG/DT_DIR/DT_LNK, and spots
+// .gitignore / .ignore / .rgignore directly from the listing!
+// ============================================================================
+struct ListedEntry {
+    name_off: uint
+    name_len: uint
+    kind: u8
+}
+
+fn list_dir_getdents64(
+    dirfd: i32,
+    dent_buf: ptr,
+    names_buf: ByteBuffer,
+    entries: Array[ListedEntry]
+) (bool, bool, bool, bool) {
+    // Returns (has_git, has_gitignore, has_ignore, has_rgignore)
+    let has_git = false
+    let has_gi = false
+    let has_ig = false
+    let has_rgi = false
+
+    names_buf.clear()
+    entries.clear()
+
+    while true {
+        let nread = sys_getdents64(dirfd, dent_buf, DENT_BUF_SIZE)
+        if nread <= 0 : break
+        let total = nread.to(uint)
+        let bpos: uint = 0
+        while bpos < total {
+            let rec = dent_buf.@offset(bpos)
+            let reclen = @ptrv(rec, u16, 8).to(uint) // offset 16 = 8 * 2
+            let d_type = @ptrv(rec, u8, 18)
+            let name_ptr = rec.@offset(19)
+            let name_len = name_ptr.@cast(cstring).length()
+
+            // Skip "." and ".."
+            if !(name_len == 1 && @ptrv(name_ptr, u8, 0) == '.') && !(name_len == 2 && @ptrv(name_ptr, u8, 0) == '.' && @ptrv(name_ptr, u8, 1) == '.') {
+                // Spot .git / .gitignore / .ignore / .rgignore directly in the listing!
+                if @ptrv(name_ptr, u8, 0) == '.' {
+                    if name_len == 4 && mem.equals_bytes(name_ptr, ".git".data, 4) : has_git = true
+                    else if name_len == 10 && mem.equals_bytes(name_ptr, ".gitignore".data, 10) : has_gi = true
+                    else if name_len == 7 && mem.equals_bytes(name_ptr, ".ignore".data, 7) : has_ig = true
+                    else if name_len == 9 && mem.equals_bytes(name_ptr, ".rgignore".data, 9) : has_rgi = true
+                }
+
+                let off = names_buf.length
+                write_raw_bytes(names_buf, name_ptr, name_len)
+                names_buf.write_byte(0) // NUL-terminated for zero-copy openat!
+                entries.append(ListedEntry {
+                    name_off: off
+                    name_len: name_len
+                    kind: sys_dt_to_kind(d_type)
+                })
+            }
+
+            if reclen == 0 : break
+            bpos += reclen
+        }
+    }
+
+    return (has_git, has_gi, has_ig, has_rgi)
+}
+
+fn read_small_file_at(dirfd: i32, name_cstr: ptr, tmp_buf: ptr) String {
+    let fd = sys_open_file_at(dirfd, name_cstr)
+    if fd < 0 : return ""
+    let out = ByteBuffer.new(512)
+    while true {
+        let nr = sys_read(fd, tmp_buf, 8192)
+        if nr <= 0 : break
+        write_raw_bytes(out, tmp_buf, nr.to(uint))
+        if nr < 8192 : break
+    }
+    sys_close(fd)
+    return out.length > 0 ? out.into_string() : ""
+}
+
+#end
+
+// ============================================================================
+// Directory Walk Entry Point (Parallel work-stealing OR Sequential / Sorted)
+// ============================================================================
++ fn resolve_thread_count(opts: CliOptions) uint {
+    if opts.threads > 0 : return opts.threads
+    #if OS == "linux"
+    let logical = sys_cpu_count()
+    let n = logical > 12 ? 12.to(uint) : logical
+    return n == 0 ? 1.to(uint) : n
+    #else
+    let cores = core.cpu_core_count()
+    let logical = core.cpu_thread_count()
+    if cores == 0 : cores = logical
+    let n = cores + 4
+    if logical > 0 && n > logical : n = logical
+    if n > 12 : n = 12
+    if n == 0 : n = 1
+    return n
+    #end
+}
+
++ fn walk_and_search_dir(
+    root_path: String,
+    opts: CliOptions,
+    eng: SearchEngine,
+    filter: FileFilter,
+    raw_args: Array[String],
+    stats_out: WorkerState,
+    fast_exit_ok: bool (false)
+) {
+    if opts.has_max_depth && opts.max_depth == 0 : return
+
+    let dump = collect_root_ignore_dump(root_path, opts)
+    let root_ig = ignore_node_from_dump(dump)
+    let in_repo = dump.in_repo
+    let display_prefix = make_display_prefix(root_path)
+
+    // Sorted walk: collect paths, sort, then search
+    if opts.sort_mode != SortMode.none {
+        walk_sorted_dir(root_path, display_prefix, root_ig, in_repo, opts, stats_out)
+        return
+    }
+
+    let threads = resolve_thread_count(opts)
+    // --files is pure metadata traversal; 4 threads hits lowest latency without extra spawn cost
+    if opts.mode == OutputMode.files_only && opts.threads == 0 && threads > 4 : threads = 4
+
+    #if OS == "linux"
+    if threads <= 1 {
+        walk_linux_sequential(root_path, display_prefix, root_ig, in_repo, stats_out)
+        return
+    }
+    walk_linux_parallel(root_path, display_prefix, in_repo, root_ig, opts, eng, filter, threads, stats_out, fast_exit_ok)
+    #else
+    walk_portable_sequential(root_path, display_prefix, root_ig, in_repo, stats_out)
+    #end
+}
+
+fn make_display_prefix(root_path: String) String {
+    if root_path == "." || root_path == "./" : return ""
+    let p = root_path
+    while p.bytes > 1 && p.get(p.bytes - 1) == '/' : p = p.range(0, p.bytes - 1)
+    if p == "/" : return "/"
+    return p + "/"
+}
+
+fn join_rel(rel: String, leaf_ptr: ptr, leaf_len: uint, buf: ByteBuffer) {
+    buf.clear()
+    if rel.bytes > 0 {
+        buf.write_string(rel)
+        buf.write_byte('/')
+    }
+    write_raw_bytes(buf, leaf_ptr, leaf_len)
+}
+
+fn join_rel_ptr(rel_ptr: ptr, rel_len: uint, leaf_ptr: ptr, leaf_len: uint, buf: ByteBuffer) $inline {
+    buf.clear()
+    if rel_len > 0 {
+        write_raw_bytes(buf, rel_ptr, rel_len)
+        buf.write_byte('/')
+    }
+    write_raw_bytes(buf, leaf_ptr, leaf_len)
+}
+
+fn join_display(prefix: String, leaf_ptr: ptr, leaf_len: uint, buf: ByteBuffer) {
+    buf.clear()
+    if prefix.bytes > 0 : buf.write_string(prefix)
+    write_raw_bytes(buf, leaf_ptr, leaf_len)
+}
+
+fn join_display_ptr(prefix_ptr: ptr, prefix_len: uint, leaf_ptr: ptr, leaf_len: uint, buf: ByteBuffer) $inline {
+    buf.clear()
+    if prefix_len > 0 : write_raw_bytes(buf, prefix_ptr, prefix_len)
+    write_raw_bytes(buf, leaf_ptr, leaf_len)
+}
+
+#if OS == "linux"
+
+// ============================================================================
+// Linux single-threaded raw walker (used for -j 1)
+// ============================================================================
+fn walk_linux_sequential(root_path: String, display_prefix: String, root_ig: IgnoreNode, root_in_repo: bool, w: WorkerState) {
+    let opts = w.opts
+    let root_dev: uint = 0
+    if opts.one_file_system {
+        let ok, _, _, dev, _ = sys_stat_path_info(root_path.data_cstring.@cast(ptr), true)
+        if ok : root_dev = dev
+    }
+
+    let stack_path = Array[String]{ root_path }
+    let stack_disp = Array[String]{ display_prefix }
+    let stack_rel = Array[String]{ "" }
+    let stack_depth = Array[uint]{ 1 }
+    let stack_repo = Array[bool]{ root_in_repo }
+    let stack_ig = Array[IgnoreNode]{ root_ig }
+
+    let names_buf = ByteBuffer.new(4096)
+    let entries = Array[ListedEntry]{}
+    let rel_buf = ByteBuffer.new(512)
+    let disp_buf = ByteBuffer.new(512)
+
+    while stack_path.length > 0 {
+        let idx = stack_path.length - 1
+        let dpath = stack_path[idx]; stack_path.remove(idx)
+        let ddisp = stack_disp[idx]; stack_disp.remove(idx)
+        let drel = stack_rel[idx]; stack_rel.remove(idx)
+        let depth = stack_depth[idx]; stack_depth.remove(idx)
+        let in_repo = stack_repo[idx]; stack_repo.remove(idx)
+        let cur_ig = stack_ig[idx]; stack_ig.remove(idx)
+
+        let dirfd = sys_open_dir(dpath.data_cstring.@cast(ptr))
+        if dirfd < 0 {
+            w.emit_error(dpath + ": failed to open directory")
+            continue
+        }
+
+        let has_git, has_gi, has_ig, has_rgi = list_dir_getdents64(dirfd, w.dent_buf, names_buf, entries)
+        if has_git : in_repo = true
+
+        // Zero-probe ignore loading!
+        let dir_ig = cur_ig
+        if !opts.no_ignore && ((has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) || ((has_ig || has_rgi) && !opts.no_ignore_dot)) {
+            let child_ig = IgnoreNode.child(cur_ig, drel.bytes)
+            if has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs {
+                let s = read_small_file_at(dirfd, ".gitignore".data_cstring.@cast(ptr), w.read_buf)
+                if s.bytes > 0 : child_ig.add_bytes(s.data, s.bytes, TIER_GITIGNORE)
+            }
+            if has_ig && !opts.no_ignore_dot {
+                let s = read_small_file_at(dirfd, ".ignore".data_cstring.@cast(ptr), w.read_buf)
+                if s.bytes > 0 : child_ig.add_bytes(s.data, s.bytes, TIER_IGNORE)
+            }
+            if has_rgi && !opts.no_ignore_dot {
+                let s = read_small_file_at(dirfd, ".rgignore".data_cstring.@cast(ptr), w.read_buf)
+                if s.bytes > 0 : child_ig.add_bytes(s.data, s.bytes, TIER_RGIGNORE)
+            }
+            if child_ig.has_rules : dir_ig = child_ig
+        }
+
+        let names_ptr = names_buf.data
+        let ei: uint = 0
+        while ei < entries.length {
+            let ent = entries[ei]
+            ei++
+            let lptr = names_ptr.@offset(ent.name_off)
+            let llen = ent.name_len
+            let kind = ent.kind
+
+            let is_dot = llen > 0 && @ptrv(lptr, u8, 0) == '.'
+            // Always skip .git unless explicitly requested? Match rg: skip .git directory unless hidden+whitelisted
+            if is_dot && llen == 4 && mem.equals_bytes(lptr, ".git".data, 4) : continue
+
+            if kind == KIND_UNKNOWN || (kind == KIND_LNK && opts.follow_links) {
+                let ok, skind, _, _, _ = sys_fstatat_info(dirfd, lptr, opts.follow_links)
+                if !ok : continue
+                kind = skind
+            }
+
+            if kind != KIND_REG && kind != KIND_DIR : continue
+            let is_dir = kind == KIND_DIR
+
+            let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check_lazy(drel.data, drel.bytes, lptr, llen, is_dir, rel_buf)
+            if verdict == 1 : continue
+            if is_dot && !opts.hidden && verdict != 2 : continue
+
+            if is_dir {
+                if opts.has_max_depth && depth >= opts.max_depth : continue
+                if depth >= MAX_WALK_DEPTH : continue
+                join_rel(drel, lptr, llen, rel_buf)
+                if w.filter.dir_excluded(rel_buf.data, rel_buf.length, lptr, llen) : continue
+                if opts.one_file_system {
+                    let ok, _, _, dev, _ = sys_fstatat_info(dirfd, lptr, opts.follow_links)
+                    if ok && dev != root_dev : continue
+                }
+                let leaf_str = String.copy_from_ptr(lptr, llen)
+                let child_path = dpath == "/" ? ("/" + leaf_str) : (dpath + "/" + leaf_str)
+                stack_path.append(child_path)
+                stack_disp.append(ddisp + leaf_str + "/")
+                stack_rel.append(rel_buf.to_string())
+                stack_depth.append(depth + 1)
+                stack_repo.append(in_repo)
+                stack_ig.append(dir_ig)
+            } else {
+                let rptr = lptr
+                let rlen = llen
+                if w.filter.has_slash_rule {
+                    join_rel(drel, lptr, llen, rel_buf)
+                    rptr = rel_buf.data
+                    rlen = rel_buf.length
+                }
+                if !w.filter.file_allowed(rptr, rlen, lptr, llen) : continue
+                if opts.max_filesize > 0 {
+                    let ok, _, sz, _, _ = sys_fstatat_info(dirfd, lptr, opts.follow_links)
+                    if ok && sz > opts.max_filesize : continue
+                }
+                join_display(ddisp, lptr, llen, disp_buf)
+                if opts.mode == OutputMode.files_only {
+                    write_path_line(w.out_buf, disp_buf.data, disp_buf.length, opts)
+                    w.matched_any = true
+                    w.files_searched++
+                    w.flush_out(false)
+                    continue
+                }
+                let fd = sys_open_file_at(dirfd, lptr)
+                if fd < 0 {
+                    w.emit_error(disp_buf.to_string() + ": failed to open file")
+                    continue
+                }
+                search_open_fd(w, fd, disp_buf.data, disp_buf.length, false, null)
+                sys_close(fd)
+                if opts.quiet && w.matched_any {
+                    sys_close(dirfd)
+                    return
+                }
+            }
+        }
+        sys_close(dirfd)
+    }
+    w.flush_out(true)
+}
+
+// ============================================================================
+// Batched small-file search using Linux io_uring direct descriptors!
+// Submits up to 16 linked OPENAT -> READ(32 KiB) -> CLOSE chains in ONE syscall.
+// Falls back seamlessly to synchronous openat/read/close for < 4 files, --no-uring,
+// files >= 32 KiB, or kernels without io_uring direct files.
+// ============================================================================
+fn process_uring_slot(
+    w: WorkerState,
+    dirfd: i32,
+    lptr: ptr,
+    disp_ptr: ptr,
+    disp_len: uint,
+    ores: i32,
+    rres: i32,
+    sbuf: ptr,
+    stop_stats: ?atomic AtomicWalkStats
+) {
+    let opts = w.opts
+    if ores < 0 {
+        w.emit_error(String.copy_from_ptr(disp_ptr, disp_len) + ": failed to open file")
+        return
+    }
+    if rres < 0 {
+        w.emit_error(String.copy_from_ptr(disp_ptr, disp_len) + ": read error")
+        return
+    }
+    let got = rres.to(uint)
+    if got < URING_SLOT_SIZE {
+        // Entire file was opened, read, and closed inside that single io_uring_enter!
+        w.files_searched++
+        if opts.search_zip && got >= 2 {
+            let fmt = detect_compressed_format(sbuf, got)
+            if isset(fmt) {
+                search_compressed_stream(w, fmt, sbuf, got, -1, disp_ptr, disp_len, false, stop_stats)
+                return
+            }
+        }
+        w.bytes_searched += got
+        if got == 0 {
+            if !opts.json_mode && opts.mode == OutputMode.files_without_match {
+                write_path_line(w.out_buf, disp_ptr, disp_len, opts)
+                w.matched_any = true
+                w.files_matched++
+            } else if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) && opts.include_zero {
+                write_count_line(w.out_buf, disp_ptr, disp_len, 0, opts)
+            }
+            return
+        }
+        let matched, mlines, msubs = search_whole_buffer(w, disp_ptr, disp_len, sbuf, got, false)
+        if matched {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += mlines
+            w.submatches_matched += msubs
+            if opts.quiet && isset(stop_stats) : atomic_store(stop_stats.stop_flag, true)
+        }
+        w.flush_out(false)
+        return
+    }
+
+    // Rare >= 32 KiB file: check binary NUL in first 32 KiB before re-opening!
+    if !opts.text_mode && !opts.binary_mode && !opts.search_zip {
+        if simd_find_nul(sbuf, 0, got) < got {
+            w.files_searched++
+            w.bytes_searched += got
+            return
+        }
+    }
+    let fd = sys_open_file_at(dirfd, lptr)
+    if fd < 0 {
+        w.emit_error(String.copy_from_ptr(disp_ptr, disp_len) + ": failed to open file")
+        return
+    }
+    search_open_fd(w, fd, disp_ptr, disp_len, false, stop_stats)
+    sys_close(fd)
+}
+
+// Ultra-fast small-file path: skips `join_display_ptr`, `simd_find_nul`, `time.mono_ns()`,
+// and `flush_out` completely for the 99%+ of files < 64 KiB that have zero matches!
+fn search_entry_fd_lazy(
+    w: WorkerState,
+    fd: i32,
+    disp_ptr: ptr,
+    disp_len: uint,
+    leaf_ptr: ptr,
+    leaf_len: uint,
+    disp_buf: ByteBuffer,
+    stop_stats: ?atomic AtomicWalkStats
+) $inline {
+    let opts = w.opts
+    let n1 = sys_read(fd, w.read_buf, READ_BLOCK)
+    if n1 < 0 {
+        join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
+        w.emit_error(disp_buf.to_string() + ": read error")
+        return
+    }
+    let got1 = n1.to(uint)
+    w.files_searched++
+
+    if opts.search_zip && got1 >= 2 {
+        let fmt = detect_compressed_format(w.read_buf, got1)
+        if isset(fmt) {
+            join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
+            let pass_fd = got1 < READ_BLOCK ? -1 : fd
+            search_compressed_stream(w, fmt, w.read_buf, got1, pass_fd, disp_buf.data, disp_buf.length, false, stop_stats)
+            return
+        }
+    }
+
+    if got1 < READ_BLOCK {
+        w.bytes_searched += got1
+        if got1 == 0 {
+            if !opts.json_mode && opts.mode == OutputMode.files_without_match {
+                join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
+                write_path_line(w.out_buf, disp_buf.data, disp_buf.length, opts)
+                w.matched_any = true
+                w.files_matched++
+            } else if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) && opts.include_zero {
+                join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
+                write_count_line(w.out_buf, disp_buf.data, disp_buf.length, 0, opts)
+            }
+            return
+        }
+        // Zero-overhead non-match exit (99%+ of files!): zero path building, zero NUL check, zero flush!
+        if opts.mode != OutputMode.files_without_match && !opts.include_zero && fast_definitely_no_match(w.eng, w.read_buf, got1) {
+            return
+        }
+        join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
+        let matched, mlines, msubs = search_whole_buffer(w, disp_buf.data, disp_buf.length, w.read_buf, got1, false)
+        if matched {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += mlines
+            w.submatches_matched += msubs
+            if opts.quiet && isset(stop_stats) : atomic_store(stop_stats.stop_flag, true)
+        }
+        w.flush_out(false)
+        return
+    }
+
+    // >= 64 KiB file: check NUL immediately before reading the rest!
+    if !opts.text_mode && !opts.binary_mode {
+        if simd_find_nul(w.read_buf, 0, got1) < got1 {
+            w.bytes_searched += got1
+            return
+        }
+    }
+
+    w.ensure_stream_buf()
+    let filled = got1
+    while filled < STREAM_CHUNK {
+        let nr = sys_read(fd, w.read_buf.@offset(filled), STREAM_CHUNK - filled)
+        if nr <= 0 : break
+        filled += nr.to(uint)
+    }
+
+    if filled < STREAM_CHUNK {
+        w.bytes_searched += filled
+        if opts.mode != OutputMode.files_without_match && !opts.include_zero && fast_definitely_no_match(w.eng, w.read_buf, filled) {
+            return
+        }
+        join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
+        let matched, mlines, msubs = search_whole_buffer(w, disp_buf.data, disp_buf.length, w.read_buf, filled, false)
+        if matched {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += mlines
+            w.submatches_matched += msubs
+            if opts.quiet && isset(stop_stats) : atomic_store(stop_stats.stop_flag, true)
+        }
+        w.flush_out(false)
+        return
+    }
+
+    join_display_ptr(disp_ptr, disp_len, leaf_ptr, leaf_len, disp_buf)
+    stream_large_fd(w, fd, disp_buf.data, disp_buf.length, filled, false, stop_stats)
+}
+
+fn search_entries_linux(
+    w: WorkerState,
+    dirfd: i32,
+    disp_ptr: ptr,
+    disp_len: uint,
+    names_ptr: ptr,
+    entries: Array[ListedEntry],
+    count: uint,
+    disp_buf: ByteBuffer,
+    stop_stats: ?atomic AtomicWalkStats
+) {
+    let opts = w.opts
+    if count == 0 : return
+
+    if opts.mode == OutputMode.files_only {
+        let fi: uint = 0
+        while fi < count {
+            let fe = entries[fi]
+            fi++
+            join_display_ptr(disp_ptr, disp_len, names_ptr.@offset(fe.name_off), fe.name_len, disp_buf)
+            write_path_line(w.out_buf, disp_buf.data, disp_buf.length, opts)
+            w.matched_any = true
+            w.files_searched++
+            w.flush_out(false)
+        }
+        return
+    }
+
+    #if URING
+    if opts.use_uring && count >= URING_MIN_BATCH && w.uring.init_lazy() {
+        let name_ptrs: [ptr x 16] = @undefined
+        let open_res: [i32 x 16] = @undefined
+        let read_res: [i32 x 16] = @undefined
+        let fi: uint = 0
+        while fi < count {
+            if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+            let rem = count - fi
+            if rem < URING_MIN_BATCH : break
+            let bcount = rem < URING_BATCH ? rem : URING_BATCH
+            let s: uint = 0
+            while s < bcount {
+                name_ptrs[s] = names_ptr.@offset(entries[fi + s].name_off)
+                s++
+            }
+            if !w.uring.exec_batch(dirfd, @ref(name_ptrs), bcount, @ref(open_res), @ref(read_res)) : break
+            s = 0
+            while s < bcount {
+                if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+                let fe = entries[fi + s]
+                let lptr = names_ptr.@offset(fe.name_off)
+                join_display_ptr(disp_ptr, disp_len, lptr, fe.name_len, disp_buf)
+                process_uring_slot(w, dirfd, lptr, disp_buf.data, disp_buf.length, open_res[s], read_res[s], w.uring.slot_buf(s), stop_stats)
+                s++
+            }
+            fi += bcount
+        }
+        while fi < count {
+            if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+            let fe = entries[fi]
+            fi++
+            let lptr = names_ptr.@offset(fe.name_off)
+            join_display_ptr(disp_ptr, disp_len, lptr, fe.name_len, disp_buf)
+            let fd = sys_open_file_at(dirfd, lptr)
+            if fd < 0 {
+                w.emit_error(disp_buf.to_string() + ": failed to open file")
+                continue
+            }
+            search_open_fd(w, fd, disp_buf.data, disp_buf.length, false, stop_stats)
+            sys_close(fd)
+        }
+        return
+    }
+    #end
+
+    let fi: uint = 0
+    while fi < count {
+        if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+        let fe = entries[fi]
+        fi++
+        let lptr = names_ptr.@offset(fe.name_off)
+        let fd = sys_open_file_at(dirfd, lptr)
+        if fd < 0 {
+            join_display_ptr(disp_ptr, disp_len, lptr, fe.name_len, disp_buf)
+            w.emit_error(disp_buf.to_string() + ": failed to open file")
+            continue
+        }
+        search_entry_fd_lazy(w, fd, disp_ptr, disp_len, lptr, fe.name_len, disp_buf, stop_stats)
+        sys_close(fd)
+    }
+}
+
+fn search_raw_batch_linux(
+    w: WorkerState,
+    dirfd: i32,
+    disp_ptr: ptr,
+    disp_len: uint,
+    names_base: ptr,
+    file_count: uint,
+    disp_buf: ByteBuffer,
+    stop_stats: ?atomic AtomicWalkStats
+) {
+    let opts = w.opts
+    if file_count == 0 : return
+
+    if opts.mode == OutputMode.files_only {
+        let off: uint = 0
+        let fi: uint = 0
+        while fi < file_count {
+            let nlen = raw_get_u32(names_base.@offset(off))
+            let lptr = names_base.@offset(off + 4)
+            join_display_ptr(disp_ptr, disp_len, lptr, nlen, disp_buf)
+            write_path_line(w.out_buf, disp_buf.data, disp_buf.length, opts)
+            w.matched_any = true
+            w.files_searched++
+            w.flush_out(false)
+            off += 4 + nlen + 1
+            fi++
+        }
+        return
+    }
+
+    #if URING
+    if opts.use_uring && file_count >= URING_MIN_BATCH && w.uring.init_lazy() {
+        let name_ptrs: [ptr x 16] = @undefined
+        let name_lens: [uint x 16] = @undefined
+        let open_res: [i32 x 16] = @undefined
+        let read_res: [i32 x 16] = @undefined
+        let off: uint = 0
+        let fi: uint = 0
+        while fi < file_count {
+            if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+            let rem = file_count - fi
+            if rem < URING_MIN_BATCH : break
+            let bcount = rem < URING_BATCH ? rem : URING_BATCH
+            let s: uint = 0
+            while s < bcount {
+                let nlen = raw_get_u32(names_base.@offset(off))
+                name_ptrs[s] = names_base.@offset(off + 4)
+                name_lens[s] = nlen
+                off += 4 + nlen + 1
+                s++
+            }
+            if !w.uring.exec_batch(dirfd, @ref(name_ptrs), bcount, @ref(open_res), @ref(read_res)) {
+                s = 0
+                while s < bcount {
+                    if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+                    join_display_ptr(disp_ptr, disp_len, name_ptrs[s], name_lens[s], disp_buf)
+                    let fd = sys_open_file_at(dirfd, name_ptrs[s])
+                    if fd >= 0 {
+                        search_open_fd(w, fd, disp_buf.data, disp_buf.length, false, stop_stats)
+                        sys_close(fd)
+                    } else {
+                        w.emit_error(disp_buf.to_string() + ": failed to open file")
+                    }
+                    s++
+                }
+                fi += bcount
+                break
+            }
+            s = 0
+            while s < bcount {
+                if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+                join_display_ptr(disp_ptr, disp_len, name_ptrs[s], name_lens[s], disp_buf)
+                process_uring_slot(w, dirfd, name_ptrs[s], disp_buf.data, disp_buf.length, open_res[s], read_res[s], w.uring.slot_buf(s), stop_stats)
+                s++
+            }
+            fi += bcount
+        }
+        while fi < file_count {
+            if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+            let nlen = raw_get_u32(names_base.@offset(off))
+            let lptr = names_base.@offset(off + 4)
+            off += 4 + nlen + 1
+            fi++
+            join_display_ptr(disp_ptr, disp_len, lptr, nlen, disp_buf)
+            let fd = sys_open_file_at(dirfd, lptr)
+            if fd < 0 {
+                w.emit_error(disp_buf.to_string() + ": failed to open file")
+                continue
+            }
+            search_open_fd(w, fd, disp_buf.data, disp_buf.length, false, stop_stats)
+            sys_close(fd)
+        }
+        return
+    }
+    #end
+
+    let off: uint = 0
+    let fi: uint = 0
+    while fi < file_count {
+        if isset(stop_stats) && atomic_load(stop_stats.stop_flag) : break
+        let nlen = raw_get_u32(names_base.@offset(off))
+        let lptr = names_base.@offset(off + 4)
+        off += 4 + nlen + 1
+        fi++
+        let fd = sys_open_file_at(dirfd, lptr)
+        if fd < 0 {
+            join_display_ptr(disp_ptr, disp_len, lptr, nlen, disp_buf)
+            w.emit_error(disp_buf.to_string() + ": failed to open file")
+            continue
+        }
+        search_entry_fd_lazy(w, fd, disp_ptr, disp_len, lptr, nlen, disp_buf, stop_stats)
+        sys_close(fd)
+    }
+}
+
+// ============================================================================
+// Linux lock-free Chase-Lev work-stealing parallel directory walker!
+// - Immutable opts/eng/filter/root_ig pinned once via gc.share() -> ZERO per-worker init!
+// - Pre-seeded root subdirs distributed round-robin across worker deques before spawn
+// - Per-worker lock-free Chase-Lev deques with raw packed jobs -> ZERO Lock[SharedQueue]
+//   contention and ZERO shared_gc promotions during the walk!
+// ============================================================================
+fn publish_job(
+    my_deque: atomic WorkDeque,
+    job_addr: uint,
+    overflow_lock: atomic Lock[Array[uint]],
+    stats: atomic AtomicWalkStats,
+    wake_mutex: atomic core.Mutex,
+    wake_cond: atomic sync.Cond
+) $inline {
+    atomic(stats.active_jobs + 1)
+    if !deque_push(my_deque, job_addr) {
+        lock overflow_lock as ov : ov.append(job_addr)
+        atomic(stats.overflow_count + 1)
+    }
+    if atomic_load(stats.idle_workers) > 0 {
+        wake_mutex.lock()
+        wake_cond.signal()
+        wake_mutex.unlock()
+    }
+}
+
+fn finish_job(
+    stats: atomic AtomicWalkStats,
+    wake_mutex: atomic core.Mutex,
+    wake_cond: atomic sync.Cond
+) $inline {
+    let rem = atomic(stats.active_jobs - 1) - 1
+    if rem <= 0 {
+        wake_mutex.lock()
+        atomic_store(stats.done, true)
+        wake_cond.broadcast()
+        wake_mutex.unlock()
+    }
+}
+
+fn run_walk_worker(
+    wid: uint,
+    num_workers: uint,
+    w: WorkerState,
+    deques: atomic Array[atomic WorkDeque],
+    overflow_lock: atomic Lock[Array[uint]],
+    ig_keep: atomic Lock[Array[IgnoreNode]],
+    stats: atomic AtomicWalkStats,
+    wake_mutex: atomic core.Mutex,
+    wake_cond: atomic sync.Cond
+) {
+    let lopts = w.opts
+    let my_deque = deques[wid]
+    let names_buf = ByteBuffer.new(4096)
+    let entries = Array[ListedEntry]{}
+    let rel_buf = ByteBuffer.new(512)
+    let disp_buf = ByteBuffer.new(512)
+    let inline_files = Array[ListedEntry]{}
+    let is_files_only = lopts.mode == OutputMode.files_only
+
+    while true {
+        if atomic_load(stats.stop_flag) : break
+
+        // 1. Pop from own Chase-Lev deque (zero lock!)
+        let job_addr = deque_pop(my_deque)
+
+        // 2. Try stealing from other workers (lock-free CAS!) or overflow stack
+        if job_addr == 0 {
+            if atomic_load(stats.overflow_count) > 0 {
+                lock overflow_lock as ov {
+                    if ov.length > 0 {
+                        let last = ov.length - 1
+                        job_addr = ov[last]
+                        ov.remove(last)
+                        atomic(stats.overflow_count - 1)
+                    }
+                }
+            }
+            if job_addr == 0 && num_workers > 1 {
+                let pass: uint = 0
+                while pass < 32 && job_addr == 0 {
+                    let k: uint = 1
+                    while k < num_workers {
+                        let victim = (wid + k) % num_workers
+                        job_addr = deque_steal(deques[victim])
+                        if job_addr != 0 : break
+                        k++
+                    }
+                    if job_addr != 0 || atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) : break
+                    if (pass & 7) == 7 : sys_sched_yield()
+                    pass++
+                }
+            }
+        }
+
+        // 3. Park on condvar if no work available right now (or exit when all active jobs finish!)
+        if job_addr == 0 {
+            if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) : break
+            wake_mutex.lock()
+            atomic(stats.idle_workers + 1)
+            if atomic_load(stats.active_jobs) <= 0 || atomic_load(stats.done) || atomic_load(stats.stop_flag) {
+                atomic_store(stats.done, true)
+                wake_cond.broadcast()
+                atomic(stats.idle_workers - 1)
+                wake_mutex.unlock()
+                break
+            }
+            let any_queued = atomic_load(stats.overflow_count) > 0
+            if !any_queued {
+                let di: uint = 0
+                while di < num_workers {
+                    let d = deques[di]
+                    if atomic_load(d.top) < atomic_load(d.bottom) {
+                        any_queued = true
+                        break
+                    }
+                    di++
+                }
+            }
+            if any_queued {
+                atomic(stats.idle_workers - 1)
+                wake_mutex.unlock()
+                continue
+            }
+            wake_cond.wait(wake_mutex, 0) _
+            atomic(stats.idle_workers - 1)
+            wake_mutex.unlock()
+            continue
+        }
+
+        let job_ptr = job_addr.@cast(ptr)
+        let job_kind = @ptrv(job_ptr, u8, 0)
+
+        // Execute a stolen file mini-batch (zero String allocations!)
+        if job_kind == JOB_BATCH {
+            let bj = job_ptr.@cast(*RawFileBatch)
+            let hdr = size_of(RawFileBatch)
+            let dir_path_p = job_ptr.@offset(hdr)
+            let dir_path_len = bj.dir_path_len.to(uint)
+            let disp_p = dir_path_p.@offset(dir_path_len + 1)
+            let disp_len = bj.disp_len.to(uint)
+            let names_base = disp_p.@offset(disp_len)
+            let fcount = bj.file_count.to(uint)
+
+            let dirfd = sys_open_dir(dir_path_p)
+            if dirfd >= 0 {
+                search_raw_batch_linux(w, dirfd, disp_p, disp_len, names_base, fcount, disp_buf, stats)
+                sys_close(dirfd)
+            }
+            mem.free(job_ptr)
+            finish_job(stats, wake_mutex, wake_cond)
+            continue
+        }
+
+        // Execute a directory job
+        let dj = job_ptr.@cast(*RawDirJob)
+        let hdr = size_of(RawDirJob)
+        let dj_path_p = job_ptr.@offset(hdr)
+        let dj_path_len = dj.path_len.to(uint)
+        let dj_disp_p = dj_path_p.@offset(dj_path_len + 1)
+        let dj_disp_len = dj.disp_len.to(uint)
+        let dj_rel_p = dj_disp_p.@offset(dj_disp_len)
+        let dj_rel_len = dj.rel_len.to(uint)
+        let dj_depth = dj.depth
+        let dj_root_dev = dj.root_dev
+        let cur_ig_addr = dj.ig_addr
+
+        let dirfd = sys_open_dir(dj_path_p)
+        if dirfd < 0 {
+            w.emit_error(String.copy_from_ptr(dj_path_p, dj_path_len) + ": failed to open directory")
+            mem.free(job_ptr)
+            finish_job(stats, wake_mutex, wake_cond)
+            continue
+        }
+
+        let has_git, has_gi, has_ig, has_rgi = list_dir_getdents64(dirfd, w.dent_buf, names_buf, entries)
+        let in_repo = (dj.in_repo != 0) || has_git
+        let dir_ig = cur_ig_addr.@cast(IgnoreNode)
+
+        // Zero-probe ignore loading: only touch disk if directory listing saw an ignore file!
+        if !lopts.no_ignore && ((has_gi && (in_repo || !lopts.require_git) && !lopts.no_ignore_vcs) || ((has_ig || has_rgi) && !lopts.no_ignore_dot)) {
+            let gi_s = (has_gi && (in_repo || !lopts.require_git) && !lopts.no_ignore_vcs) ? read_small_file_at(dirfd, ".gitignore".data_cstring.@cast(ptr), w.read_buf) : ""
+            let ig_s = (has_ig && !lopts.no_ignore_dot) ? read_small_file_at(dirfd, ".ignore".data_cstring.@cast(ptr), w.read_buf) : ""
+            let rgi_s = (has_rgi && !lopts.no_ignore_dot) ? read_small_file_at(dirfd, ".rgignore".data_cstring.@cast(ptr), w.read_buf) : ""
+            if gi_s.bytes > 0 || ig_s.bytes > 0 || rgi_s.bytes > 0 {
+                let child_ig = IgnoreNode.child(dir_ig, dj_rel_len)
+                if gi_s.bytes > 0 : child_ig.add_bytes(gi_s.data, gi_s.bytes, TIER_GITIGNORE)
+                if ig_s.bytes > 0 : child_ig.add_bytes(ig_s.data, ig_s.bytes, TIER_IGNORE)
+                if rgi_s.bytes > 0 : child_ig.add_bytes(rgi_s.data, rgi_s.bytes, TIER_RGIGNORE)
+                if child_ig.has_rules {
+                    // Pin child_ig in ig_keep so Valk marks it shared & keeps it alive across all threads!
+                    lock ig_keep as kept : kept.append(child_ig)
+                    dir_ig = child_ig
+                    cur_ig_addr = child_ig.@cast(uint)
+                }
+            }
+        }
+
+        // Push child directories directly onto our lock-free deque (immediate fan-out!)
+        inline_files.clear()
+        let names_ptr = names_buf.data
+        let need_filter_rel = w.filter.has_slash_rule
+        let ei: uint = 0
+        while ei < entries.length {
+            let ent = entries[ei]
+            ei++
+            let lptr = names_ptr.@offset(ent.name_off)
+            let llen = ent.name_len
+            let kind = ent.kind
+
+            let is_dot = llen > 0 && @ptrv(lptr, u8, 0) == '.'
+            if is_dot && llen == 4 && mem.equals_bytes(lptr, ".git".data, 4) : continue
+
+            if kind == KIND_UNKNOWN || (kind == KIND_LNK && lopts.follow_links) {
+                let ok, skind, _, _, _ = sys_fstatat_info(dirfd, lptr, lopts.follow_links)
+                if !ok : continue
+                kind = skind
+            }
+
+            if kind != KIND_REG && kind != KIND_DIR : continue
+            let is_dir = kind == KIND_DIR
+
+            let verdict = lopts.no_ignore ? 0.to(u8) : dir_ig.check_lazy(dj_rel_p, dj_rel_len, lptr, llen, is_dir, rel_buf)
+            if verdict == 1 : continue
+            if is_dot && !lopts.hidden && verdict != 2 : continue
+
+            let rptr = lptr
+            let rlen = llen
+            if need_filter_rel {
+                join_rel_ptr(dj_rel_p, dj_rel_len, lptr, llen, rel_buf)
+                rptr = rel_buf.data
+                rlen = rel_buf.length
+            }
+
+            if is_dir {
+                if lopts.has_max_depth && dj_depth >= lopts.max_depth : continue
+                if dj_depth >= MAX_WALK_DEPTH : continue
+                if w.filter.dir_excluded(rptr, rlen, lptr, llen) : continue
+                if lopts.one_file_system {
+                    let ok, _, _, dev, _ = sys_fstatat_info(dirfd, lptr, lopts.follow_links)
+                    if ok && dev != dj_root_dev : continue
+                }
+                let child_job = alloc_raw_dir_job_child(
+                    dj_path_p, dj_path_len, dj_disp_p, dj_disp_len, dj_rel_p, dj_rel_len,
+                    lptr, llen, dj_depth + 1, in_repo, cur_ig_addr, dj_root_dev
+                )
+                publish_job(my_deque, child_job, overflow_lock, stats, wake_mutex, wake_cond)
+            } else {
+                if !w.filter.file_allowed(rptr, rlen, lptr, llen) : continue
+                if lopts.max_filesize > 0 {
+                    let ok, _, sz, _, _ = sys_fstatat_info(dirfd, lptr, lopts.follow_links)
+                    if ok && sz > lopts.max_filesize : continue
+                }
+                if is_files_only {
+                    write_path_parts(w.out_buf, dj_disp_p, dj_disp_len, lptr, llen, lopts)
+                    w.matched_any = true
+                    w.files_searched++
+                    w.flush_out(false)
+                } else {
+                    inline_files.append(ent)
+                }
+            }
+        }
+
+        // Split directories with > PAR_BATCH_FILES into stealable mini-batches unconditionally
+        // so heavy dirs (e.g. src/build/ with ~100 large files) never straggle on one core!
+        let inline_end = inline_files.length
+        if inline_end > PAR_BATCH_FILES {
+            let off: uint = PAR_BATCH_FILES
+            while off < inline_end {
+                let end = off + PAR_BATCH_FILES
+                if end > inline_end : end = inline_end
+                let batch_job = alloc_raw_file_batch(dj_path_p, dj_path_len, dj_disp_p, dj_disp_len, names_ptr, inline_files, off, end)
+                publish_job(my_deque, batch_job, overflow_lock, stats, wake_mutex, wake_cond)
+                off = end
+            }
+            inline_end = PAR_BATCH_FILES
+        }
+
+        // Search inline files (using io_uring batched direct-fd reads when --uring is enabled!)
+        if inline_end > 0 {
+            search_entries_linux(w, dirfd, dj_disp_p, dj_disp_len, names_ptr, inline_files, inline_end, disp_buf, stats)
+        }
+
+        sys_close(dirfd)
+        mem.free(job_ptr)
+        finish_job(stats, wake_mutex, wake_cond)
+    }
+}
+
+fn walk_linux_parallel(
+    root_path: String,
+    display_prefix: String,
+    root_in_repo: bool,
+    root_ig: IgnoreNode,
+    opts: CliOptions,
+    eng: SearchEngine,
+    filter: FileFilter,
+    threads: uint,
+    stats_out: WorkerState,
+    fast_exit_ok: bool
+) {
+    let root_dev: uint = 0
+    if opts.one_file_system {
+        let ok, _, _, dev, _ = sys_stat_path_info(root_path.data_cstring.@cast(ptr), true)
+        if ok : root_dev = dev
+    }
+
+    // Pre-seed root directory on main thread BEFORE spawning threads!
+    let dirfd = sys_open_dir(root_path.data_cstring.@cast(ptr))
+    if dirfd < 0 {
+        stats_out.emit_error(root_path + ": failed to open directory")
+        return
+    }
+
+    let names_buf = ByteBuffer.new(4096)
+    let entries = Array[ListedEntry]{}
+    let has_git, has_gi, has_ig, has_rgi = list_dir_getdents64(dirfd, stats_out.dent_buf, names_buf, entries)
+    let in_repo = root_in_repo || has_git
+
+    let dir_ig = root_ig
+    if !opts.no_ignore && ((has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) || ((has_ig || has_rgi) && !opts.no_ignore_dot)) {
+        let gi_s = (has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) ? read_small_file_at(dirfd, ".gitignore".data_cstring.@cast(ptr), stats_out.read_buf) : ""
+        let ig_s = (has_ig && !opts.no_ignore_dot) ? read_small_file_at(dirfd, ".ignore".data_cstring.@cast(ptr), stats_out.read_buf) : ""
+        let rgi_s = (has_rgi && !opts.no_ignore_dot) ? read_small_file_at(dirfd, ".rgignore".data_cstring.@cast(ptr), stats_out.read_buf) : ""
+        if gi_s.bytes > 0 || ig_s.bytes > 0 || rgi_s.bytes > 0 {
+            let child_ig = IgnoreNode.child(root_ig, 0)
+            if gi_s.bytes > 0 : child_ig.add_bytes(gi_s.data, gi_s.bytes, TIER_GITIGNORE)
+            if ig_s.bytes > 0 : child_ig.add_bytes(ig_s.data, ig_s.bytes, TIER_IGNORE)
+            if rgi_s.bytes > 0 : child_ig.add_bytes(rgi_s.data, rgi_s.bytes, TIER_RGIGNORE)
+            if child_ig.has_rules : dir_ig = child_ig
+        }
+    }
+
+    // Pin immutable read-only config/engine/filter/ignore ONCE via Lock (marks entire graph shared!)
+    let ctx_lock: atomic Lock[SharedRunContext] = Lock[SharedRunContext].new(SharedRunContext {
+        opts: opts
+        eng: eng
+        filter: filter
+        root_ig: dir_ig
+    }) ! { sys_close(dirfd); return }
+
+    let opts_addr = opts.@cast(uint)
+    let eng_addr = eng.@cast(uint)
+    let filter_addr = filter.@cast(uint)
+    let dir_ig_addr = dir_ig.@cast(uint)
+    let is_regex_eng = eng.kind == EngineKind.regex
+
+    let names_ptr = names_buf.data
+    let rel_buf = ByteBuffer.new(512)
+    let disp_buf = ByteBuffer.new(512)
+    let root_files = Array[ListedEntry]{}
+    let root_dir_jobs = Array[uint]{}
+
+    let ei: uint = 0
+    while ei < entries.length {
+        let ent = entries[ei]
+        ei++
+        let lptr = names_ptr.@offset(ent.name_off)
+        let llen = ent.name_len
+        let kind = ent.kind
+
+        let is_dot = llen > 0 && @ptrv(lptr, u8, 0) == '.'
+        if is_dot && llen == 4 && mem.equals_bytes(lptr, ".git".data, 4) : continue
+
+        if kind == KIND_UNKNOWN || (kind == KIND_LNK && opts.follow_links) {
+            let ok, skind, _, _, _ = sys_fstatat_info(dirfd, lptr, opts.follow_links)
+            if !ok : continue
+            kind = skind
+        }
+
+        if kind != KIND_REG && kind != KIND_DIR : continue
+        let is_dir = kind == KIND_DIR
+
+        let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check(lptr, llen, lptr, llen, is_dir)
+        if verdict == 1 : continue
+        if is_dot && !opts.hidden && verdict != 2 : continue
+
+        if is_dir {
+            if opts.has_max_depth && 1 >= opts.max_depth : continue
+            if filter.dir_excluded(lptr, llen, lptr, llen) : continue
+            if opts.one_file_system {
+                let ok, _, _, dev, _ = sys_fstatat_info(dirfd, lptr, opts.follow_links)
+                if ok && dev != root_dev : continue
+            }
+            let job = alloc_raw_dir_job_child(
+                root_path.data, root_path.bytes, display_prefix.data, display_prefix.bytes,
+                null.@cast(ptr), 0, lptr, llen, 2, in_repo, dir_ig_addr, root_dev
+            )
+            root_dir_jobs.append(job)
+        } else {
+            if !filter.file_allowed(lptr, llen, lptr, llen) : continue
+            if opts.max_filesize > 0 {
+                let ok, _, sz, _, _ = sys_fstatat_info(dirfd, lptr, opts.follow_links)
+                if ok && sz > opts.max_filesize : continue
+            }
+            root_files.append(ent)
+        }
+    }
+
+    // If zero subdirectories and small file count, handle everything directly with 0 threads!
+    if root_dir_jobs.length == 0 && root_files.length <= PAR_BATCH_FILES {
+        each root_files as fe {
+            let lptr = names_ptr.@offset(fe.name_off)
+            let llen = fe.name_len
+            join_display(display_prefix, lptr, llen, disp_buf)
+            if opts.mode == OutputMode.files_only {
+                write_path_line(stats_out.out_buf, disp_buf.data, disp_buf.length, opts)
+                stats_out.matched_any = true
+                stats_out.files_searched++
+                stats_out.flush_out(false)
+                continue
+            }
+            let fd = sys_open_file_at(dirfd, lptr)
+            if fd < 0 {
+                stats_out.emit_error(disp_buf.to_string() + ": failed to open file")
+                continue
+            }
+            search_open_fd(stats_out, fd, disp_buf.data, disp_buf.length, false, null)
+            sys_close(fd)
+            if opts.quiet && stats_out.matched_any : break
+        }
+        sys_close(dirfd)
+        stats_out.flush_out(true)
+        return
+    }
+
+    // Emit root files immediately for --files (zero batch allocations!)
+    if opts.mode == OutputMode.files_only && root_files.length > 0 {
+        each root_files as fe {
+            let lptr = names_ptr.@offset(fe.name_off)
+            join_display(display_prefix, lptr, fe.name_len, disp_buf)
+            write_path_line(stats_out.out_buf, disp_buf.data, disp_buf.length, opts)
+            stats_out.matched_any = true
+            stats_out.files_searched++
+            stats_out.flush_out(false)
+        }
+        root_files.clear()
+    }
+
+    let root_batch_jobs = Array[uint]{}
+    if root_files.length > 0 {
+        let off: uint = 0
+        while off < root_files.length {
+            let end = off + PAR_BATCH_FILES
+            if end > root_files.length : end = root_files.length
+            root_batch_jobs.append(alloc_raw_file_batch(root_path.data, root_path.bytes, display_prefix.data, display_prefix.bytes, names_ptr, root_files, off, end))
+            off = end
+        }
+    }
+    sys_close(dirfd)
+
+    let initial_jobs = root_dir_jobs.length + root_batch_jobs.length
+    if initial_jobs == 0 {
+        stats_out.flush_out(true)
+        return
+    }
+
+    // Adaptive thread count:
+    // - Small/medium repo trees (< 24 top-level dirs): cap at 8 threads to keep spawn cost low
+    //   while still giving high parallelism across split subdirectories.
+    // - Wide trees (>= 24 top-level dirs, e.g. 10k files): use full `threads` (up to 10).
+    let spawn_threads = threads
+    if opts.threads == 0 && opts.mode != OutputMode.files_only && root_dir_jobs.length > 0 && root_dir_jobs.length < 24 {
+        if spawn_threads > 8 : spawn_threads = 8
+    }
+    // Cap flat-dir thread count to initial_jobs so we don't spawn idle threads
+    if root_dir_jobs.length == 0 && initial_jobs < spawn_threads : spawn_threads = initial_jobs
+
+    // Create per-worker lock-free Chase-Lev deques
+    let local_deques = Array[atomic WorkDeque]{}
+    let di: uint = 0
+    while di < spawn_threads {
+        let ring = mem.alloc(DEQUE_CAP * size_of(uint))
+        let dq: atomic WorkDeque = WorkDeque { ring_addr: ring.@cast(uint) }
+        local_deques.append(dq)
+        di++
+    }
+    let deques: atomic Array[atomic WorkDeque] = local_deques
+
+    let overflow_lock: atomic Lock[Array[uint]] = Lock[Array[uint]].new(.{}) ! return
+    let ig_keep: atomic Lock[Array[IgnoreNode]] = Lock[Array[IgnoreNode]].new(.{}) ! return
+    let stats: atomic AtomicWalkStats = AtomicWalkStats { active_jobs: initial_jobs.to(int) }
+    let wake_mutex: atomic core.Mutex = core.Mutex.new() !!
+    let wake_cond: atomic sync.Cond = sync.Cond.new() !!
+    let out_mutex: atomic core.Mutex = core.Mutex.new() !!
+
+    // Distribute initial root jobs round-robin across worker deques BEFORE spawn!
+    // Every worker starts with work in its own local deque (zero initial steal/contention!)
+    let rr: uint = 0
+    each root_dir_jobs as jb {
+        if !deque_push(deques[rr % spawn_threads], jb) {
+            lock overflow_lock as ov : ov.append(jb)
+            atomic(stats.overflow_count + 1)
+        }
+        rr++
+    }
+    each root_batch_jobs as jb {
+        if !deque_push(deques[rr % spawn_threads], jb) {
+            lock overflow_lock as ov : ov.append(jb)
+            atomic(stats.overflow_count + 1)
+        }
+        rr++
+    }
+
+    // Spawn spawn_threads - 1 helper workers; main thread runs as worker 0 immediately!
+    let expected_helpers: int = (spawn_threads - 1).to(int)
+    let workers = Array[thread.Thread[void]]{}
+    let wi: uint = 1
+    while wi < spawn_threads {
+        let my_wid = wi
+        let th = thread.Thread[void].start(fn() {
+            let lopts = opts_addr.@cast(CliOptions)
+            let base_eng = eng_addr.@cast(SearchEngine)
+            let leng = is_regex_eng ? base_eng.clone_for_worker() : base_eng
+            let lfilt = filter_addr.@cast(FileFilter)
+
+            let w = WorkerState.new(lopts, leng, lfilt, out_mutex)
+            run_walk_worker(my_wid, spawn_threads, w, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+
+            w.flush_out(true)
+            if w.matched_any : atomic_store(stats.matched_any, true)
+            if w.had_error : atomic_store(stats.had_error, true)
+            atomic(stats.files_searched + w.files_searched)
+            atomic(stats.files_matched + w.files_matched)
+            atomic(stats.lines_matched + w.lines_matched)
+            atomic(stats.submatches_matched + w.submatches_matched)
+            atomic(stats.bytes_searched + w.bytes_searched)
+            atomic(stats.bytes_printed + w.bytes_printed)
+            let done_n = atomic(stats.finished_workers + 1) + 1
+            if done_n >= expected_helpers {
+                wake_mutex.lock()
+                wake_cond.broadcast()
+                wake_mutex.unlock()
+            }
+            if !fast_exit_ok : w.free_buffers()
+        }) ! break
+        workers.append(th)
+        wi++
+    }
+
+    // Main thread acts as worker 0 using stats_out directly!
+    stats_out.out_mutex = out_mutex
+    let prev_eng = stats_out.eng
+    if is_regex_eng : stats_out.eng = eng.clone_for_worker()
+    run_walk_worker(0, spawn_threads, stats_out, deques, overflow_lock, ig_keep, stats, wake_mutex, wake_cond)
+    stats_out.eng = prev_eng
+    stats_out.flush_out(true)
+    stats_out.out_mutex = null
+
+    if fast_exit_ok && workers.length == spawn_threads - 1 {
+        // Wait only until helpers finish flushing stdout & merging stats (skip ~250 us GC/epoll teardown before _exit!)
+        let spin: uint = 0
+        while atomic_load(stats.finished_workers) < expected_helpers && spin < 64 {
+            if (spin & 7) == 7 : sys_sched_yield()
+            spin++
+        }
+        if atomic_load(stats.finished_workers) < expected_helpers {
+            wake_mutex.lock()
+            while atomic_load(stats.finished_workers) < expected_helpers {
+                wake_cond.wait(wake_mutex, 0) _
+            }
+            wake_mutex.unlock()
+        }
+    } else {
+        each workers as th : th.await()
+
+        // Drain any leftover jobs (e.g. early -q exit) and free deque rings
+        di = 0
+        while di < spawn_threads {
+            let d = deques[di]
+            while true {
+                let left = deque_pop(d)
+                if left == 0 : break
+                mem.free(left.@cast(ptr))
+            }
+            mem.free(atomic_load(d.ring_addr).@cast(ptr))
+            di++
+        }
+        lock overflow_lock as ov {
+            each ov as left : mem.free(left.@cast(ptr))
+        }
+    }
+
+    // Keep ctx_lock rooted until after all workers flush & merge stats
+    lock ctx_lock as _ {}
+
+    if atomic_load(stats.matched_any) : stats_out.matched_any = true
+    if atomic_load(stats.had_error) : stats_out.had_error = true
+    stats_out.files_searched += atomic_load(stats.files_searched)
+    stats_out.files_matched += atomic_load(stats.files_matched)
+    stats_out.lines_matched += atomic_load(stats.lines_matched)
+    stats_out.submatches_matched += atomic_load(stats.submatches_matched)
+    stats_out.bytes_searched += atomic_load(stats.bytes_searched)
+    stats_out.bytes_printed += atomic_load(stats.bytes_printed)
+}
+
+#end
+
+// ============================================================================
+// Portable fallback walker (macOS / Windows / sorted mode)
+// ============================================================================
+fn walk_portable_sequential(root_path: String, display_prefix: String, root_ig: IgnoreNode, root_in_repo: bool, w: WorkerState) {
+    let opts = w.opts
+    let stack_path = Array[String]{ root_path }
+    let stack_disp = Array[String]{ display_prefix }
+    let stack_rel = Array[String]{ "" }
+    let stack_depth = Array[uint]{ 1 }
+    let stack_repo = Array[bool]{ root_in_repo }
+    let stack_ig = Array[IgnoreNode]{ root_ig }
+    let rel_buf = ByteBuffer.new(512)
+
+    while stack_path.length > 0 {
+        let idx = stack_path.length - 1
+        let dpath = stack_path[idx]; stack_path.remove(idx)
+        let ddisp = stack_disp[idx]; stack_disp.remove(idx)
+        let drel = stack_rel[idx]; stack_rel.remove(idx)
+        let depth = stack_depth[idx]; stack_depth.remove(idx)
+        let in_repo = stack_repo[idx]; stack_repo.remove(idx)
+        let cur_ig = stack_ig[idx]; stack_ig.remove(idx)
+
+        let iter = fs.read_dir(dpath) ! {
+            w.emit_error(dpath + ": failed to open directory")
+            continue
+        }
+        let names = Array[String]{}
+        let has_git = false
+        let has_gi = false
+        let has_ig = false
+        let has_rgi = false
+        while true {
+            let entry = iter.next() ! break
+            if !isset(entry) : break
+            if entry == ".git" : has_git = true
+            else if entry == ".gitignore" : has_gi = true
+            else if entry == ".ignore" : has_ig = true
+            else if entry == ".rgignore" : has_rgi = true
+            names.append(entry)
+        }
+        iter.close() _
+
+        if has_git : in_repo = true
+        let dir_ig = cur_ig
+        if !opts.no_ignore && ((has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) || ((has_ig || has_rgi) && !opts.no_ignore_dot)) {
+            let child_ig = IgnoreNode.child(cur_ig, drel.bytes)
+            if has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs : child_ig.add_file(fs.add(dpath, ".gitignore"), TIER_GITIGNORE)
+            if has_ig && !opts.no_ignore_dot : child_ig.add_file(fs.add(dpath, ".ignore"), TIER_IGNORE)
+            if has_rgi && !opts.no_ignore_dot : child_ig.add_file(fs.add(dpath, ".rgignore"), TIER_RGIGNORE)
+            if child_ig.has_rules : dir_ig = child_ig
+        }
+
+        each names as name {
+            if name == ".git" : continue
+            let full = fs.add(dpath, name)
+            let is_dir = fs.is_dir(full)
+            let is_dot = name.bytes > 0 && name.get(0) == '.'
+            join_rel(drel, name.data, name.bytes, rel_buf)
+            let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check(rel_buf.data, rel_buf.length, name.data, name.bytes, is_dir)
+            if verdict == 1 : continue
+            if is_dot && !opts.hidden && verdict != 2 : continue
+
+            if is_dir {
+                if opts.has_max_depth && depth >= opts.max_depth : continue
+                if w.filter.dir_excluded(rel_buf.data, rel_buf.length, name.data, name.bytes) : continue
+                stack_path.append(full)
+                stack_disp.append(ddisp + name + "/")
+                stack_rel.append(rel_buf.to_string())
+                stack_depth.append(depth + 1)
+                stack_repo.append(in_repo)
+                stack_ig.append(dir_ig)
+            } else {
+                if !w.filter.file_allowed(rel_buf.data, rel_buf.length, name.data, name.bytes) : continue
+                let disp = ddisp + name
+                if opts.mode == OutputMode.files_only {
+                    write_path_line(w.out_buf, disp.data, disp.bytes, opts)
+                    w.matched_any = true
+                    w.files_searched++
+                    w.flush_out(false)
+                    continue
+                }
+                search_file_portable(full, disp, false, w)
+                if opts.quiet && w.matched_any : return
+            }
+        }
+    }
+    w.flush_out(true)
+}
+
+fn walk_sorted_dir(root_path: String, display_prefix: String, root_ig: IgnoreNode, root_in_repo: bool, opts: CliOptions, w: WorkerState) {
+    let found_paths = Array[String]{}
+    let found_disps = Array[String]{}
+    collect_sorted_files(root_path, display_prefix, "", 1, root_in_repo, root_ig, opts, w, found_paths, found_disps)
+
+    each found_paths as fpath, idx {
+        let disp = found_disps[idx]
+        if opts.mode == OutputMode.files_only {
+            write_path_line(w.out_buf, disp.data, disp.bytes, opts)
+            w.matched_any = true
+            w.files_searched++
+            w.flush_out(false)
+            continue
+        }
+        #if OS == "linux"
+        let fd = sys_open_file(fpath.data_cstring.@cast(ptr))
+        if fd < 0 {
+            w.emit_error(disp + ": failed to open file")
+            continue
+        }
+        search_open_fd(w, fd, disp.data, disp.bytes, false, null)
+        sys_close(fd)
+        #else
+        search_file_portable(fpath, disp, false, w)
+        #end
+        if opts.quiet && w.matched_any : break
+    }
+    w.flush_out(true)
+}
+
+fn collect_sorted_files(
+    dpath: String,
+    ddisp: String,
+    drel: String,
+    depth: uint,
+    in_repo: bool,
+    cur_ig: IgnoreNode,
+    opts: CliOptions,
+    w: WorkerState,
+    out_paths: Array[String],
+    out_disps: Array[String]
+) {
+    let iter = fs.read_dir(dpath) ! {
+        w.emit_error(dpath + ": failed to open directory")
+        return
+    }
+    let names = Array[String]{}
+    let has_git = false
+    let has_gi = false
+    let has_ig = false
+    let has_rgi = false
+    while true {
+        let entry = iter.next() ! break
+        if !isset(entry) : break
+        if entry == ".git" : has_git = true
+        else if entry == ".gitignore" : has_gi = true
+        else if entry == ".ignore" : has_ig = true
+        else if entry == ".rgignore" : has_rgi = true
+        names.append(entry)
+    }
+    iter.close() _
+
+    let rev = opts.sort_mode == SortMode.path_rev
+    let sorted_names = names.sorted(fn(a: String, b: String) bool {
+        return rev ? (a < b) : (a > b)
+    })
+
+    if has_git : in_repo = true
+    let dir_ig = cur_ig
+    if !opts.no_ignore && ((has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs) || ((has_ig || has_rgi) && !opts.no_ignore_dot)) {
+        let child_ig = IgnoreNode { parent: cur_ig, base_rel_len: drel.bytes }
+        if has_gi && (in_repo || !opts.require_git) && !opts.no_ignore_vcs : child_ig.add_file(fs.add(dpath, ".gitignore"), TIER_GITIGNORE)
+        if has_ig && !opts.no_ignore_dot : child_ig.add_file(fs.add(dpath, ".ignore"), TIER_IGNORE)
+        if has_rgi && !opts.no_ignore_dot : child_ig.add_file(fs.add(dpath, ".rgignore"), TIER_RGIGNORE)
+        if child_ig.has_rules : dir_ig = child_ig
+    }
+
+    let rel_buf = ByteBuffer.new(256)
+    each sorted_names as name {
+        if name == ".git" : continue
+        let full = dpath == "/" ? ("/" + name) : (dpath + "/" + name)
+        let is_dir = fs.is_dir(full)
+        let is_dot = name.bytes > 0 && name.get(0) == '.'
+        join_rel(drel, name.data, name.bytes, rel_buf)
+        let verdict = opts.no_ignore ? 0.to(u8) : dir_ig.check(rel_buf.data, rel_buf.length, name.data, name.bytes, is_dir)
+        if verdict == 1 : continue
+        if is_dot && !opts.hidden && verdict != 2 : continue
+
+        if is_dir {
+            if opts.has_max_depth && depth >= opts.max_depth : continue
+            if w.filter.dir_excluded(rel_buf.data, rel_buf.length, name.data, name.bytes) : continue
+            collect_sorted_files(full, ddisp + name + "/", rel_buf.to_string(), depth + 1, in_repo, dir_ig, opts, w, out_paths, out_disps)
+        } else {
+            if !w.filter.file_allowed(rel_buf.data, rel_buf.length, name.data, name.bytes) : continue
+            out_paths.append(full)
+            out_disps.append(ddisp + name)
+        }
+    }
+}
+
++ fn search_file_portable(path: String, disp: String, is_explicit: bool, w: WorkerState) {
+    let data = fs.read(path) ! {
+        w.emit_error(disp + ": failed to read file")
+        return
+    }
+    w.files_searched++
+    if w.opts.search_zip && data.bytes >= 2 {
+        let fmt = detect_compressed_format(data.data, data.bytes)
+        if isset(fmt) {
+            search_compressed_stream(w, fmt, data.data, data.bytes, -1, disp.data, disp.bytes, is_explicit, null)
+            return
+        }
+    }
+    w.bytes_searched += data.bytes
+    let matched, mlines, msubs = search_whole_buffer(w, disp.data, disp.bytes, data.data, data.bytes, is_explicit)
+    if matched {
+        w.matched_any = true
+        w.files_matched++
+        w.lines_matched += mlines
+        w.submatches_matched += msubs
+    }
+    w.flush_out(false)
+}

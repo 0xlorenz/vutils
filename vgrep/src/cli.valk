@@ -1,0 +1,602 @@
+@unsafe
+
+use valk.core
+use valk.fs
+
+value VGREP_VERSION ("0.1.0")
+
+enum OutputMode: u8 {
+    normal
+    count
+    count_matches
+    files_with_matches
+    files_without_match
+    files_only
+}
+
+enum ColorChoice: u8 {
+    auto
+    always
+    never
+}
+
+enum CaseMode: u8 {
+    sensitive
+    insensitive
+    smart
+}
+
+enum SortMode: u8 {
+    none
+    path
+    path_rev
+}
+
+class CliOptions {
+    + patterns: Array[String] (.{})
+    + paths: Array[String] (.{})
+
+    // Pattern flags
+    + fixed_strings: bool (false)
+    + case_mode: CaseMode (CaseMode.sensitive)
+    + word_regexp: bool (false)
+    + line_regexp: bool (false)
+    + invert_match: bool (false)
+    + multiline: bool (false)
+    + crlf: bool (false)
+    + search_zip: bool (false)        // -z / --search-zip
+    + has_replace: bool (false)       // -r / --replace
+    + replace: String ("")
+
+    // File / walk filter flags
+    + hidden: bool (false)
+    + no_ignore: bool (false)
+    + no_ignore_vcs: bool (false)
+    + no_ignore_parent: bool (false)
+    + no_ignore_dot: bool (false)
+    + no_ignore_exclude: bool (false)
+    + no_ignore_global: bool (false)
+    + require_git: bool (true)
+    + follow_links: bool (false)
+    + one_file_system: bool (false)
+    + text_mode: bool (false)         // -a / --text (search binary files)
+    + binary_mode: bool (false)       // --binary
+    + max_depth: uint (0)             // 0 = unlimited
+    + has_max_depth: bool (false)
+    + max_filesize: uint (0)          // 0 = unlimited
+    + globs: Array[String] (.{})
+    + iglobs: Array[String] (.{})
+    + glob_case_insensitive: bool (false)
+    + types_inc: Array[String] (.{})
+    + types_exc: Array[String] (.{})
+    + ignore_files: Array[String] (.{})
+
+    // Output flags
+    + mode: OutputMode (OutputMode.normal)
+    + quiet: bool (false)
+    + include_zero: bool (false)
+    + max_count: uint (0)             // 0 = unlimited
+    + only_matching: bool (false)
+    + line_number: bool (false)
+    + line_number_set: bool (false)
+    + column: bool (false)
+    + byte_offset: bool (false)
+    + with_filename: bool (false)
+    + with_filename_set: bool (false)
+    + heading: bool (false)
+    + heading_set: bool (false)
+    + null_sep: bool (false)
+    + vimgrep: bool (false)
+    + json_mode: bool (false)         // --json (ripgrep JSON Lines)
+    + stats: bool (false)
+    + no_messages: bool (false)
+    + after_context: uint (0)
+    + before_context: uint (0)
+    + context_sep: String ("--")
+    + no_context_sep: bool (false)
+    + color_choice: ColorChoice (ColorChoice.auto)
+    + use_color: bool (false)
+    + threads: uint (0)               // 0 = auto
+    + sort_mode: SortMode (SortMode.none)
+    + use_mmap: bool (false)
+    + no_mmap: bool (false)
+    + use_uring: bool (false)         // Linux io_uring batched reads (--uring for cold/high-latency I/O)
+
+    // Special immediate actions
+    + show_help: bool (false)
+    + show_version: bool (false)
+    + show_type_list: bool (false)
+
+    // Effective flags resolved after CLI parsing
+    + effective_ignore_case: bool (false)
+    + show_filename: bool (false)
+    + show_line_number: bool (false)
+    + show_heading: bool (false)
+    + is_tty: bool (false)
+}
+
++ fn parse_cli(args: Array[String]) (CliOptions, ?String) {
+    let opts = CliOptions {}
+    let end_of_flags = false
+    let positionals = Array[String]{}
+    let has_explicit_pattern = false
+    let unrestricted_level: uint = 0
+
+    let i: uint = 1
+    let n = args.length
+    while i < n {
+        let arg = args[i]
+        i++
+
+        if end_of_flags || arg.bytes == 0 || arg.get(0) != '-' || arg == "-" {
+            positionals.append(arg)
+            continue
+        }
+
+        if arg == "--" {
+            end_of_flags = true
+            continue
+        }
+
+        // Long flags (--...)
+        if arg.starts_with("--") {
+            let key = arg
+            let val: ?String = null
+            let eq = arg.index_of_byte('=') ! uint.$max
+            if eq != uint.$max {
+                key = arg.range(0, eq)
+                val = arg.range(eq + 1, arg.bytes - eq - 1)
+            }
+
+            if key == "--help" { opts.show_help = true; continue }
+            if key == "--version" { opts.show_version = true; continue }
+            if key == "--type-list" { opts.show_type_list = true; continue }
+            if key == "--fixed-strings" { opts.fixed_strings = true; continue }
+            if key == "--no-fixed-strings" { opts.fixed_strings = false; continue }
+            if key == "--ignore-case" { opts.case_mode = CaseMode.insensitive; continue }
+            if key == "--case-sensitive" { opts.case_mode = CaseMode.sensitive; continue }
+            if key == "--smart-case" { opts.case_mode = CaseMode.smart; continue }
+            if key == "--word-regexp" { opts.word_regexp = true; continue }
+            if key == "--line-regexp" { opts.line_regexp = true; continue }
+            if key == "--invert-match" { opts.invert_match = true; continue }
+            if key == "--multiline" { opts.multiline = true; continue }
+            if key == "--no-multiline" { opts.multiline = false; continue }
+            if key == "--crlf" { opts.crlf = true; continue }
+            if key == "--no-crlf" { opts.crlf = false; continue }
+            if key == "--search-zip" { opts.search_zip = true; continue }
+            if key == "--no-search-zip" { opts.search_zip = false; continue }
+            if key == "--json" { opts.json_mode = true; continue }
+            if key == "--no-json" { opts.json_mode = false; continue }
+            if key == "--uring" { opts.use_uring = true; continue }
+            if key == "--no-uring" { opts.use_uring = false; continue }
+            if key == "--hidden" { opts.hidden = true; continue }
+            if key == "--no-hidden" { opts.hidden = false; continue }
+            if key == "--no-ignore" { opts.no_ignore = true; continue }
+            if key == "--ignore" { opts.no_ignore = false; continue }
+            if key == "--no-ignore-vcs" { opts.no_ignore_vcs = true; continue }
+            if key == "--no-ignore-parent" { opts.no_ignore_parent = true; continue }
+            if key == "--no-ignore-dot" { opts.no_ignore_dot = true; continue }
+            if key == "--no-ignore-exclude" { opts.no_ignore_exclude = true; continue }
+            if key == "--no-ignore-global" { opts.no_ignore_global = true; continue }
+            if key == "--require-git" { opts.require_git = true; continue }
+            if key == "--no-require-git" { opts.require_git = false; continue }
+            if key == "--follow" { opts.follow_links = true; continue }
+            if key == "--no-follow" { opts.follow_links = false; continue }
+            if key == "--one-file-system" { opts.one_file_system = true; continue }
+            if key == "--text" { opts.text_mode = true; continue }
+            if key == "--no-text" { opts.text_mode = false; continue }
+            if key == "--binary" { opts.binary_mode = true; continue }
+            if key == "--count" { opts.mode = OutputMode.count; continue }
+            if key == "--count-matches" { opts.mode = OutputMode.count_matches; continue }
+            if key == "--include-zero" { opts.include_zero = true; continue }
+            if key == "--no-include-zero" { opts.include_zero = false; continue }
+            if key == "--files-with-matches" { opts.mode = OutputMode.files_with_matches; continue }
+            if key == "--files-without-match" { opts.mode = OutputMode.files_without_match; continue }
+            if key == "--files" { opts.mode = OutputMode.files_only; continue }
+            if key == "--quiet" { opts.quiet = true; continue }
+            if key == "--only-matching" { opts.only_matching = true; continue }
+            if key == "--line-number" { opts.line_number = true; opts.line_number_set = true; continue }
+            if key == "--no-line-number" { opts.line_number = false; opts.line_number_set = true; continue }
+            if key == "--column" { opts.column = true; continue }
+            if key == "--no-column" { opts.column = false; continue }
+            if key == "--byte-offset" { opts.byte_offset = true; continue }
+            if key == "--no-byte-offset" { opts.byte_offset = false; continue }
+            if key == "--with-filename" { opts.with_filename = true; opts.with_filename_set = true; continue }
+            if key == "--no-filename" { opts.with_filename = false; opts.with_filename_set = true; continue }
+            if key == "--heading" { opts.heading = true; opts.heading_set = true; continue }
+            if key == "--no-heading" { opts.heading = false; opts.heading_set = true; continue }
+            if key == "--null" { opts.null_sep = true; continue }
+            if key == "--vimgrep" { opts.vimgrep = true; continue }
+            if key == "--stats" { opts.stats = true; continue }
+            if key == "--no-messages" { opts.no_messages = true; continue }
+            if key == "--pretty" {
+                opts.color_choice = ColorChoice.always
+                opts.heading = true; opts.heading_set = true
+                opts.line_number = true; opts.line_number_set = true
+                continue
+            }
+            if key == "--no-context-separator" { opts.no_context_sep = true; continue }
+            if key == "--glob-case-insensitive" { opts.glob_case_insensitive = true; continue }
+            if key == "--no-glob-case-insensitive" { opts.glob_case_insensitive = false; continue }
+            if key == "--mmap" { opts.use_mmap = true; opts.no_mmap = false; continue }
+            if key == "--no-mmap" { opts.no_mmap = true; opts.use_mmap = false; continue }
+            if key == "--sort-files" { opts.sort_mode = SortMode.path; continue }
+            if key == "--no-sort-files" { opts.sort_mode = SortMode.none; continue }
+            if key == "--unrestricted" { unrestricted_level++; continue }
+
+            // Long flags that take a value
+            let v: String = ""
+            if isset(val) {
+                v = val
+            } else {
+                if i >= n : return (opts, "vgrep: flag " + key + " requires a value")
+                v = args[i]
+                i++
+            }
+
+            if key == "--regexp" {
+                opts.patterns.append(v)
+                has_explicit_pattern = true
+                continue
+            }
+            if key == "--replace" {
+                opts.has_replace = true
+                opts.replace = v
+                continue
+            }
+            if key == "--file" {
+                let err = load_patterns_file(v, opts.patterns)
+                if isset(err) : return (opts, err)
+                has_explicit_pattern = true
+                continue
+            }
+            if key == "--glob" { opts.globs.append(v); continue }
+            if key == "--glob-not" {
+                if v.starts_with("!") : opts.globs.append(v.range(1, v.bytes - 1))
+                else : opts.globs.append("!" + v)
+                continue
+            }
+            if key == "--iglob" { opts.iglobs.append(v); continue }
+            if key == "--type" { opts.types_inc.append(v); continue }
+            if key == "--type-not" { opts.types_exc.append(v); continue }
+            if key == "--ignore-file" { opts.ignore_files.append(v); continue }
+            if key == "--context-separator" { opts.context_sep = v; opts.no_context_sep = false; continue }
+            if key == "--color" {
+                if v == "always" || v == "ansi" : opts.color_choice = ColorChoice.always
+                else if v == "never" : opts.color_choice = ColorChoice.never
+                else if v == "auto" : opts.color_choice = ColorChoice.auto
+                else : return (opts, "vgrep: invalid --color value: " + v)
+                continue
+            }
+            if key == "--sort" {
+                if v == "none" : opts.sort_mode = SortMode.none
+                else if v == "path" : opts.sort_mode = SortMode.path
+                else : return (opts, "vgrep: unsupported --sort mode: " + v)
+                continue
+            }
+            if key == "--sortr" {
+                if v == "none" : opts.sort_mode = SortMode.none
+                else if v == "path" : opts.sort_mode = SortMode.path_rev
+                else : return (opts, "vgrep: unsupported --sortr mode: " + v)
+                continue
+            }
+            if key == "--max-count" {
+                let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid --max-count: " + v)
+                opts.max_count = num
+                continue
+            }
+            if key == "--threads" {
+                let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid --threads: " + v)
+                opts.threads = num
+                continue
+            }
+            if key == "--max-depth" || key == "--maxdepth" {
+                let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid --max-depth: " + v)
+                opts.max_depth = num
+                opts.has_max_depth = true
+                continue
+            }
+            if key == "--max-filesize" {
+                let sz = parse_filesize(v) ! return (opts, "vgrep: invalid --max-filesize: " + v)
+                opts.max_filesize = sz
+                continue
+            }
+            if key == "--after-context" {
+                let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid --after-context: " + v)
+                opts.after_context = num
+                continue
+            }
+            if key == "--before-context" {
+                let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid --before-context: " + v)
+                opts.before_context = num
+                continue
+            }
+            if key == "--context" {
+                let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid --context: " + v)
+                opts.before_context = num
+                opts.after_context = num
+                continue
+            }
+
+            return (opts, "vgrep: unrecognized flag '" + key + "'")
+        }
+
+        // Short flags (-...) — supports clustering like -inF and attached values like -m5 or -ePAT
+        let j: uint = 1
+        while j < arg.bytes {
+            let ch = arg.get(j)
+            j++
+
+            if ch == 'h' { opts.show_help = true; continue }
+            if ch == 'V' { opts.show_version = true; continue }
+            if ch == 'F' { opts.fixed_strings = true; continue }
+            if ch == 'i' { opts.case_mode = CaseMode.insensitive; continue }
+            if ch == 's' { opts.case_mode = CaseMode.sensitive; continue }
+            if ch == 'S' { opts.case_mode = CaseMode.smart; continue }
+            if ch == 'w' { opts.word_regexp = true; continue }
+            if ch == 'x' { opts.line_regexp = true; continue }
+            if ch == 'v' { opts.invert_match = true; continue }
+            if ch == 'U' { opts.multiline = true; continue }
+            if ch == '.' { opts.hidden = true; continue }
+            if ch == 'L' { opts.follow_links = true; continue }
+            if ch == 'a' { opts.text_mode = true; continue }
+            if ch == 'z' { opts.search_zip = true; continue }
+            if ch == 'c' { opts.mode = OutputMode.count; continue }
+            if ch == 'l' { opts.mode = OutputMode.files_with_matches; continue }
+            if ch == 'q' { opts.quiet = true; continue }
+            if ch == 'o' { opts.only_matching = true; continue }
+            if ch == 'n' { opts.line_number = true; opts.line_number_set = true; continue }
+            if ch == 'N' { opts.line_number = false; opts.line_number_set = true; continue }
+            if ch == 'b' { opts.byte_offset = true; continue }
+            if ch == 'H' { opts.with_filename = true; opts.with_filename_set = true; continue }
+            if ch == 'I' { opts.with_filename = false; opts.with_filename_set = true; continue }
+            if ch == '0' { opts.null_sep = true; continue }
+            if ch == 'u' { unrestricted_level++; continue }
+            if ch == 'p' {
+                opts.color_choice = ColorChoice.always
+                opts.heading = true; opts.heading_set = true
+                opts.line_number = true; opts.line_number_set = true
+                continue
+            }
+
+            // Short flags taking a value
+            if ch == 'e' || ch == 'f' || ch == 'r' || ch == 'g' || ch == 'G' || ch == 't' || ch == 'T' || ch == 'm' || ch == 'j' || ch == 'd' || ch == 'A' || ch == 'B' || ch == 'C' {
+                let v: String = ""
+                if j < arg.bytes {
+                    v = arg.range(j, arg.bytes - j)
+                    j = arg.bytes
+                } else {
+                    if i >= n : return (opts, "vgrep: flag -" + ch.to_ascii_string() + " requires a value")
+                    v = args[i]
+                    i++
+                }
+                if ch == 'e' {
+                    opts.patterns.append(v)
+                    has_explicit_pattern = true
+                } else if ch == 'r' {
+                    opts.has_replace = true
+                    opts.replace = v
+                } else if ch == 'f' {
+                    let err = load_patterns_file(v, opts.patterns)
+                    if isset(err) : return (opts, err)
+                    has_explicit_pattern = true
+                } else if ch == 'g' {
+                    opts.globs.append(v)
+                } else if ch == 'G' {
+                    if v.starts_with("!") : opts.globs.append(v.range(1, v.bytes - 1))
+                    else : opts.globs.append("!" + v)
+                } else if ch == 't' {
+                    opts.types_inc.append(v)
+                } else if ch == 'T' {
+                    opts.types_exc.append(v)
+                } else if ch == 'm' {
+                    let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid -m value: " + v)
+                    opts.max_count = num
+                } else if ch == 'j' {
+                    let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid -j value: " + v)
+                    opts.threads = num
+                } else if ch == 'd' {
+                    let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid -d value: " + v)
+                    opts.max_depth = num
+                    opts.has_max_depth = true
+                } else if ch == 'A' {
+                    let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid -A value: " + v)
+                    opts.after_context = num
+                } else if ch == 'B' {
+                    let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid -B value: " + v)
+                    opts.before_context = num
+                } else if ch == 'C' {
+                    let num = parse_uint_strict(v) ! return (opts, "vgrep: invalid -C value: " + v)
+                    opts.before_context = num
+                    opts.after_context = num
+                }
+                continue
+            }
+
+            return (opts, "vgrep: unrecognized flag '-" + ch.to_ascii_string() + "'")
+        }
+    }
+
+    if unrestricted_level >= 1 : opts.no_ignore = true
+    if unrestricted_level >= 2 : opts.hidden = true
+    if unrestricted_level >= 3 : opts.text_mode = true
+
+    if opts.show_help || opts.show_version || opts.show_type_list {
+        return (opts, null)
+    }
+
+    if opts.mode == OutputMode.files_only {
+        each positionals as p : opts.paths.append(p)
+    } else if !has_explicit_pattern {
+        if positionals.length == 0 {
+            return (opts, "vgrep: missing search pattern (try --help)")
+        }
+        opts.patterns.append(positionals[0])
+        let pi: uint = 1
+        while pi < positionals.length {
+            opts.paths.append(positionals[pi])
+            pi++
+        }
+    } else {
+        each positionals as p : opts.paths.append(p)
+    }
+
+    // Resolve smart-case
+    if opts.case_mode == CaseMode.insensitive {
+        opts.effective_ignore_case = true
+    } else if opts.case_mode == CaseMode.smart {
+        let has_upper = false
+        each opts.patterns as pat {
+            let k: uint = 0
+            while k < pat.bytes {
+                let c = pat.get(k)
+                if c >= 'A' && c <= 'Z' { has_upper = true; break }
+                k++
+            }
+            if has_upper : break
+        }
+        opts.effective_ignore_case = !has_upper
+    }
+
+    // Resolve TTY & output defaults matching ripgrep
+    opts.is_tty = sys_is_tty(1)
+
+    if opts.color_choice == ColorChoice.always {
+        opts.use_color = true
+    } else if opts.color_choice == ColorChoice.never {
+        opts.use_color = false
+    } else {
+        let no_color = core.getenv("NO_COLOR") ! ""
+        let term = core.getenv("TERM") ! ""
+        opts.use_color = opts.is_tty && no_color.bytes == 0 && term != "dumb"
+    }
+
+    if opts.json_mode {
+        opts.use_color = false
+        opts.show_heading = false
+        opts.show_filename = true
+        opts.show_line_number = opts.line_number_set ? opts.line_number : true
+    } else if opts.vimgrep {
+        opts.show_line_number = true
+        opts.column = true
+        opts.show_heading = false
+        opts.show_filename = true
+    } else {
+        if opts.line_number_set {
+            opts.show_line_number = opts.line_number
+        } else if opts.column {
+            opts.show_line_number = true
+        } else {
+            opts.show_line_number = opts.is_tty
+        }
+
+        if opts.heading_set {
+            opts.show_heading = opts.heading
+        } else {
+            opts.show_heading = opts.is_tty
+        }
+    }
+
+    return (opts, null)
+}
+
+fn load_patterns_file(path: String, out: Array[String]) ?String {
+    let data = fs.read(path) ! return "vgrep: failed to read pattern file: " + path
+    let start: uint = 0
+    let len = data.bytes
+    while start < len {
+        let nl = data.index_of_byte('\n', start) ! len
+        let end = nl
+        if end > start && data.get(end - 1) == '\r' : end--
+        out.append(data.range(start, end - start))
+        start = nl < len ? nl + 1 : len
+    }
+    return null
+}
+
+fn parse_uint_strict(s: String) uint !SyntaxError {
+    return s.to_uint() !>
+}
+
+fn parse_filesize(s: String) uint !SyntaxError {
+    if s.bytes == 0 : return s.to_uint() !>
+    let last = s.get(s.bytes - 1)
+    let mult: uint = 1
+    let num_part = s
+    if last == 'K' || last == 'k' { mult = 1024; num_part = s.range(0, s.bytes - 1) }
+    else if last == 'M' || last == 'm' { mult = 1024 * 1024; num_part = s.range(0, s.bytes - 1) }
+    else if last == 'G' || last == 'g' { mult = 1024 * 1024 * 1024; num_part = s.range(0, s.bytes - 1) }
+    let base = parse_uint_strict(num_part) !>
+    return base * mult
+}
+
++ fn print_help() {
+    let text =
+        "vgrep " + VGREP_VERSION + " - fast ripgrep-compatible search tool written in Valk\n\n" +
+        "USAGE:\n" +
+        "    vgrep [OPTIONS] PATTERN [PATH ...]\n" +
+        "    vgrep [OPTIONS] -e PATTERN ... [PATH ...]\n" +
+        "    vgrep [OPTIONS] --files [PATH ...]\n\n" +
+        "SEARCH OPTIONS:\n" +
+        "    -e, --regexp PATTERN     Pattern to search for (repeatable)\n" +
+        "    -f, --file FILE          Read patterns from FILE, one per line\n" +
+        "    -F, --fixed-strings      Treat patterns as literal strings\n" +
+        "    -i, --ignore-case        Case-insensitive search\n" +
+        "    -s, --case-sensitive     Case-sensitive search (default)\n" +
+        "    -S, --smart-case         Case-insensitive unless pattern has uppercase\n" +
+        "    -w, --word-regexp        Only match whole words\n" +
+        "    -x, --line-regexp        Only match whole lines\n" +
+        "    -v, --invert-match       Select non-matching lines\n" +
+        "    -a, --text               Search binary files as text\n" +
+        "    -z, --search-zip         Search compressed (.gz, .zst) files in-process\n" +
+        "    -r, --replace TEXT       Replace matches with TEXT in output ($1, ${name})\n" +
+        "    -m, --max-count NUM      Stop after NUM matching lines per file\n" +
+        "    -j, --threads NUM        Number of worker threads (0 = auto)\n" +
+        "        --sort MODE          Sort files (none, path)\n" +
+        "        --mmap / --no-mmap   Enable or disable mmap on large files\n" +
+        "        --uring / --no-uring Enable or disable Linux io_uring batch reads\n\n" +
+        "FILTER OPTIONS:\n" +
+        "    -g, --glob GLOB          Include or exclude (!GLOB) files/dirs\n" +
+        "    -G, --glob-not GLOB      Exclude files/dirs matching GLOB\n" +
+        "        --iglob GLOB         Case-insensitive glob\n" +
+        "    -t, --type TYPE          Only search files matching TYPE\n" +
+        "    -T, --type-not TYPE      Skip files matching TYPE\n" +
+        "        --type-list          Show all supported file types\n" +
+        "    -., --hidden             Search hidden files and directories\n" +
+        "    -d, --max-depth NUM      Limit directory traversal depth\n" +
+        "    -L, --follow             Follow symbolic links\n" +
+        "        --max-filesize SIZE  Skip files larger than SIZE (e.g. 10M)\n" +
+        "        --one-file-system    Do not cross filesystem boundaries\n" +
+        "        --no-ignore          Do not respect .gitignore/.ignore/.rgignore\n" +
+        "        --no-ignore-vcs      Do not respect .gitignore/.git/info/exclude\n" +
+        "        --no-require-git     Use .gitignore even outside git repos\n" +
+        "        --ignore-file PATH   Additional gitignore-style file\n" +
+        "    -u, --unrestricted       -u: --no-ignore, -uu: +hidden, -uuu: +text\n\n" +
+        "OUTPUT OPTIONS:\n" +
+        "    -c, --count              Print count of matching lines per file\n" +
+        "        --count-matches      Print count of individual matches per file\n" +
+        "        --include-zero       With -c, include files with 0 matches\n" +
+        "    -l, --files-with-matches Print only paths with matches\n" +
+        "        --files-without-match Print only paths without matches\n" +
+        "        --files              Print each file that would be searched\n" +
+        "    -q, --quiet              Do not print output; exit 0 on first match\n" +
+        "    -o, --only-matching      Print only matching parts of lines\n" +
+        "    -n, --line-number        Show 1-based line numbers\n" +
+        "    -N, --no-line-number     Suppress line numbers\n" +
+        "        --column             Show 1-based column numbers\n" +
+        "    -b, --byte-offset        Show 0-based byte offset of lines/matches\n" +
+        "    -H, --with-filename      Print file path for each match\n" +
+        "    -I, --no-filename        Suppress file paths\n" +
+        "        --heading / --no-heading  Group matches under file path\n" +
+        "    -p, --pretty             Shorthand for --color=always --heading -n\n" +
+        "    -A, -B, -C NUM           Print context lines around matches\n" +
+        "    -0, --null               Follow file paths with NUL byte\n" +
+        "        --vimgrep            Print path:line:col:text per match\n" +
+        "        --json               Print ripgrep-compatible JSON Lines\n" +
+        "        --color WHEN         auto, always, never\n" +
+        "        --stats              Print search statistics\n" +
+        "        --no-messages        Suppress file open/read errors\n" +
+        "    -h, --help               Show this help\n" +
+        "    -V, --version            Show version\n"
+    sys_write_all(1, text.data, text.bytes)
+}

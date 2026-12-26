@@ -1,0 +1,187 @@
+@unsafe
+
+use valk.core
+use valk.fs
+use valk.io
+use valk.time
+
+fn main(args: Array[String]) i32 {
+    sys_ignore_sigpipe_default()
+
+    let t0 = time.mono_ns()
+    let opts, cli_err = parse_cli(args)
+    if isset(cli_err) {
+        let msg = cli_err + "\n"
+        sys_write_all(2, msg.data, msg.bytes)
+        return 2
+    }
+
+    if opts.show_help {
+        print_help()
+        return 0
+    }
+    if opts.show_version {
+        let v = "vgrep " + VGREP_VERSION + "\n"
+        sys_write_all(1, v.data, v.bytes)
+        return 0
+    }
+    if opts.show_type_list {
+        print_type_list()
+        return 0
+    }
+
+    let filter, filt_err = FileFilter.build(opts)
+    if isset(filt_err) {
+        let msg = filt_err + "\n"
+        sys_write_all(2, msg.data, msg.bytes)
+        return 2
+    }
+
+    let eng, eng_err = SearchEngine.build(opts)
+    if isset(eng_err) {
+        let msg = eng_err + "\n"
+        sys_write_all(2, msg.data, msg.bytes)
+        return 2
+    }
+
+    // Determine paths vs stdin (matches ripgrep/bgrep behavior):
+    // With no paths, read stdin if fd 0 is a pipe/file/socket; otherwise search "."
+    let read_stdin = false
+    if opts.paths.length == 0 {
+        if opts.mode != OutputMode.files_only && sys_stdin_is_readable_input() {
+            read_stdin = true
+        } else {
+            opts.paths.append(".")
+        }
+    }
+
+    // Resolve show_filename default (matches ripgrep):
+    // - --json or --vimgrep -> always show filename
+    // - Multiple paths OR any directory path -> show filenames
+    // - Single file or stdin -> hide filenames unless -H
+    if opts.json_mode || opts.vimgrep {
+        opts.show_filename = true
+    } else if opts.with_filename_set {
+        opts.show_filename = opts.with_filename
+    } else if read_stdin {
+        opts.show_filename = false
+    } else if opts.paths.length > 1 {
+        opts.show_filename = true
+    } else {
+        let p0 = opts.paths[0]
+        if p0 == "-" {
+            opts.show_filename = false
+        } else {
+            opts.show_filename = fs.is_dir(p0)
+        }
+    }
+
+    // Stdin line-number default: off on tty unless explicitly asked with -n (kept on for --json)
+    if read_stdin && !opts.line_number_set && !opts.column && !opts.vimgrep && !opts.json_mode {
+        opts.show_line_number = false
+    }
+
+    let w = WorkerState.new(opts, eng, filter, null)
+
+    if read_stdin {
+        search_stdin(w)
+    } else {
+        each opts.paths as p {
+            if opts.quiet && w.matched_any : break
+            if p == "-" {
+                search_stdin(w)
+                continue
+            }
+            #if OS == "linux"
+            let ok, kind, _, _, _ = sys_stat_path_info(p.data_cstring.@cast(ptr), true)
+            if !ok {
+                w.emit_error(p + ": No such file or directory")
+                continue
+            }
+            let fast_exit_ok = opts.paths.length == 1
+            if kind == KIND_DIR {
+                walk_and_search_dir(p, opts, eng, filter, args, w, fast_exit_ok)
+            } else {
+                if opts.mode == OutputMode.files_only {
+                    write_path_line(w.out_buf, p.data, p.bytes, opts)
+                    w.matched_any = true
+                    w.files_searched++
+                } else {
+                    search_explicit_file_linux(p, opts, eng, filter, args, null, w, fast_exit_ok)
+                }
+            }
+            #else
+            if !fs.exists(p) {
+                w.emit_error(p + ": No such file or directory")
+                continue
+            }
+            if fs.is_dir(p) {
+                walk_and_search_dir(p, opts, eng, filter, args, w)
+            } else {
+                if opts.mode == OutputMode.files_only {
+                    write_path_line(w.out_buf, p.data, p.bytes, opts)
+                    w.matched_any = true
+                    w.files_searched++
+                } else {
+                    search_file_portable(p, p, true, w)
+                }
+            }
+            #end
+        }
+    }
+
+    w.flush_out(true)
+
+    if opts.json_mode {
+        let elapsed_ns = time.mono_ns() - t0
+        let sum_buf = ByteBuffer.new(512)
+        json_emit_summary(sum_buf, elapsed_ns, w.files_searched, w.files_matched, w.bytes_searched, w.bytes_printed, w.lines_matched, w.submatches_matched)
+        sys_write_all(1, sum_buf.data, sum_buf.length)
+    } else if opts.stats {
+        let elapsed_ns = time.mono_ns() - t0
+        let ms = elapsed_ns.to(f64) / 1000000.0
+        let s = "\n" +
+            w.lines_matched.to_string() + " matched lines\n" +
+            w.files_matched.to_string() + " files contained matches\n" +
+            w.files_searched.to_string() + " files searched\n" +
+            w.bytes_searched.to_string() + " bytes searched\n" +
+            ms.to_string() + " ms elapsed\n"
+        sys_write_all(1, s.data, s.bytes)
+    }
+
+    let had_error = w.had_error
+    let matched_any = w.matched_any
+    let code: i32 = (opts.quiet && matched_any) ? 0 : (had_error ? 2 : (matched_any ? 0 : 1))
+    #if OS == "linux"
+    // Fast exit skips tearing down arenas/GC after stdout/stderr are flushed
+    sys_fast_exit(code)
+    #else
+    w.free_buffers()
+    return code
+    #end
+}
+
+fn search_stdin(w: WorkerState) {
+    let label = "<stdin>"
+    #if OS == "linux"
+    search_open_fd(w, 0, label.data, label.bytes, true, null)
+    #else
+    let buf = ByteBuffer.new(65536)
+    let tmp: [u8 x 16384] = @undefined
+    while true {
+        let view: local mut &[u8] = [u8]{ owner: null, data: @ref(tmp).@cast(*[u8]), length: 16384 }
+        let n = io.stdin.read(view) ! break
+        if n == 0 : break
+        buf.write(view.view(0, n))
+    }
+    w.files_searched++
+    w.bytes_searched += buf.length
+    let matched, mlines = search_whole_buffer(w, label.data, label.bytes, buf.data, buf.length, true)
+    if matched {
+        w.matched_any = true
+        w.files_matched++
+        w.lines_matched += mlines
+    }
+    #end
+    w.flush_out(true)
+}

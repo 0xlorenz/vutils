@@ -1,0 +1,9 @@
+vg
+vgrep-bin
+vgrep-portable
+vgrep-debug
+/vgrep/vgrep
+/bin/
+/out/
+*.o
+*.out

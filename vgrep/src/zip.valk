@@ -1,0 +1,237 @@
+@unsafe
+
+use valk.compress
+use valk.io
+use valk.mem
+use valk.time
+
+// ============================================================================
+// In-process streaming compressed file search (`-z` / `--search-zip`)
+//
+// Supports `.gz` (gzip, magic 0x1F 0x8B) and `.zst` (zstd, magic 0x28 0xB5 0x2F 0xFD)
+// entirely in pure Valk via `valk.compress.Decompressor` — zero subprocess fork(),
+// O(1) streaming memory in 256 KiB line-aligned chunks!
+// ============================================================================
+
++ fn detect_compressed_format(data: ptr, len: uint) ?compress.Format {
+    if len >= 2 && @ptrv(data, u8, 0) == 0x1F && @ptrv(data, u8, 1) == 0x8B {
+        return compress.Format.gzip
+    }
+    if len >= 4 && @ptrv(data, u8, 0) == 0x28 && @ptrv(data, u8, 1) == 0xB5 && @ptrv(data, u8, 2) == 0x2F && @ptrv(data, u8, 3) == 0xFD {
+        return compress.Format.zstd
+    }
+    return null
+}
+
+// io.Reader backed by a prefix already in memory + optional remaining Linux fd
+class PrefixFdReader is io.Reader {
+    prefix_ptr: ptr
+    prefix_len: uint
+    prefix_pos: uint (0)
+    fd: i32 (-1)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if buf.length == 0 : return 0
+        if this.prefix_pos < this.prefix_len {
+            let avail = this.prefix_len - this.prefix_pos
+            let take = avail < buf.length ? avail : buf.length
+            mem.copy_bytes(this.prefix_ptr.@offset(this.prefix_pos), buf.data, take)
+            this.prefix_pos += take
+            return take
+        }
+        #if OS == "linux"
+        if this.fd >= 0 {
+            let n = sys_read(this.fd, buf.data, buf.length)
+            if n < 0 : throw .read
+            return n.to(uint)
+        }
+        #end
+        return 0
+    }
+}
+
+// Stream-decompress and search a gzip or zstd source in O(1) bounded memory!
++ fn search_compressed_stream(
+    w: WorkerState,
+    format: compress.Format,
+    prefix_ptr: ptr,
+    prefix_len: uint,
+    fd: i32,
+    path_ptr: ptr,
+    path_len: uint,
+    is_explicit: bool,
+    stop_stats: ?atomic AtomicWalkStats
+) {
+    let opts = w.opts
+    let eng = w.eng
+    let t0 = opts.json_mode ? time.mono_ns() : 0
+
+    let reader = PrefixFdReader {
+        prefix_ptr: prefix_ptr
+        prefix_len: prefix_len
+        fd: fd
+    }
+    let dec = compress.Decompressor.new(reader, format)
+
+    let cap: uint = 131072
+    let buf = mem.alloc(cap + 64)
+    let buf_len: uint = 0
+    let eof = false
+    let first_chunk = true
+    let base_line: uint = 1
+    let base_offset: uint = 0
+    let started_file = false
+    let total_matched_lines: uint = 0
+    let total_submatches: uint = 0
+    let total_bytes: uint = 0
+    let matched_any = false
+    let json_start_off = w.out_buf.length
+
+    while !eof || buf_len > 0 {
+        if !eof {
+            while buf_len < cap {
+                let slice: local mut &[u8] = [u8]{ owner: null, data: buf.@offset(buf_len).@cast(*[u8]), length: cap - buf_len }
+                let nr = dec.read(slice) ! {
+                    w.emit_error(String.copy_from_ptr(path_ptr, path_len) + ": decompression error")
+                    mem.free(buf)
+                    return
+                }
+                if nr == 0 { eof = true; break }
+                buf_len += nr
+            }
+        }
+
+        if buf_len == 0 : break
+
+        let proc_len = buf_len
+        if !eof {
+            let last_nl = simd_rfind_byte(buf, 0, buf_len, '\n')
+            if last_nl < buf_len {
+                proc_len = last_nl + 1
+            } else {
+                let ncap = cap * 2
+                let nbuf = mem.alloc(ncap + 64)
+                mem.copy_bytes(buf, nbuf, buf_len)
+                mem.free(buf)
+                buf = nbuf
+                cap = ncap
+                continue
+            }
+        }
+
+        if first_chunk {
+            first_chunk = false
+            if !opts.text_mode && !is_explicit && !opts.binary_mode {
+                let chk = proc_len < READ_BLOCK ? proc_len : READ_BLOCK
+                if simd_find_nul(buf, 0, chk) < chk {
+                    mem.free(buf)
+                    return
+                }
+            }
+        }
+
+        total_bytes += proc_len
+        w.bytes_searched += proc_len
+
+        if opts.quiet || opts.mode == OutputMode.files_with_matches || opts.mode == OutputMode.files_without_match {
+            if buffer_has_any_match(eng, buf, proc_len) {
+                matched_any = true
+                total_matched_lines = 1
+                total_submatches = 1
+                break
+            }
+        } else if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
+            let rem = opts.max_count > 0 ? (opts.max_count > total_matched_lines ? opts.max_count - total_matched_lines : 0) : 0
+            let c = buffer_count_matches(eng, buf, proc_len, opts.mode == OutputMode.count_matches, rem)
+            if c > 0 {
+                matched_any = true
+                total_matched_lines += c
+                total_submatches += c
+                if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
+            }
+        } else {
+            let lines, subs, ph = search_slice_emit(eng, opts, path_ptr, path_len, buf, proc_len, base_line, base_offset, started_file, total_matched_lines, w.out_buf)
+            started_file = ph
+            if lines > 0 {
+                matched_any = true
+                total_matched_lines += lines
+                total_submatches += subs
+                if opts.max_count > 0 && total_matched_lines >= opts.max_count : break
+            }
+            if opts.show_line_number {
+                base_line += simd_count_byte(buf, 0, proc_len, '\n')
+            }
+            if !opts.json_mode : w.flush_out(false)
+        }
+
+        base_offset += proc_len
+        let carry = buf_len - proc_len
+        if carry > 0 : mem.move_bytes(buf.@offset(proc_len), buf, carry)
+        buf_len = carry
+    }
+
+    mem.free(buf)
+
+    if opts.quiet {
+        if matched_any {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched++
+            w.submatches_matched++
+            if isset(stop_stats) : atomic_store(stop_stats.stop_flag, true)
+        }
+        return
+    }
+
+    if opts.json_mode {
+        if started_file {
+            let printed_so_far = w.out_buf.length - json_start_off
+            let elapsed = time.mono_ns() - t0
+            json_emit_end(w.out_buf, path_ptr, path_len, elapsed, total_bytes, printed_so_far, total_matched_lines, total_submatches, false, 0)
+            w.bytes_printed += w.out_buf.length - json_start_off
+        }
+        if matched_any {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += total_matched_lines
+            w.submatches_matched += total_submatches
+        }
+        w.flush_out(false)
+        return
+    }
+
+    if opts.mode == OutputMode.files_with_matches {
+        if matched_any {
+            write_path_line(w.out_buf, path_ptr, path_len, opts)
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched++
+        }
+    } else if opts.mode == OutputMode.files_without_match {
+        if !matched_any {
+            write_path_line(w.out_buf, path_ptr, path_len, opts)
+            w.matched_any = true
+            w.files_matched++
+        }
+    } else if opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches {
+        if total_matched_lines > 0 || opts.include_zero {
+            write_count_line(w.out_buf, path_ptr, path_len, total_matched_lines, opts)
+        }
+        if total_matched_lines > 0 {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += total_matched_lines
+        }
+    } else {
+        if started_file && opts.show_heading && opts.show_filename {
+            w.out_buf.write_byte('\n')
+        }
+        if matched_any {
+            w.matched_any = true
+            w.files_matched++
+            w.lines_matched += total_matched_lines
+            w.submatches_matched += total_submatches
+        }
+    }
+    w.flush_out(false)
+}

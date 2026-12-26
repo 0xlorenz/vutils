@@ -1,0 +1,250 @@
+@unsafe
+
+use valk.crypto
+
+// ============================================================================
+// Ripgrep-compatible JSON Lines (`--json`) emitter
+//
+// Emits:
+//   {"type":"begin","data":{"path":...}}
+//   {"type":"match","data":{"path":...,"lines":...,"line_number":...,"absolute_offset":...,"submatches":[...]}}
+//   {"type":"context","data":{"path":...,"lines":...,"line_number":...,"absolute_offset":...,"submatches":[]}}
+//   {"type":"end","data":{"path":...,"binary_offset":null,"stats":{...}}}
+//   {"type":"summary","data":{"elapsed_total":{...},"stats":{...}}}
+//
+// Valid UTF-8 is serialized as {"text":"..."}, invalid UTF-8 as {"bytes":"<base64>"}.
+// ============================================================================
+
+fn is_valid_utf8(p: ptr, len: uint) bool {
+    let i: uint = 0
+    while i < len {
+        let b = @ptrv(p, u8, i)
+        if b < 0x80 {
+            i++
+            continue
+        }
+        if (b & 0xE0) == 0xC0 {
+            if i + 1 >= len || b < 0xC2 : return false
+            let b1 = @ptrv(p, u8, i + 1)
+            if (b1 & 0xC0) != 0x80 : return false
+            i += 2
+        } else if (b & 0xF0) == 0xE0 {
+            if i + 2 >= len : return false
+            let b1 = @ptrv(p, u8, i + 1)
+            let b2 = @ptrv(p, u8, i + 2)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 : return false
+            if b == 0xE0 && b1 < 0xA0 : return false
+            if b == 0xED && b1 >= 0xA0 : return false
+            i += 3
+        } else if (b & 0xF8) == 0xF0 {
+            if i + 3 >= len || b > 0xF4 : return false
+            let b1 = @ptrv(p, u8, i + 1)
+            let b2 = @ptrv(p, u8, i + 2)
+            let b3 = @ptrv(p, u8, i + 3)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 : return false
+            if b == 0xF0 && b1 < 0x90 : return false
+            if b == 0xF4 && b1 >= 0x90 : return false
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fn hex_digit_lower(v: u8) u8 $inline {
+    return v < 10 ? ('0' + v) : ('a' + v - 10)
+}
+
++ fn json_write_escaped_string(out: ByteBuffer, p: ptr, len: uint) {
+    out.write_byte('"')
+    let i: uint = 0
+    let run_start: uint = 0
+    while i < len {
+        let b = @ptrv(p, u8, i)
+        if b == '"' || b == '\\' || b < 0x20 {
+            if i > run_start : write_raw_bytes(out, p.@offset(run_start), i - run_start)
+            if b == '"' : out.write_string("\\\"")
+            else if b == '\\' : out.write_string("\\\\")
+            else if b == '\n' : out.write_string("\\n")
+            else if b == '\r' : out.write_string("\\r")
+            else if b == '\t' : out.write_string("\\t")
+            else if b == 0x08 : out.write_string("\\b")
+            else if b == 0x0C : out.write_string("\\f")
+            else {
+                out.write_string("\\u00")
+                out.write_byte(hex_digit_lower((b >> 4) & 0x0F))
+                out.write_byte(hex_digit_lower(b & 0x0F))
+            }
+            run_start = i + 1
+        }
+        i++
+    }
+    if len > run_start : write_raw_bytes(out, p.@offset(run_start), len - run_start)
+    out.write_byte('"')
+}
+
++ fn json_write_arbitrary(out: ByteBuffer, p: ptr, len: uint) {
+    if is_valid_utf8(p, len) {
+        out.write_string("{\"text\":")
+        json_write_escaped_string(out, p, len)
+        out.write_byte('}')
+    } else {
+        out.write_string("{\"bytes\":\"")
+        let view: local &[u8] = [u8]{ owner: null, data: p.@cast(*[u8]), length: len }
+        crypto.base64_encode_into(view, out) _
+        out.write_string("\"}")
+    }
+}
+
++ fn json_write_duration(out: ByteBuffer, elapsed_ns: uint) {
+    let secs = elapsed_ns / 1000000000
+    let nanos = elapsed_ns % 1000000000
+    let micros = (nanos + 500) / 1000
+    let h_secs = secs
+    let h_us = micros
+    if h_us >= 1000000 { h_secs++; h_us = 0 }
+
+    out.write_string("{\"secs\":")
+    out.write_uint_ascii(secs)
+    out.write_string(",\"nanos\":")
+    out.write_uint_ascii(nanos)
+    out.write_string(",\"human\":\"")
+    out.write_uint_ascii(h_secs)
+    out.write_byte('.')
+    // 6-digit zero-padded fractional seconds
+    let div: uint = 100000
+    let rem = h_us
+    while div > 0 {
+        out.write_byte(('0'.to(uint) + rem / div).to(u8))
+        rem = rem % div
+        div = div / 10
+    }
+    out.write_string("s\"}")
+}
+
++ fn json_emit_begin(out: ByteBuffer, path_ptr: ptr, path_len: uint) {
+    out.write_string("{\"type\":\"begin\",\"data\":{\"path\":")
+    json_write_arbitrary(out, path_ptr, path_len)
+    out.write_string("}}\n")
+}
+
++ fn json_emit_context(out: ByteBuffer, opts: CliOptions, path_ptr: ptr, path_len: uint, line_ptr: ptr, line_len: uint, line_num: uint, byte_off: uint) {
+    out.write_string("{\"type\":\"context\",\"data\":{\"path\":")
+    json_write_arbitrary(out, path_ptr, path_len)
+    out.write_string(",\"lines\":")
+    json_write_arbitrary(out, line_ptr, line_len)
+    out.write_string(",\"line_number\":")
+    if opts.show_line_number : out.write_uint_ascii(line_num)
+    else : out.write_string("null")
+    out.write_string(",\"absolute_offset\":")
+    out.write_uint_ascii(byte_off)
+    out.write_string(",\"submatches\":[]}}\n")
+}
+
++ fn json_emit_match(
+    out: ByteBuffer,
+    opts: CliOptions,
+    path_ptr: ptr,
+    path_len: uint,
+    data: ptr,
+    ls: uint,
+    full_line_end: uint,
+    line_num: uint,
+    byte_off: uint,
+    starts: Array[uint],
+    ends: Array[uint],
+    repls: Array[String]
+) {
+    out.write_string("{\"type\":\"match\",\"data\":{\"path\":")
+    json_write_arbitrary(out, path_ptr, path_len)
+    out.write_string(",\"lines\":")
+    json_write_arbitrary(out, data.@offset(ls), full_line_end - ls)
+    out.write_string(",\"line_number\":")
+    if opts.show_line_number : out.write_uint_ascii(line_num)
+    else : out.write_string("null")
+    out.write_string(",\"absolute_offset\":")
+    out.write_uint_ascii(byte_off)
+    out.write_string(",\"submatches\":[")
+    let k: uint = 0
+    while k < starts.length {
+        if k > 0 : out.write_byte(',')
+        let ms = starts[k]
+        let me = ends[k]
+        out.write_string("{\"match\":")
+        json_write_arbitrary(out, data.@offset(ms), me - ms)
+        if opts.has_replace && k < repls.length {
+            let rp = repls[k]
+            out.write_string(",\"replacement\":")
+            json_write_arbitrary(out, rp.data, rp.bytes)
+        }
+        out.write_string(",\"start\":")
+        out.write_uint_ascii(ms - ls)
+        out.write_string(",\"end\":")
+        out.write_uint_ascii(me - ls)
+        out.write_byte('}')
+        k++
+    }
+    out.write_string("]}}\n")
+}
+
++ fn json_emit_end(
+    out: ByteBuffer,
+    path_ptr: ptr,
+    path_len: uint,
+    elapsed_ns: uint,
+    bytes_searched: uint,
+    bytes_printed: uint,
+    matched_lines: uint,
+    matches: uint,
+    has_binary: bool,
+    binary_offset: uint
+) {
+    out.write_string("{\"type\":\"end\",\"data\":{\"path\":")
+    json_write_arbitrary(out, path_ptr, path_len)
+    out.write_string(",\"binary_offset\":")
+    if has_binary : out.write_uint_ascii(binary_offset)
+    else : out.write_string("null")
+    out.write_string(",\"stats\":{\"elapsed\":")
+    json_write_duration(out, elapsed_ns)
+    out.write_string(",\"searches\":1,\"searches_with_match\":")
+    out.write_uint_ascii(matched_lines > 0 ? 1 : 0)
+    out.write_string(",\"bytes_searched\":")
+    out.write_uint_ascii(bytes_searched)
+    out.write_string(",\"bytes_printed\":")
+    out.write_uint_ascii(bytes_printed)
+    out.write_string(",\"matched_lines\":")
+    out.write_uint_ascii(matched_lines)
+    out.write_string(",\"matches\":")
+    out.write_uint_ascii(matches)
+    out.write_string("}}}\n")
+}
+
++ fn json_emit_summary(
+    out: ByteBuffer,
+    elapsed_ns: uint,
+    searches: uint,
+    searches_with_match: uint,
+    bytes_searched: uint,
+    bytes_printed: uint,
+    matched_lines: uint,
+    matches: uint
+) {
+    out.write_string("{\"data\":{\"elapsed_total\":")
+    json_write_duration(out, elapsed_ns)
+    out.write_string(",\"stats\":{\"bytes_printed\":")
+    out.write_uint_ascii(bytes_printed)
+    out.write_string(",\"bytes_searched\":")
+    out.write_uint_ascii(bytes_searched)
+    out.write_string(",\"elapsed\":")
+    json_write_duration(out, elapsed_ns)
+    out.write_string(",\"matched_lines\":")
+    out.write_uint_ascii(matched_lines)
+    out.write_string(",\"matches\":")
+    out.write_uint_ascii(matches)
+    out.write_string(",\"searches\":")
+    out.write_uint_ascii(searches)
+    out.write_string(",\"searches_with_match\":")
+    out.write_uint_ascii(searches_with_match)
+    out.write_string("}},\"type\":\"summary\"}\n")
+}

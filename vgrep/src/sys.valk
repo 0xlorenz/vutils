@@ -1,0 +1,263 @@
+@unsafe
+
+use valk.ext
+use valk.fs
+use valk.io
+use valk.mem
+use valk.core
+
+// Entry kinds from dirent / fallback walk
+value KIND_UNKNOWN (0)
+value KIND_REG (1)
+value KIND_DIR (2)
+value KIND_LNK (3)
+value KIND_OTHER (4)
+
+#if OS == "linux"
+
+#if ARCH == "arm64"
+value SYS_GETDENTS64 (61)
+#else
+value SYS_GETDENTS64 (217)
+#end
+
+value DT_UNKNOWN (0)
+value DT_DIR (4)
+value DT_REG (8)
+value DT_LNK (10)
+
+value O_NOCTTY (0c400)
+value AT_SYMLINK_NOFOLLOW (0x100)
+value PROT_READ (1)
+value MAP_PRIVATE (2)
+value MADV_SEQUENTIAL (2)
+value MADV_HUGEPAGE (14)
+value SC_NPROCESSORS_ONLN (84)
+value SIGPIPE_NUM (13)
+
+extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
+extern fn fstatat(dirfd: i32, pathname: ptr, statbuf: *ext.libc_stat, flags: i32) i32;
+extern fn madvise(addr: ptr, length: uint, advice: i32) i32;
+extern fn signal(signum: i32, handler: ptr) ptr;
+extern fn isatty(fd: i32) i32;
+extern fn fstat(fd: i32, statbuf: *ext.libc_stat) i32;
+extern fn close(fd: i32) i32;
+extern fn read(fd: i32, buf: ptr, size: uint) int;
+extern fn pread(fd: i32, buf: ptr, size: uint, offset: i64) int;
+extern fn write(fd: i32, buf: ptr, size: uint) int;
+extern fn syscall(number: int, ...) int;
+extern fn mmap(address: ?ptr, length: uint, prot: i32, flags: i32, fd: i32, offset: int) ptr;
+extern fn munmap(address: ptr, length: uint) i32;
+extern fn getrlimit(resource: i32, rlim: ptr) i32;
+extern fn sysconf(name: i32) int;
+extern fn sched_yield() i32;
+extern fn _exit(code: i32) void $exit;
+
++ fn sys_cpu_count() uint {
+    let n = sysconf(SC_NPROCESSORS_ONLN)
+    return n > 0 ? n.to(uint) : 1
+}
+
++ fn sys_sched_yield() $inline {
+    sched_yield()
+}
+
++ fn sys_fast_exit(code: i32) $exit {
+    _exit(code)
+}
+
++ fn sys_ignore_sigpipe_default() {
+    // Restore default SIGPIPE so closing a pipe terminates quietly like rg/grep
+    signal(SIGPIPE_NUM, (0).@cast(ptr))
+}
+
++ fn sys_is_tty(fd: i32) bool {
+    return isatty(fd) != 0
+}
+
++ fn sys_stdin_is_readable_input() bool {
+    // True when fd 0 is a pipe, regular file, or socket (not a tty and not /dev/null char dev)
+    if isatty(0) != 0 : return false
+    let st: ext.libc_stat = @undefined
+    if fstat(0, @ref(st)) != 0 : return false
+    let fmt = st.st_mode & ext.S_IFMT
+    // S_IFIFO = 0010000, S_IFREG = 0100000, S_IFSOCK = 0140000
+    return fmt == 0c010000 || fmt == ext.S_IFREG || fmt == 0c140000
+}
+
++ fn sys_open_dir(path_cstr: ptr) i32 {
+    return openat(ext.AT_FDCWD, path_cstr, ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC)
+}
+
++ fn sys_open_dir_at(dirfd: i32, name_cstr: ptr) i32 {
+    return openat(dirfd, name_cstr, ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC)
+}
+
++ fn sys_open_file(path_cstr: ptr) i32 {
+    return openat(ext.AT_FDCWD, path_cstr, ext.O_RDONLY | ext.O_CLOEXEC | O_NOCTTY)
+}
+
++ fn sys_open_file_at(dirfd: i32, name_cstr: ptr) i32 {
+    return openat(dirfd, name_cstr, ext.O_RDONLY | ext.O_CLOEXEC | O_NOCTTY)
+}
+
++ fn sys_close(fd: i32) {
+    if fd >= 0 : close(fd)
+}
+
++ fn sys_read(fd: i32, buf: ptr, size: uint) int {
+    while true {
+        let n = read(fd, buf, size)
+        if n < 0 && ext.get_errno() == ext.EINTR : continue
+        return n
+    }
+}
+
++ fn sys_pread(fd: i32, buf: ptr, size: uint, offset: i64) int {
+    while true {
+        let n = pread(fd, buf, size, offset)
+        if n < 0 && ext.get_errno() == ext.EINTR : continue
+        return n
+    }
+}
+
++ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
+    let off: uint = 0
+    while off < len {
+        let n = write(fd, buf.@offset(off), len - off)
+        if n < 0 {
+            let err = ext.get_errno()
+            if err == ext.EINTR : continue
+            return false
+        }
+        if n == 0 : return false
+        off += n.to(uint)
+    }
+    return true
+}
+
++ fn sys_getdents64(fd: i32, buf: ptr, size: uint) int {
+    while true {
+        let n = syscall(SYS_GETDENTS64, fd.to(int), buf.@cast(int), size.to(int))
+        if n < 0 && ext.get_errno() == ext.EINTR : continue
+        return n
+    }
+}
+
++ fn sys_fstat_info(fd: i32) (bool, u8, uint, uint, uint) {
+    // Returns (ok, kind, size, dev, ino)
+    let st: ext.libc_stat = @undefined
+    if fstat(fd, @ref(st)) != 0 : return (false, KIND_UNKNOWN, 0, 0, 0)
+    let fmt = st.st_mode & ext.S_IFMT
+    let kind: u8 = KIND_OTHER
+    if fmt == ext.S_IFREG : kind = KIND_REG
+    else if fmt == ext.S_IFDIR : kind = KIND_DIR
+    else if fmt == ext.S_IFLNK : kind = KIND_LNK
+    let size: uint = st.st_size > 0 ? st.st_size.to(uint) : 0
+    return (true, kind, size, st.st_dev, st.st_ino)
+}
+
++ fn sys_stat_path_info(path_cstr: ptr, follow: bool) (bool, u8, uint, uint, uint) {
+    let st: ext.libc_stat = @undefined
+    let flags: i32 = follow ? 0 : AT_SYMLINK_NOFOLLOW
+    if fstatat(ext.AT_FDCWD, path_cstr, @ref(st), flags) != 0 : return (false, KIND_UNKNOWN, 0, 0, 0)
+    let fmt = st.st_mode & ext.S_IFMT
+    let kind: u8 = KIND_OTHER
+    if fmt == ext.S_IFREG : kind = KIND_REG
+    else if fmt == ext.S_IFDIR : kind = KIND_DIR
+    else if fmt == ext.S_IFLNK : kind = KIND_LNK
+    let size: uint = st.st_size > 0 ? st.st_size.to(uint) : 0
+    return (true, kind, size, st.st_dev, st.st_ino)
+}
+
++ fn sys_fstatat_info(dirfd: i32, name_cstr: ptr, follow: bool) (bool, u8, uint, uint, uint) {
+    let st: ext.libc_stat = @undefined
+    let flags: i32 = follow ? 0 : AT_SYMLINK_NOFOLLOW
+    if fstatat(dirfd, name_cstr, @ref(st), flags) != 0 : return (false, KIND_UNKNOWN, 0, 0, 0)
+    let fmt = st.st_mode & ext.S_IFMT
+    let kind: u8 = KIND_OTHER
+    if fmt == ext.S_IFREG : kind = KIND_REG
+    else if fmt == ext.S_IFDIR : kind = KIND_DIR
+    else if fmt == ext.S_IFLNK : kind = KIND_LNK
+    let size: uint = st.st_size > 0 ? st.st_size.to(uint) : 0
+    return (true, kind, size, st.st_dev, st.st_ino)
+}
+
++ fn sys_mmap_ro(fd: i32, size: uint) ?ptr {
+    if size == 0 : return null
+    let p = mmap(null, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    if p.@cast(int) == -1 : return null
+    madvise(p, size, MADV_SEQUENTIAL)
+    if size >= 2097152 : madvise(p, size, MADV_HUGEPAGE)
+    return p
+}
+
++ fn sys_munmap(p: ptr, size: uint) {
+    if size > 0 : munmap(p, size)
+}
+
++ fn sys_nofile_limit() uint {
+    let lim: [u64 x 2] = .{ 0, 0 }
+    if getrlimit(ext.RLIMIT_NOFILE, @ref(lim).@cast(ptr)) == 0 {
+        return lim[0].to(uint)
+    }
+    return 1024
+}
+
++ fn sys_dt_to_kind(d_type: u8) u8 {
+    if d_type == DT_REG : return KIND_REG
+    if d_type == DT_DIR : return KIND_DIR
+    if d_type == DT_LNK : return KIND_LNK
+    if d_type == DT_UNKNOWN : return KIND_UNKNOWN
+    return KIND_OTHER
+}
+
++ fn sys_errno() i32 {
+    return ext.get_errno()
+}
+
++ fn sys_is_linux() bool {
+    return true
+}
+
+#else
+
+// Portable fallback for non-Linux targets (macOS, Windows, etc.)
++ fn sys_ignore_sigpipe_default() {}
+
++ fn sys_is_tty(fd: i32) bool {
+    #if OS == "win"
+    return false
+    #else
+    return ext.isatty(fd) != 0
+    #end
+}
+
++ fn sys_stdin_is_readable_input() bool {
+    return !sys_is_tty(0)
+}
+
++ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
+    if len == 0 : return true
+    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: len }
+    if fd == 1 {
+        io.write_all(io.stdout, view) ! return false
+        return true
+    }
+    io.write_all(io.stderr, view) ! return false
+    return true
+}
+
++ fn sys_nofile_limit() uint {
+    return 256
+}
+
++ fn sys_errno() i32 {
+    return 0
+}
+
++ fn sys_is_linux() bool {
+    return false
+}
+
+#end

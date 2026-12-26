@@ -1,0 +1,1157 @@
+@unsafe
+
+use valk.core
+use valk.fs
+use valk.mem
+
+// ============================================================================
+// Fast linear-time glob matcher & tiered Bloom-filtered .gitignore engine
+//
+// Inspired by bgrep's pkg/walk/ignore.blood:
+// - Precedence tiers: Global(0) < Exclude(1) < Gitignore(2) < Ignore(3) < Rgignore(4)
+// - Rules classified into Exact filename, *.ext suffix, Prefix/Suffix/Contains,
+//   or General linear-time glob (zero exponential backtracking)
+// - 128-bit Bloom filter per IgnoreNode skips exact/ext rule scanning for
+//   95%+ of non-matching entries in ~2 instructions
+// - Immutable parent-linked IgnoreNode chain: zero copying when spawning
+//   subdirectories across worker threads!
+// ============================================================================
+
+value TIER_GLOBAL (0)
+value TIER_EXCLUDE (1)
+value TIER_GITIGNORE (2)
+value TIER_IGNORE (3)
+value TIER_RGIGNORE (4)
+
+enum RuleKind: u8 {
+    exact_leaf    // literal filename with no wildcards or slashes (e.g. "node_modules")
+    ext_leaf      // "*.ext" (e.g. "*.o", "*.pyc")
+    prefix_leaf   // "foo*"
+    suffix_leaf   // "*foo"
+    contains_leaf // "*foo*"
+    glob_leaf     // general glob matched against basename
+    path_lit      // literal anchored path (e.g. "build/out")
+    glob_path     // general glob matched against relative path
+}
+
+class IgnoreRule {
+    + kind: RuleKind
+    + pattern: String        // for ext_leaf: ".ext"; for prefix/suffix/contains: literal stem
+    + hash: u64 (0)          // FNV-1a hash of leaf/ext (for exact_leaf / ext_leaf / path_leaf_rules)
+    + leaf_len: uint (0)     // expected basename length (for path_leaf_rules)
+    + req_first: u8 (0)      // optional required first byte of basename (for glob_leaf)
+    + req_last: u8 (0)       // optional required last byte of basename (for glob_leaf)
+    + has_req_first: bool (false)
+    + has_req_last: bool (false)
+    + negated: bool (false)
+    + dir_only: bool (false)
+    + single_seg_path: bool (false) // anchored rule without internal `/` (only matches depth-1 under base!)
+    + tier: u8 (TIER_GITIGNORE)
+    + seq: uint (0)
+}
+
+struct Bloom256 {
+    w0: u64 (0)
+    w1: u64 (0)
+    w2: u64 (0)
+    w3: u64 (0)
+
+    + fn insert(h: u64) $inline {
+        let b1 = (h & 255).to(uint)
+        let b2 = ((h >> 8) & 255).to(uint)
+        let b3 = ((h >> 16) & 255).to(uint)
+        this.set_bit(b1)
+        this.set_bit(b2)
+        this.set_bit(b3)
+    }
+
+    fn set_bit(b: uint) $inline {
+        let mask = 1.to(u64) << (b & 63).to(u64)
+        let wi = b >> 6
+        if wi == 0 : this.w0 = this.w0 | mask
+        else if wi == 1 : this.w1 = this.w1 | mask
+        else if wi == 2 : this.w2 = this.w2 | mask
+        else : this.w3 = this.w3 | mask
+    }
+
+    + fn test_bits(m0: u64, m1: u64, m2: u64, m3: u64) bool $inline {
+        return ((this.w0 & m0) == m0) && ((this.w1 & m1) == m1) && ((this.w2 & m2) == m2) && ((this.w3 & m3) == m3)
+    }
+}
+
+fn bloom256_masks(h: u64) (u64, u64, u64, u64) $inline {
+    let w0: u64 = 0
+    let w1: u64 = 0
+    let w2: u64 = 0
+    let w3: u64 = 0
+
+    let b1 = (h & 255).to(uint)
+    let m1 = 1.to(u64) << (b1 & 63).to(u64)
+    let i1 = b1 >> 6
+    if i1 == 0 : w0 = w0 | m1
+    else if i1 == 1 : w1 = w1 | m1
+    else if i1 == 2 : w2 = w2 | m1
+    else : w3 = w3 | m1
+
+    let b2 = ((h >> 8) & 255).to(uint)
+    let m2 = 1.to(u64) << (b2 & 63).to(u64)
+    let i2 = b2 >> 6
+    if i2 == 0 : w0 = w0 | m2
+    else if i2 == 1 : w1 = w1 | m2
+    else if i2 == 2 : w2 = w2 | m2
+    else : w3 = w3 | m2
+
+    let b3 = ((h >> 16) & 255).to(uint)
+    let m3 = 1.to(u64) << (b3 & 63).to(u64)
+    let i3 = b3 >> 6
+    if i3 == 0 : w0 = w0 | m3
+    else if i3 == 1 : w1 = w1 | m3
+    else if i3 == 2 : w2 = w2 | m3
+    else : w3 = w3 | m3
+
+    return (w0, w1, w2, w3)
+}
+
+class IgnoreNode {
+    + parent: ?IgnoreNode (null)
+    + base_rel_len: uint (0) // byte length of directory's rel path prefix (0 for root)
+    + exact_rules: Array[IgnoreRule] (.{})
+    + ext_rules: Array[IgnoreRule] (.{})
+    + path_leaf_rules: Array[IgnoreRule] (.{}) // path_lit / glob_path with literal final segment (Bloom-filtered!)
+    + root_rules: Array[IgnoreRule] (.{})
+    + general_dir_rules: Array[IgnoreRule] (.{})
+    + general_rules: Array[IgnoreRule] (.{})
+    + rule_count: uint (0)
+    + exact_bloom: Bloom256 (Bloom256 {})
+    + ext_bloom: Bloom256 (Bloom256 {})
+    + path_leaf_bloom: Bloom256 (Bloom256 {})
+    + has_general: bool (false)
+    + chain_has_general: bool (false)
+    + has_negated: bool (false)
+    + has_rules: bool (false)
+
+    + static fn empty() IgnoreNode {
+        return IgnoreNode {}
+    }
+
+    + static fn child(parent: IgnoreNode, base_rel_len: uint) IgnoreNode {
+        return IgnoreNode {
+            parent: parent
+            base_rel_len: base_rel_len
+            chain_has_general: parent.chain_has_general
+        }
+    }
+
+    + fn clone_chain() IgnoreNode {
+        let p = this.parent
+        return IgnoreNode {
+            parent: isset(p) ? p.clone_chain() : null
+            base_rel_len: this.base_rel_len
+            exact_rules: this.exact_rules.copy()
+            ext_rules: this.ext_rules.copy()
+            path_leaf_rules: this.path_leaf_rules.copy()
+            root_rules: this.root_rules.copy()
+            general_dir_rules: this.general_dir_rules.copy()
+            general_rules: this.general_rules.copy()
+            rule_count: this.rule_count
+            exact_bloom: this.exact_bloom
+            ext_bloom: this.ext_bloom
+            path_leaf_bloom: this.path_leaf_bloom
+            has_general: this.has_general
+            chain_has_general: this.chain_has_general
+            has_negated: this.has_negated
+            has_rules: this.has_rules
+        }
+    }
+
+    + fn add_bytes(data: ptr, len: uint, tier: u8) {
+        this.add_bytes_with_prefix(data, len, tier, "")
+    }
+
+    + fn add_bytes_with_prefix(data: ptr, len: uint, tier: u8, ancestor_prefix: String) {
+        let pos: uint = 0
+        // Strip UTF-8 BOM if present
+        if len >= 3 && @ptrv(data, u8, 0) == 0xEF && @ptrv(data, u8, 1) == 0xBB && @ptrv(data, u8, 2) == 0xBF {
+            pos = 3
+        }
+        while pos < len {
+            let nl = simd_find_byte(data, pos, len, '\n')
+            let end = nl
+            if end > pos && @ptrv(data, u8, end - 1) == '\r' : end--
+            // Trim trailing unescaped spaces
+            while end > pos && @ptrv(data, u8, end - 1) == ' ' {
+                if end >= pos + 2 && @ptrv(data, u8, end - 2) == '\\' : break
+                end--
+            }
+            if end > pos && @ptrv(data, u8, pos) != '#' {
+                let line = String.copy_from_ptr(data.@offset(pos), end - pos)
+                this.add_rule_line(line, tier, ancestor_prefix)
+            }
+            pos = nl < len ? nl + 1 : len
+        }
+    }
+
+    + fn add_file(path: String, tier: u8) {
+        let content = fs.read(path) ! return
+        if content.bytes > 0 : this.add_bytes(content.data, content.bytes, tier)
+    }
+
+    fn add_rule_line(raw: String, tier: u8, ancestor_prefix: String) {
+        let s = raw
+        if s.bytes == 0 : return
+
+        let negated = false
+        if s.get(0) == '!' {
+            negated = true
+            s = s.range(1, s.bytes - 1)
+        } else if s.bytes >= 2 && s.get(0) == '\\' && (s.get(1) == '#' || s.get(1) == '!') {
+            s = s.range(1, s.bytes - 1)
+        }
+        if s.bytes == 0 : return
+
+        let dir_only = false
+        if s.get(s.bytes - 1) == '/' {
+            dir_only = true
+            s = s.range(0, s.bytes - 1)
+            if s.bytes == 0 : return
+        }
+
+        let anchored = false
+        if s.get(0) == '/' {
+            anchored = true
+            s = s.range(1, s.bytes - 1)
+            if s.bytes == 0 : return
+        }
+
+        // If pattern contains a slash anywhere (now that leading/trailing '/' are stripped),
+        // gitignore anchors it relative to this ignore file's directory (unless starting with **/)
+        let has_slash = isset(s.index_of_byte('/') ! null)
+        if has_slash {
+            if s.starts_with("**/") {
+                // `**/foo` matches at any depth
+                let rest = s.range(3, s.bytes - 3)
+                if !isset(rest.index_of_byte('/') ! null) {
+                    s = rest
+                    has_slash = false
+                    anchored = false
+                }
+            } else {
+                anchored = true
+            }
+        }
+
+        // Adjust anchored rules from ancestor directories (`ancestor_prefix` = path from ancestor to search root):
+        // - Single-segment anchored rules (e.g. `/*`, `!/*/`, `/debug/`) can never match inside a subdirectory!
+        // - Multi-segment anchored rules starting with `ancestor_prefix + "/"` are re-rooted by stripping the prefix.
+        // - Multi-segment anchored rules whose literal prefix cannot match `ancestor_prefix` are skipped.
+        if anchored && ancestor_prefix.bytes > 0 {
+            if !has_slash && !s.contains("**") : return
+            let pref_slash = ancestor_prefix + "/"
+            if s.starts_with(pref_slash) {
+                s = s.range(pref_slash.bytes, s.bytes - pref_slash.bytes)
+                if s.bytes == 0 : return
+                has_slash = isset(s.index_of_byte('/') ! null)
+            } else if !s.starts_with("**/") {
+                // Compare first segment of pattern against first segment of ancestor_prefix
+                let ps = s.index_of_byte('/') ! s.bytes
+                let as_ = ancestor_prefix.index_of_byte('/') ! ancestor_prefix.bytes
+                let pseg = s.range(0, ps)
+                let aseg = ancestor_prefix.range(0, as_)
+                if !glob_match_bytes(pseg.data, pseg.bytes, aseg.data, aseg.bytes, false, false) : return
+                // If ancestor_prefix has more segments, try stripping matching segments one by one
+                let p_off: uint = ps < s.bytes ? ps + 1 : s.bytes
+                let a_off: uint = as_ < ancestor_prefix.bytes ? as_ + 1 : ancestor_prefix.bytes
+                while a_off < ancestor_prefix.bytes && p_off < s.bytes {
+                    let rest_p = s.range(p_off, s.bytes - p_off)
+                    if rest_p.starts_with("**/") : break
+                    let ns = rest_p.index_of_byte('/') ! rest_p.bytes
+                    let rest_a = ancestor_prefix.range(a_off, ancestor_prefix.bytes - a_off)
+                    let na = rest_a.index_of_byte('/') ! rest_a.bytes
+                    let ps2 = rest_p.range(0, ns)
+                    let as2 = rest_a.range(0, na)
+                    if !glob_match_bytes(ps2.data, ps2.bytes, as2.data, as2.bytes, false, false) : return
+                    p_off += ns < rest_p.bytes ? ns + 1 : rest_p.bytes
+                    a_off += na < rest_a.bytes ? na + 1 : rest_a.bytes
+                }
+                if p_off >= s.bytes : return
+                s = s.range(p_off, s.bytes - p_off)
+                if s.bytes == 0 : return
+                has_slash = isset(s.index_of_byte('/') ! null)
+                if has_slash && s.starts_with("**/") {
+                    let rest = s.range(3, s.bytes - 3)
+                    if !isset(rest.index_of_byte('/') ! null) {
+                        s = rest
+                        has_slash = false
+                        anchored = false
+                    }
+                }
+            }
+        }
+
+        let has_wild = has_glob_meta(s)
+        let kind = RuleKind.glob_path
+        let pat = s
+        let h: u64 = 0
+        let leaf_len: uint = 0
+        let has_req_first = false
+        let req_first: u8 = 0
+        let has_req_last = false
+        let req_last: u8 = 0
+        let is_path_leaf = false
+
+        if !anchored && !has_slash {
+            if !has_wild {
+                kind = RuleKind.exact_leaf
+                h = fnv1a_bytes(pat.data, pat.bytes)
+                this.exact_bloom.insert(h)
+            } else if pat.bytes >= 3 && pat.get(0) == '*' && pat.get(1) == '.' && !has_glob_meta_from(pat, 2) {
+                kind = RuleKind.ext_leaf
+                pat = pat.range(1, pat.bytes - 1) // ".ext"
+                h = fnv1a_bytes(pat.data, pat.bytes)
+                this.ext_bloom.insert(h)
+            } else if pat.bytes >= 2 && pat.get(0) == '*' && !has_glob_meta_from(pat, 1) {
+                kind = RuleKind.suffix_leaf
+                pat = pat.range(1, pat.bytes - 1)
+                this.has_general = true
+            } else if pat.bytes >= 2 && pat.get(pat.bytes - 1) == '*' && !has_glob_meta_range(pat, 0, pat.bytes - 1) {
+                kind = RuleKind.prefix_leaf
+                pat = pat.range(0, pat.bytes - 1)
+                this.has_general = true
+            } else if pat.bytes >= 3 && pat.get(0) == '*' && pat.get(pat.bytes - 1) == '*' && !has_glob_meta_range(pat, 1, pat.bytes - 1) {
+                kind = RuleKind.contains_leaf
+                pat = pat.range(1, pat.bytes - 2)
+                this.has_general = true
+            } else {
+                kind = RuleKind.glob_leaf
+                let c0 = pat.get(0)
+                if c0 != '*' && c0 != '?' && c0 != '[' && c0 != '\\' {
+                    has_req_first = true
+                    req_first = c0
+                }
+                let cl = pat.get(pat.bytes - 1)
+                if cl != '*' && cl != '?' && cl != ']' && cl != '\\' {
+                    has_req_last = true
+                    req_last = cl
+                }
+                this.has_general = true
+            }
+        } else {
+            if !has_wild {
+                kind = RuleKind.path_lit
+            } else {
+                kind = RuleKind.glob_path
+            }
+            this.has_general = true
+        }
+
+        if negated : this.has_negated = true
+        this.has_rules = true
+        this.rule_count++
+        let single_seg = (kind == RuleKind.path_lit || kind == RuleKind.glob_path) && !has_slash && !pat.contains("**")
+
+        // Path rules with a literal final segment (e.g. `**/.claude/settings.local.json`,
+        // `.kilo/setup-script.sh`, `!examples/bench/json/Cargo.lock`, `/examples/bench/*/target/`)
+        // can ONLY match entries with that exact basename -> guard with 256-bit leaf Bloom filter!
+        if !single_seg && (kind == RuleKind.path_lit || kind == RuleKind.glob_path) && has_slash {
+            let last_sl = find_last_slash(pat.data, pat.bytes)
+            if last_sl + 1 < pat.bytes {
+                let seg_start = last_sl + 1
+                if !has_glob_meta_from(pat, seg_start) {
+                    leaf_len = pat.bytes - seg_start
+                    h = fnv1a_bytes(pat.data.@offset(seg_start), leaf_len)
+                    this.path_leaf_bloom.insert(h)
+                    is_path_leaf = true
+                }
+            }
+        }
+
+        let rule = IgnoreRule {
+            kind: kind
+            pattern: pat
+            hash: h
+            leaf_len: leaf_len
+            req_first: req_first
+            req_last: req_last
+            has_req_first: has_req_first
+            has_req_last: has_req_last
+            negated: negated
+            dir_only: dir_only
+            single_seg_path: single_seg
+            tier: tier
+            seq: this.rule_count
+        }
+        if kind == RuleKind.exact_leaf : this.exact_rules.append(rule)
+        else if kind == RuleKind.ext_leaf : this.ext_rules.append(rule)
+        else if is_path_leaf : this.path_leaf_rules.append(rule)
+        else if single_seg {
+            this.root_rules.append(rule)
+            this.chain_has_general = true
+        } else if dir_only {
+            this.general_dir_rules.append(rule)
+            this.chain_has_general = true
+        } else {
+            this.general_rules.append(rule)
+            this.chain_has_general = true
+        }
+    }
+
+    // Evaluate whether `leaf` (at full relative path `rel`) is ignored.
+    // Returns: 0 = undecided, 1 = ignored, 2 = explicitly whitelisted (!)
+    + fn check(rel_ptr: ptr, rel_len: uint, leaf_ptr: ptr, leaf_len: uint, is_dir: bool) u8 {
+        if !this.has_rules && !isset(this.parent) : return 0
+        let parent_len: uint = rel_len > leaf_len ? (rel_len - leaf_len - 1) : 0
+        return this.check_impl(rel_ptr, parent_len, rel_ptr, rel_len, true, leaf_ptr, leaf_len, is_dir, null)
+    }
+
+    // Lazy version for directory walkers: only builds `rel_buf` when a path rule actually matches its Bloom filter!
+    + fn check_lazy(parent_rel_ptr: ptr, parent_rel_len: uint, leaf_ptr: ptr, leaf_len: uint, is_dir: bool, rel_buf: ByteBuffer) u8 {
+        if !this.has_rules && !isset(this.parent) : return 0
+        return this.check_impl(parent_rel_ptr, parent_rel_len, null.@cast(ptr), 0, false, leaf_ptr, leaf_len, is_dir, rel_buf)
+    }
+
+    fn check_impl(
+        parent_rel_ptr: ptr,
+        parent_rel_len: uint,
+        pre_rel_ptr: ptr,
+        pre_rel_len: uint,
+        has_rel_init: bool,
+        leaf_ptr: ptr,
+        leaf_len: uint,
+        is_dir: bool,
+        rel_buf: ?ByteBuffer
+    ) u8 {
+        let leaf_h = fnv1a_bytes(leaf_ptr, leaf_len)
+        let lb0, lb1, lb2, lb3 = bloom256_masks(leaf_h)
+
+        let ext_off = find_last_dot(leaf_ptr, leaf_len)
+        let has_ext = ext_off < leaf_len && ext_off > 0
+        let ext_len = has_ext ? leaf_len - ext_off : 0
+        let ext_h: u64 = has_ext ? fnv1a_bytes(leaf_ptr.@offset(ext_off), ext_len) : 0
+        let eb0, eb1, eb2, eb3 = has_ext ? bloom256_masks(ext_h) : (0.to(u64), 0.to(u64), 0.to(u64), 0.to(u64))
+
+        let has_rel = has_rel_init
+        let rel_ptr = pre_rel_ptr
+        let rel_len = pre_rel_len
+
+        let best_score: uint = 0
+        let best_verdict: u8 = 0
+        let depth_rank: uint = 10000
+
+        let cur: ?IgnoreNode = this
+        while isset(cur) {
+            if cur.has_rules {
+                // 1. Exact leaf bucket (guarded by 256-bit Bloom filter!)
+                if cur.exact_rules.length > 0 && cur.exact_bloom.test_bits(lb0, lb1, lb2, lb3) {
+                    let rules = cur.exact_rules
+                    let i = rules.length
+                    while i > 0 {
+                        i--
+                        let r = rules[i]
+                        if r.dir_only && !is_dir : continue
+                        let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
+                        if score <= best_score : continue
+                        if r.hash == leaf_h && r.pattern.bytes == leaf_len && mem.equals_bytes(r.pattern.data, leaf_ptr, leaf_len) {
+                            best_score = score
+                            best_verdict = r.negated ? 2 : 1
+                        }
+                    }
+                }
+
+                // 2. Extension (*.ext) bucket (guarded by 256-bit Bloom filter!)
+                if has_ext && cur.ext_rules.length > 0 && cur.ext_bloom.test_bits(eb0, eb1, eb2, eb3) {
+                    let rules = cur.ext_rules
+                    let i = rules.length
+                    while i > 0 {
+                        i--
+                        let r = rules[i]
+                        if r.dir_only && !is_dir : continue
+                        let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
+                        if score <= best_score : continue
+                        if r.hash == ext_h && r.pattern.bytes == ext_len && mem.equals_bytes(r.pattern.data, leaf_ptr.@offset(ext_off), ext_len) {
+                            best_score = score
+                            best_verdict = r.negated ? 2 : 1
+                        }
+                    }
+                }
+
+                // 3. Leaf-anchored path rules (`**/.claude/foo`, `.kilo/bar`, `a/b/Cargo.lock`, `a/*/target/`)
+                // Rejected in 2 instructions for 99.9% of entries via 256-bit leaf Bloom filter!
+                if cur.path_leaf_rules.length > 0 && cur.path_leaf_bloom.test_bits(lb0, lb1, lb2, lb3) {
+                    let rules = cur.path_leaf_rules
+                    let i = rules.length
+                    while i > 0 {
+                        i--
+                        let r = rules[i]
+                        if r.dir_only && !is_dir : continue
+                        if r.hash != leaf_h || r.leaf_len != leaf_len : continue
+                        let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
+                        if score <= best_score : continue
+                        if !has_rel {
+                            let rb = rel_buf
+                            if isset(rb) {
+                                rb.clear()
+                                if parent_rel_len > 0 {
+                                    write_raw_bytes(rb, parent_rel_ptr, parent_rel_len)
+                                    rb.write_byte('/')
+                                }
+                                write_raw_bytes(rb, leaf_ptr, leaf_len)
+                                rel_ptr = rb.data
+                                rel_len = rb.length
+                            } else {
+                                rel_ptr = leaf_ptr
+                                rel_len = leaf_len
+                            }
+                            has_rel = true
+                        }
+                        let sub_off = cur.base_rel_len
+                        if sub_off > 0 && sub_off < rel_len && @ptrv(rel_ptr, u8, sub_off) == '/' : sub_off++
+                        let sub_ptr = rel_ptr.@offset(sub_off <= rel_len ? sub_off : rel_len)
+                        let sub_len = sub_off <= rel_len ? rel_len - sub_off : 0
+                        let hit = r.kind == RuleKind.path_lit
+                            ? (sub_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, sub_ptr, sub_len))
+                            : glob_match_bytes(r.pattern.data, r.pattern.bytes, sub_ptr, sub_len, false, true)
+                        if hit {
+                            best_score = score
+                            best_verdict = r.negated ? 2 : 1
+                        }
+                    }
+                }
+
+                // 4. General rules (partitioned into root-only, dir-only, and nested file/all rules!)
+                if cur.has_general {
+                    let sub_is_nested = parent_rel_len > cur.base_rel_len
+
+                    // 4a. Root-only single-segment rules (skipped completely for all nested entries!)
+                    if !sub_is_nested && cur.root_rules.length > 0 {
+                        let rules = cur.root_rules
+                        let i = rules.length
+                        while i > 0 {
+                            i--
+                            let r = rules[i]
+                            if r.dir_only && !is_dir : continue
+                            let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
+                            if score <= best_score : continue
+                            // At !sub_is_nested, sub == leaf directly!
+                            let hit = r.kind == RuleKind.path_lit
+                                ? (leaf_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, leaf_ptr, leaf_len))
+                                : glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, false, true)
+                            if hit {
+                                best_score = score
+                                best_verdict = r.negated ? 2 : 1
+                            }
+                        }
+                    }
+
+                    // 4b. Dir-only nested general rules (skipped completely for all regular files!)
+                    if is_dir && cur.general_dir_rules.length > 0 {
+                        let rules = cur.general_dir_rules
+                        let i = rules.length
+                        while i > 0 {
+                            i--
+                            let r = rules[i]
+                            let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
+                            if score <= best_score : continue
+                            let k = r.kind
+                            let hit = false
+                            if k == RuleKind.path_lit || k == RuleKind.glob_path {
+                                if !has_rel {
+                                    let rb = rel_buf
+                                    if isset(rb) {
+                                        rb.clear()
+                                        if parent_rel_len > 0 {
+                                            write_raw_bytes(rb, parent_rel_ptr, parent_rel_len)
+                                            rb.write_byte('/')
+                                        }
+                                        write_raw_bytes(rb, leaf_ptr, leaf_len)
+                                        rel_ptr = rb.data
+                                        rel_len = rb.length
+                                    } else {
+                                        rel_ptr = leaf_ptr
+                                        rel_len = leaf_len
+                                    }
+                                    has_rel = true
+                                }
+                                let sub_off = cur.base_rel_len
+                                if sub_off > 0 && sub_off < rel_len && @ptrv(rel_ptr, u8, sub_off) == '/' : sub_off++
+                                let sub_ptr = rel_ptr.@offset(sub_off <= rel_len ? sub_off : rel_len)
+                                let sub_len = sub_off <= rel_len ? rel_len - sub_off : 0
+                                hit = k == RuleKind.path_lit
+                                    ? (sub_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, sub_ptr, sub_len))
+                                    : glob_match_bytes(r.pattern.data, r.pattern.bytes, sub_ptr, sub_len, false, true)
+                            } else {
+                                hit = match_leaf_general_rule(r, leaf_ptr, leaf_len)
+                            }
+                            if hit {
+                                best_score = score
+                                best_verdict = r.negated ? 2 : 1
+                            }
+                        }
+                    }
+
+                    // 4c. Nested file/all general rules
+                    if cur.general_rules.length > 0 {
+                        let rules = cur.general_rules
+                        let i = rules.length
+                        while i > 0 {
+                            i--
+                            let r = rules[i]
+                            let score = (r.tier.to(uint) << 40) | (depth_rank << 20) | r.seq
+                            if score <= best_score : continue
+                            let k = r.kind
+                            let hit = false
+                            if k == RuleKind.path_lit || k == RuleKind.glob_path {
+                                if !has_rel {
+                                    let rb = rel_buf
+                                    if isset(rb) {
+                                        rb.clear()
+                                        if parent_rel_len > 0 {
+                                            write_raw_bytes(rb, parent_rel_ptr, parent_rel_len)
+                                            rb.write_byte('/')
+                                        }
+                                        write_raw_bytes(rb, leaf_ptr, leaf_len)
+                                        rel_ptr = rb.data
+                                        rel_len = rb.length
+                                    } else {
+                                        rel_ptr = leaf_ptr
+                                        rel_len = leaf_len
+                                    }
+                                    has_rel = true
+                                }
+                                let sub_off = cur.base_rel_len
+                                if sub_off > 0 && sub_off < rel_len && @ptrv(rel_ptr, u8, sub_off) == '/' : sub_off++
+                                let sub_ptr = rel_ptr.@offset(sub_off <= rel_len ? sub_off : rel_len)
+                                let sub_len = sub_off <= rel_len ? rel_len - sub_off : 0
+                                hit = k == RuleKind.path_lit
+                                    ? (sub_len == r.pattern.bytes && mem.equals_bytes(r.pattern.data, sub_ptr, sub_len))
+                                    : glob_match_bytes(r.pattern.data, r.pattern.bytes, sub_ptr, sub_len, false, true)
+                            } else {
+                                hit = match_leaf_general_rule(r, leaf_ptr, leaf_len)
+                            }
+                            if hit {
+                                best_score = score
+                                best_verdict = r.negated ? 2 : 1
+                            }
+                        }
+                    }
+                }
+            }
+            if depth_rank > 1 : depth_rank--
+            cur = cur.parent
+        }
+
+        return best_verdict
+    }
+}
+
+fn match_leaf_general_rule(r: IgnoreRule, leaf_ptr: ptr, leaf_len: uint) bool $inline {
+    let k = r.kind
+    if k == RuleKind.suffix_leaf {
+        let pl = r.pattern.bytes
+        return leaf_len >= pl && @ptrv(leaf_ptr, u8, leaf_len - 1) == @ptrv(r.pattern.data, u8, pl - 1) && mem.equals_bytes(r.pattern.data, leaf_ptr.@offset(leaf_len - pl), pl)
+    }
+    if k == RuleKind.prefix_leaf {
+        let pl = r.pattern.bytes
+        return leaf_len >= pl && @ptrv(leaf_ptr, u8, 0) == @ptrv(r.pattern.data, u8, 0) && mem.equals_bytes(r.pattern.data, leaf_ptr, pl)
+    }
+    if k == RuleKind.contains_leaf {
+        let pl = r.pattern.bytes
+        return leaf_len >= pl && find_sub_bytes(leaf_ptr, leaf_len, r.pattern.data, pl)
+    }
+    if r.has_req_last && (leaf_len == 0 || @ptrv(leaf_ptr, u8, leaf_len - 1) != r.req_last) : return false
+    if r.has_req_first && (leaf_len == 0 || @ptrv(leaf_ptr, u8, 0) != r.req_first) : return false
+    return glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, false, false)
+}
+
+fn find_last_dot(p: ptr, len: uint) uint $inline {
+    let i = len
+    while i > 0 {
+        i--
+        if @ptrv(p, u8, i) == '.' : return i
+    }
+    return len
+}
+
+fn find_last_slash(p: ptr, len: uint) uint $inline {
+    let i = len
+    while i > 0 {
+        i--
+        if @ptrv(p, u8, i) == '/' : return i
+    }
+    return len
+}
+
+fn find_sub_bytes(hay: ptr, hlen: uint, needle: ptr, nlen: uint) bool $inline {
+    if nlen == 0 : return true
+    if nlen > hlen : return false
+    let b0 = @ptrv(needle, u8, 0)
+    let limit = hlen - nlen + 1
+    if hlen < 64 {
+        let b1: u8 = nlen >= 2 ? @ptrv(needle, u8, 1) : 0
+        let pos: uint = 0
+        while pos < limit {
+            if @ptrv(hay, u8, pos) == b0 {
+                if nlen == 1 : return true
+                if @ptrv(hay, u8, pos + 1) == b1 {
+                    if nlen == 2 || mem.equals_bytes(hay.@offset(pos), needle, nlen) : return true
+                }
+            }
+            pos++
+        }
+        return false
+    }
+    let pos: uint = 0
+    while pos < limit {
+        let at = simd_find_byte(hay, pos, limit, b0)
+        if at >= limit : return false
+        if mem.equals_bytes(hay.@offset(at), needle, nlen) : return true
+        pos = at + 1
+    }
+    return false
+}
+
+fn fnv1a_bytes(p: ptr, len: uint) u64 $inline {
+    let h: u64 = 14695981039346656037
+    let i: uint = 0
+    while i < len {
+        h = (h ^ @ptrv(p, u8, i).to(u64)) * 1099511628211
+        i++
+    }
+    return h
+}
+
+fn has_glob_meta(s: String) bool {
+    return has_glob_meta_range(s, 0, s.bytes)
+}
+
+fn has_glob_meta_from(s: String, from: uint) bool {
+    return has_glob_meta_range(s, from, s.bytes)
+}
+
+fn has_glob_meta_range(s: String, from: uint, to: uint) bool {
+    let i = from
+    while i < to {
+        let b = s.get(i)
+        if b == '*' || b == '?' || b == '[' || b == '\\' : return true
+        i++
+    }
+    return false
+}
+
+// ============================================================================
+// Forward-only linear-time glob matcher (no exponential backtracking)
+// Supports `*` (within segment when slash_aware), `**` (cross-segment), `?`, `[...]`
+// ============================================================================
++ fn glob_match_bytes(pat: ptr, plen: uint, text: ptr, tlen: uint, ic: bool, slash_aware: bool) bool {
+    let pi: uint = 0
+    let ti: uint = 0
+    let star_pi: uint = uint.$max
+    let star_ti: uint = 0
+    let star_cross = false
+
+    while ti < tlen {
+        if pi < plen {
+            let pc = @ptrv(pat, u8, pi)
+            if pc == '*' {
+                let cross = !slash_aware
+                while pi < plen && @ptrv(pat, u8, pi) == '*' {
+                    pi++
+                    if pi < plen && @ptrv(pat, u8, pi) == '*' : cross = true
+                }
+                if pi >= 2 && @ptrv(pat, u8, pi - 1) == '*' && @ptrv(pat, u8, pi - 2) == '*' : cross = true
+                // Handle `**/` matching zero directories
+                if cross && pi < plen && @ptrv(pat, u8, pi) == '/' {
+                    // Try skipping `**/` at current position (if at start or after `/`)
+                    if ti == 0 || @ptrv(text, u8, ti - 1) == '/' {
+                        if glob_match_bytes(pat.@offset(pi + 1), plen - pi - 1, text.@offset(ti), tlen - ti, ic, slash_aware) {
+                            return true
+                        }
+                    }
+                }
+                star_pi = pi
+                star_ti = ti
+                star_cross = cross
+                continue
+            }
+            let tc = @ptrv(text, u8, ti)
+            if pc == '?' && (!slash_aware || tc != '/') {
+                pi++
+                ti++
+                continue
+            }
+            if pc == '[' {
+                let matched, next_pi = match_char_class(pat, plen, pi + 1, tc, ic)
+                if matched && (!slash_aware || tc != '/') {
+                    pi = next_pi
+                    ti++
+                    continue
+                }
+            } else {
+                let lit_pc = pc
+                let adv_pi = pi + 1
+                if pc == '\\' && pi + 1 < plen {
+                    lit_pc = @ptrv(pat, u8, pi + 1)
+                    adv_pi = pi + 2
+                }
+                let eq = ic ? (ascii_lower_byte(lit_pc) == ascii_lower_byte(tc)) : (lit_pc == tc)
+                if eq {
+                    pi = adv_pi
+                    ti++
+                    continue
+                }
+            }
+        }
+
+        if star_pi != uint.$max {
+            if !star_cross && @ptrv(text, u8, star_ti) == '/' : return false
+            star_ti++
+            ti = star_ti
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+
+    while pi < plen && @ptrv(pat, u8, pi) == '*' : pi++
+    return pi == plen
+}
+
+fn match_char_class(pat: ptr, plen: uint, start: uint, tc: u8, ic: bool) (bool, uint) {
+    let i = start
+    if i >= plen : return (false, start)
+    let neg = false
+    let c0 = @ptrv(pat, u8, i)
+    if c0 == '!' || c0 == '^' { neg = true; i++ }
+    let t = ic ? ascii_lower_byte(tc) : tc
+    let matched = false
+    let first = true
+    while i < plen {
+        let c = @ptrv(pat, u8, i)
+        if c == ']' && !first {
+            return (neg ? !matched : matched, i + 1)
+        }
+        first = false
+        if i + 2 < plen && @ptrv(pat, u8, i + 1) == '-' && @ptrv(pat, u8, i + 2) != ']' {
+            let lo = ic ? ascii_lower_byte(c) : c
+            let hi = ic ? ascii_lower_byte(@ptrv(pat, u8, i + 2)) : @ptrv(pat, u8, i + 2)
+            if t >= lo && t <= hi : matched = true
+            i += 3
+        } else {
+            let ch = ic ? ascii_lower_byte(c) : c
+            if t == ch : matched = true
+            i++
+        }
+    }
+    return (false, start)
+}
+
+// ============================================================================
+// CLI -g / --iglob / -t / -T File Filter
+// ============================================================================
+class GlobFilterRule {
+    + pattern: String
+    + negated: bool
+    + ic: bool
+    + has_slash: bool
+    + is_literal: bool (false)
+}
+
+class FileFilter {
+    + glob_rules: Array[GlobFilterRule] (.{})
+    + has_positive_glob: bool (false)
+    + has_slash_rule: bool (false)
+    + type_inc_globs: Array[String] (.{})
+    + type_exc_globs: Array[String] (.{})
+    + active: bool (false)
+
+    + static fn build(opts: CliOptions) (FileFilter, ?String) {
+        let f = FileFilter {}
+
+        each opts.globs as raw {
+            f.add_cli_glob(raw, opts.glob_case_insensitive)
+        }
+        each opts.iglobs as raw {
+            f.add_cli_glob(raw, true)
+        }
+
+        each opts.types_inc as t {
+            let globs = type_globs_for(t)
+            if globs.length == 0 : return (f, "vgrep: unrecognized file type: " + t)
+            each globs as g : f.type_inc_globs.append(g)
+            f.active = true
+        }
+        each opts.types_exc as t {
+            let globs = type_globs_for(t)
+            if globs.length == 0 : return (f, "vgrep: unrecognized file type: " + t)
+            each globs as g : f.type_exc_globs.append(g)
+            f.active = true
+        }
+
+        return (f, null)
+    }
+
+    fn add_cli_glob(raw: String, ic: bool) {
+        let s = raw
+        let neg = false
+        if s.starts_with("!") {
+            neg = true
+            s = s.range(1, s.bytes - 1)
+        }
+        if s.starts_with("/") : s = s.range(1, s.bytes - 1)
+        if s.bytes == 0 : return
+        let has_slash = isset(s.index_of_byte('/') ! null)
+        let is_lit = !ic && !has_glob_meta(s)
+        if !neg : this.has_positive_glob = true
+        if has_slash : this.has_slash_rule = true
+        this.glob_rules.append(GlobFilterRule {
+            pattern: s
+            negated: neg
+            ic: ic
+            has_slash: has_slash
+            is_literal: is_lit
+        })
+        this.active = true
+    }
+
+    // Check if a directory can be skipped (only negative globs prune directories)
+    + fn dir_excluded(rel_ptr: ptr, rel_len: uint, leaf_ptr: ptr, leaf_len: uint) bool {
+        if !this.active || this.glob_rules.length == 0 : return false
+        let excluded = false
+        each this.glob_rules as r {
+            let hit = false
+            if r.is_literal {
+                let p = r.has_slash ? rel_ptr : leaf_ptr
+                let l = r.has_slash ? rel_len : leaf_len
+                hit = l == r.pattern.bytes && mem.equals_bytes(r.pattern.data, p, l)
+            } else {
+                hit = r.has_slash
+                    ? glob_match_bytes(r.pattern.data, r.pattern.bytes, rel_ptr, rel_len, r.ic, true)
+                    : glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, r.ic, false)
+            }
+            if hit : excluded = r.negated
+        }
+        return excluded
+    }
+
+    // Check if a file should be searched
+    + fn file_allowed(rel_ptr: ptr, rel_len: uint, leaf_ptr: ptr, leaf_len: uint) bool {
+        if !this.active : return true
+
+        // Check -g / --iglob (last matching rule wins, matching rg)
+        if this.glob_rules.length > 0 {
+            let allowed = !this.has_positive_glob
+            each this.glob_rules as r {
+                let hit = false
+                if r.is_literal {
+                    let p = r.has_slash ? rel_ptr : leaf_ptr
+                    let l = r.has_slash ? rel_len : leaf_len
+                    hit = l == r.pattern.bytes && mem.equals_bytes(r.pattern.data, p, l)
+                } else {
+                    hit = r.has_slash
+                        ? glob_match_bytes(r.pattern.data, r.pattern.bytes, rel_ptr, rel_len, r.ic, true)
+                        : glob_match_bytes(r.pattern.data, r.pattern.bytes, leaf_ptr, leaf_len, r.ic, false)
+                }
+                if hit : allowed = !r.negated
+            }
+            if !allowed : return false
+        }
+
+        // Check -t (must match at least one)
+        if this.type_inc_globs.length > 0 {
+            let matched = false
+            each this.type_inc_globs as g {
+                if glob_match_bytes(g.data, g.bytes, leaf_ptr, leaf_len, false, false) {
+                    matched = true
+                    break
+                }
+            }
+            if !matched : return false
+        }
+
+        // Check -T (must not match any)
+        if this.type_exc_globs.length > 0 {
+            each this.type_exc_globs as g {
+                if glob_match_bytes(g.data, g.bytes, leaf_ptr, leaf_len, false, false) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+}
+
+fn type_globs_for(name: String) Array[String] {
+    if name == "valk" : return .{ "*.valk" }
+    if name == "rust" || name == "rs" : return .{ "*.rs" }
+    if name == "c" : return .{ "*.c", "*.h" }
+    if name == "cpp" || name == "cxx" : return .{ "*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h", "*.C", "*.H" }
+    if name == "py" || name == "python" : return .{ "*.py", "*.pyi", "*.pyw" }
+    if name == "js" : return .{ "*.js", "*.mjs", "*.cjs", "*.jsx" }
+    if name == "ts" : return .{ "*.ts", "*.mts", "*.cts", "*.tsx" }
+    if name == "go" : return .{ "*.go" }
+    if name == "java" : return .{ "*.java" }
+    if name == "md" || name == "markdown" : return .{ "*.md", "*.markdown", "*.mdown", "*.mkd" }
+    if name == "json" : return .{ "*.json", "*.jsonl", "*.ndjson" }
+    if name == "toml" : return .{ "*.toml" }
+    if name == "yaml" || name == "yml" : return .{ "*.yaml", "*.yml" }
+    if name == "xml" : return .{ "*.xml", "*.xsd", "*.xsl" }
+    if name == "html" : return .{ "*.html", "*.htm" }
+    if name == "css" : return .{ "*.css", "*.scss", "*.sass", "*.less" }
+    if name == "sh" : return .{ "*.sh", "*.bash", "*.zsh", "*.fish" }
+    if name == "sql" : return .{ "*.sql" }
+    if name == "txt" : return .{ "*.txt" }
+    if name == "make" : return .{ "Makefile", "makefile", "GNUmakefile", "*.mk" }
+    if name == "zig" : return .{ "*.zig" }
+    if name == "lock" : return .{ "*.lock", "package-lock.json", "yarn.lock", "Cargo.lock" }
+    if name == "config" : return .{ "*.cfg", "*.conf", "*.ini", "*.toml", "*.yaml", "*.yml", "*.json" }
+    return .{}
+}
+
++ fn print_type_list() {
+    let text =
+        "c: *.c, *.h\n" +
+        "config: *.cfg, *.conf, *.ini, *.toml, *.yaml, *.yml, *.json\n" +
+        "cpp: *.cpp, *.cc, *.cxx, *.hpp, *.hh, *.hxx, *.h\n" +
+        "css: *.css, *.scss, *.sass, *.less\n" +
+        "go: *.go\n" +
+        "html: *.html, *.htm\n" +
+        "java: *.java\n" +
+        "js: *.js, *.mjs, *.cjs, *.jsx\n" +
+        "json: *.json, *.jsonl, *.ndjson\n" +
+        "lock: *.lock, package-lock.json, yarn.lock, Cargo.lock\n" +
+        "make: Makefile, makefile, GNUmakefile, *.mk\n" +
+        "md: *.md, *.markdown, *.mdown, *.mkd\n" +
+        "py: *.py, *.pyi, *.pyw\n" +
+        "rust: *.rs\n" +
+        "sh: *.sh, *.bash, *.zsh, *.fish\n" +
+        "sql: *.sql\n" +
+        "toml: *.toml\n" +
+        "ts: *.ts, *.mts, *.cts, *.tsx\n" +
+        "txt: *.txt\n" +
+        "valk: *.valk\n" +
+        "xml: *.xml, *.xsd, *.xsl\n" +
+        "yaml: *.yaml, *.yml\n" +
+        "zig: *.zig\n"
+    sys_write_all(1, text.data, text.bytes)
+}
+
+// Pre-read raw text of root/ancestor ignore files once on main thread so
+// worker threads can construct their local IgnoreNode in memory with ZERO disk I/O!
+class RootIgnoreDump {
+    + tiers: Array[u8] (.{})
+    + contents: Array[String] (.{})
+    + prefixes: Array[String] (.{})
+    + in_repo: bool (false)
+}
+
+fn ancestor_rel_prefix(ancestor_dir: String, target_abs: String) String {
+    if ancestor_dir == target_abs : return ""
+    let base = ancestor_dir
+    if base.bytes > 1 && base.get(base.bytes - 1) == '/' : base = base.range(0, base.bytes - 1)
+    if base == "/" {
+        return target_abs.bytes > 1 && target_abs.get(0) == '/' ? target_abs.range(1, target_abs.bytes - 1) : target_abs
+    }
+    let prefix = base + "/"
+    if target_abs.starts_with(prefix) {
+        return target_abs.range(prefix.bytes, target_abs.bytes - prefix.bytes)
+    }
+    return ""
+}
+
++ fn collect_root_ignore_dump(root_dir: String, opts: CliOptions) RootIgnoreDump {
+    let dump = RootIgnoreDump {}
+
+    each opts.ignore_files as fpath {
+        let content = fs.read(fpath) ! continue
+        if content.bytes > 0 {
+            dump.tiers.append(TIER_RGIGNORE)
+            dump.contents.append(content)
+            dump.prefixes.append("")
+        }
+    }
+
+    if opts.no_ignore : return dump
+
+    if !opts.no_ignore_vcs && !opts.no_ignore_global {
+        let xdg = core.getenv("XDG_CONFIG_HOME") ! ""
+        let home = core.getenv("HOME") ! ""
+        if xdg.bytes > 0 {
+            let p = fs.add(xdg, "git/ignore")
+            let content = fs.read(p) ! ""
+            if content.bytes > 0 { dump.tiers.append(TIER_GLOBAL); dump.contents.append(content); dump.prefixes.append("") }
+        } else if home.bytes > 0 {
+            let p = fs.add(home, ".config/git/ignore")
+            let content = fs.read(p) ! ""
+            if content.bytes > 0 { dump.tiers.append(TIER_GLOBAL); dump.contents.append(content); dump.prefixes.append("") }
+        }
+    }
+
+    let abs = fs.resolve(root_dir)
+    let ancestors = Array[String]{}
+    let cur = abs
+    let in_repo = false
+    let git_dir: String = ""
+    let repo_root: String = ""
+
+    while true {
+        let g = fs.add(cur, ".git")
+        if fs.exists(g) {
+            in_repo = true
+            git_dir = g
+            repo_root = cur
+        }
+        let parent = fs.dir_of(cur)
+        if parent == cur : break
+        if !opts.no_ignore_parent : ancestors.append(parent)
+        if in_repo : break
+        cur = parent
+    }
+    dump.in_repo = in_repo
+
+    if in_repo && !opts.no_ignore_vcs && !opts.no_ignore_exclude && fs.is_dir(git_dir) {
+        let excl = fs.add(git_dir, "info/exclude")
+        let content = fs.read(excl) ! ""
+        if content.bytes > 0 {
+            dump.tiers.append(TIER_EXCLUDE)
+            dump.contents.append(content)
+            dump.prefixes.append(ancestor_rel_prefix(repo_root, abs))
+        }
+    }
+
+    let idx = ancestors.length
+    while idx > 0 {
+        idx--
+        let dir = ancestors[idx]
+        let pref = ancestor_rel_prefix(dir, abs)
+        if (in_repo || !opts.require_git) && !opts.no_ignore_vcs {
+            let content = fs.read(fs.add(dir, ".gitignore")) ! ""
+            if content.bytes > 0 { dump.tiers.append(TIER_GITIGNORE); dump.contents.append(content); dump.prefixes.append(pref) }
+        }
+        if !opts.no_ignore_dot {
+            let c1 = fs.read(fs.add(dir, ".ignore")) ! ""
+            if c1.bytes > 0 { dump.tiers.append(TIER_IGNORE); dump.contents.append(c1); dump.prefixes.append(pref) }
+            let c2 = fs.read(fs.add(dir, ".rgignore")) ! ""
+            if c2.bytes > 0 { dump.tiers.append(TIER_RGIGNORE); dump.contents.append(c2); dump.prefixes.append(pref) }
+        }
+    }
+
+    return dump
+}
+
++ fn ignore_node_from_dump(dump: RootIgnoreDump) IgnoreNode {
+    let node = IgnoreNode.empty()
+    let i: uint = 0
+    while i < dump.contents.length {
+        let c = dump.contents[i]
+        let p = i < dump.prefixes.length ? dump.prefixes[i] : ""
+        if c.bytes > 0 : node.add_bytes_with_prefix(c.data, c.bytes, dump.tiers[i], p)
+        i++
+    }
+    return node
+}
+
+// Discover git repo root & load ancestor .gitignore / .git/info/exclude / global gitignore
++ fn load_root_ignore(root_dir: String, opts: CliOptions) (IgnoreNode, bool) {
+    let dump = collect_root_ignore_dump(root_dir, opts)
+    return (ignore_node_from_dump(dump), dump.in_repo)
+}

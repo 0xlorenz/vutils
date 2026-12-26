@@ -1,0 +1,2176 @@
+@unsafe
+
+use valk.core
+use valk.mem
+use valk.regex
+
+// ANSI colors matching ripgrep defaults
+value ANSI_RESET ("\x1b[0m")
+value ANSI_PATH ("\x1b[35m")       // magenta
+value ANSI_LINE ("\x1b[32m")       // green
+value ANSI_MATCH ("\x1b[1;31m")    // bold red
+
+enum EngineKind: u8 {
+    literal       // single fixed literal (plain or ASCII -i)
+    literal_alt   // multiple fixed literals (small alt / Teddy)
+    regex         // valk.regex.Regex (with optional literal prefilter)
+}
+
+class LiteralNeedle {
+    + raw: String
+    + lo: String
+    + off1: uint (0)
+    + b1: u8 (0)
+    + m1: u8 (0)
+    + off2: uint (0)
+    + b2: u8 (0)
+    + m2: u8 (0)
+    + has_nl: bool (false)
+    + is_ascii: bool (true)
+}
+
+class SearchEngine {
+    + kind: EngineKind (EngineKind.literal)
+    + ignore_case: bool (false)
+    + word_regexp: bool (false)
+    + line_regexp: bool (false)
+    + invert_match: bool (false)
+    + crlf: bool (false)
+
+    // Single literal fast path
+    + lit: ?LiteralNeedle (null)
+
+    // Multi-literal fast path (up to N literals)
+    + alts: Array[LiteralNeedle] (.{})
+    + alt_min_len: uint (0)
+    + alt_common_pref: ?LiteralNeedle (null)
+    + alt_common_suf: ?LiteralNeedle (null)
+    + alt_first_count: uint (0)
+    + alt_first0: u8 (0)
+    + alt_first1: u8 (0)
+    + alt_first2: u8 (0)
+    + alt_has_teddy: bool (false)
+    + alt_has_teddy2: bool (false)
+    + alt_has_teddy3: bool (false)
+    + alt_teddy_off: uint (0)
+    + teddy_lo: [u8 x 64] (.{ 0... })
+    + teddy_hi: [u8 x 64] (.{ 0... })
+    + teddy2_lo: [u8 x 64] (.{ 0... })
+    + teddy2_hi: [u8 x 64] (.{ 0... })
+    + teddy3_lo: [u8 x 64] (.{ 0... })
+    + teddy3_hi: [u8 x 64] (.{ 0... })
+    + has_avx2: bool (false)
+    + has_avx512bw: bool (false)
+
+    // Regex path
+    + regex_pattern: String ("")
+    + regex_flags: String ("")
+    + regex_prefilter: ?LiteralNeedle (null)
+    + regex_prev_guard: bool (false)
+    + regex_prev_lo: u8 (0)
+    + regex_prev_hi: u8 (0)
+    + regex_prev_count: uint (1)
+    + regex_next_guard: bool (false)
+    + regex_next_lo: u8 (0)
+    + regex_next_hi: u8 (0)
+    + regex_next_count: uint (1)
+    + regex_range_active: bool (false)
+    + regex_range_lo: u8 (0)
+    + regex_range_hi: u8 (0)
+    + base_regex: ?regex.Regex (null)
+    + shared_regex: ?regex.Regex (null)
+
+    + static fn build(opts: CliOptions) (SearchEngine, ?String) {
+        let eng = SearchEngine {
+            ignore_case: opts.effective_ignore_case
+            word_regexp: opts.word_regexp
+            line_regexp: opts.line_regexp
+            invert_match: opts.invert_match
+            crlf: opts.crlf
+            has_avx2: core.cpu_has(.avx2)
+            has_avx512bw: core.cpu_has(.avx512bw)
+        }
+
+        if opts.patterns.length == 0 {
+            return (eng, null)
+        }
+
+        // Check if every pattern is a pure literal (either -F or no regex metachars)
+        let all_lit = true
+        let lits = Array[String]{}
+
+        if opts.fixed_strings {
+            each opts.patterns as p : lits.append(p)
+        } else {
+            each opts.patterns as p {
+                if is_pure_literal(p) {
+                    lits.append(p)
+                } else if opts.patterns.length == 1 && !opts.line_regexp && is_pure_literal_alt(p) {
+                    // Split `foo|bar|baz` into pure literal alternation!
+                    split_literal_alt(p, lits)
+                } else {
+                    all_lit = false
+                    break
+                }
+            }
+        }
+
+        // Single pure literal fast path (handles -i, -w, -x, -v directly in SIMD!)
+        if all_lit && lits.length == 1 {
+            let p = lits[0]
+            if !eng.ignore_case || is_all_ascii(p) {
+                let needle = make_literal_needle(p, eng.ignore_case)
+                if !needle.has_nl {
+                    eng.kind = EngineKind.literal
+                    eng.lit = needle
+                    return (eng, null)
+                }
+            }
+        }
+
+        // Multi-literal fast path (2..32 non-empty literals, no newlines, ASCII if -i)
+        if all_lit && lits.length >= 2 && lits.length <= 32 {
+            let ok = true
+            let min_len: uint = uint.$max
+            let needles = Array[LiteralNeedle]{}
+            each lits as p {
+                if p.bytes == 0 || (eng.ignore_case && !is_all_ascii(p)) {
+                    ok = false
+                    break
+                }
+                let nd = make_literal_needle(p, eng.ignore_case)
+                if nd.has_nl { ok = false; break }
+                if p.bytes < min_len : min_len = p.bytes
+                needles.append(nd)
+            }
+            if ok && needles.length >= 2 {
+                eng.kind = EngineKind.literal_alt
+                eng.alts = needles
+                eng.alt_min_len = min_len
+                eng.init_alt_prefilter()
+                return (eng, null)
+            }
+        }
+
+        // Full regex engine path (with optional literal prefilter!)
+        eng.kind = EngineKind.regex
+        let combined = build_combined_regex(opts)
+        let flags = eng.ignore_case ? "i" : ""
+        let re = regex.Regex.new(combined, flags) ! {
+            return (eng, "vgrep: regex error: " + combined)
+        }
+        eng.regex_pattern = combined
+        eng.regex_flags = flags
+        eng.base_regex = re
+
+        // Try extracting a literal prefilter (including rare 1-byte literals like `_` or `:`,
+        // with optional neighbor-byte range guards like `[0-9]` before `_` and `[a-z]` after `_`)
+        // or a required ASCII byte-range prefilter (e.g. `[0-9]` or `\d`)!
+        if opts.patterns.length == 1 && !opts.fixed_strings && !opts.invert_match {
+            let pref, p_start, p_end = extract_regex_literal_hint_span(opts.patterns[0], eng.ignore_case)
+            if pref.bytes >= 1 && (!eng.ignore_case || is_all_ascii(pref)) {
+                let nd = make_literal_needle(pref, eng.ignore_case)
+                if !nd.has_nl {
+                    eng.regex_prefilter = nd
+                    if !eng.ignore_case && p_end > p_start {
+                        let hp, plo, phi, pcnt = extract_left_range_guard_count(opts.patterns[0], p_start)
+                        if hp {
+                            eng.regex_prev_guard = true
+                            eng.regex_prev_lo = plo
+                            eng.regex_prev_hi = phi
+                            eng.regex_prev_count = pcnt
+                        }
+                        let hn, nlo, nhi, ncnt = extract_right_range_guard_count(opts.patterns[0], p_end)
+                        if hn {
+                            eng.regex_next_guard = true
+                            eng.regex_next_lo = nlo
+                            eng.regex_next_hi = nhi
+                            eng.regex_next_count = ncnt
+                        }
+                    }
+                }
+            }
+            if !isset(eng.regex_prefilter) {
+                let ok_r, rlo, rhi = extract_regex_range_hint(opts.patterns[0], eng.ignore_case)
+                if ok_r {
+                    eng.regex_range_active = true
+                    eng.regex_range_lo = rlo
+                    eng.regex_range_hi = rhi
+                }
+            }
+        }
+
+        return (eng, null)
+    }
+
+    fn init_alt_prefilter() {
+        // 1. Check for a common prefix or common suffix (>= 2 bytes) across ALL needles!
+        // E.g. `build_error|parse_error|type_error|syntax_error` shares `_error` (len 6) ->
+        // scans at full 256B/iter AVX-512 single-literal speed with ~100x fewer false hits than 2-byte Teddy!
+        if this.alts.length >= 2 && this.alt_min_len >= 2 {
+            let ic = this.ignore_case
+            let s0 = ic ? this.alts[0].lo : this.alts[0].raw
+
+            // Longest common prefix
+            let pref_len = this.alt_min_len
+            let ai: uint = 1
+            while ai < this.alts.length && pref_len > 0 {
+                let si = ic ? this.alts[ai].lo : this.alts[ai].raw
+                let j: uint = 0
+                while j < pref_len && s0.get(j) == si.get(j) : j++
+                pref_len = j
+                ai++
+            }
+
+            // Longest common suffix
+            let suf_len = this.alt_min_len
+            ai = 1
+            while ai < this.alts.length && suf_len > 0 {
+                let si = ic ? this.alts[ai].lo : this.alts[ai].raw
+                let j: uint = 0
+                while j < suf_len && s0.get(s0.bytes - 1 - j) == si.get(si.bytes - 1 - j) : j++
+                suf_len = j
+                ai++
+            }
+
+            // Common suffix is order-safe when no needle contains the suffix before its final `suf_len` bytes
+            if suf_len >= 2 {
+                let suf_str = s0.range(s0.bytes - suf_len, suf_len)
+                let suf_ok = true
+                each this.alts as nd {
+                    let ns = ic ? nd.lo : nd.raw
+                    if ns.bytes > suf_len {
+                        let k: uint = 0
+                        let lim = ns.bytes - suf_len
+                        while k < lim {
+                            if mem.equals_bytes(ns.data.@offset(k), suf_str.data, suf_len) {
+                                suf_ok = false
+                                break
+                            }
+                            k++
+                        }
+                        if !suf_ok : break
+                    }
+                }
+                if !suf_ok : suf_len = 0
+            }
+
+            if pref_len >= 2 && pref_len >= suf_len {
+                this.alt_common_pref = make_literal_needle(s0.range(0, pref_len), ic)
+            } else if suf_len >= 2 {
+                this.alt_common_suf = make_literal_needle(s0.range(s0.bytes - suf_len, suf_len), ic)
+            }
+        }
+
+        // Build 3-byte rarest-offset Teddy when min_len >= 3 (or 2-byte Teddy when min_len == 2)!
+        if this.alt_min_len >= 3 && this.alts.length <= 32 {
+            let best_off: uint = 0
+            let best_score: uint = uint.$max
+            let max_off = this.alt_min_len - 3
+            let cand: uint = 0
+            while cand <= max_off {
+                let sc: uint = 0
+                each this.alts as nd {
+                    let s = this.ignore_case ? nd.lo : nd.raw
+                    let f0 = byte_freq(s.get(cand), this.ignore_case)
+                    let f1 = byte_freq(s.get(cand + 1), this.ignore_case)
+                    let f2 = byte_freq(s.get(cand + 2), this.ignore_case)
+                    let mn = f0 < f1 ? f0 : f1
+                    if f2 < mn : mn = f2
+                    sc += mn * 2 + f0 + f1 + f2
+                }
+                if sc < best_score {
+                    best_score = sc
+                    best_off = cand
+                }
+                cand++
+            }
+            this.alt_teddy_off = best_off
+            let i: uint = 0
+            while i < this.alts.length {
+                let nd = this.alts[i]
+                let bucket: u8 = (1 << (i % 8)).to(u8)
+                let b0 = this.ignore_case ? nd.lo.get(best_off) : nd.raw.get(best_off)
+                let b1 = this.ignore_case ? nd.lo.get(best_off + 1) : nd.raw.get(best_off + 1)
+                let b2 = this.ignore_case ? nd.lo.get(best_off + 2) : nd.raw.get(best_off + 2)
+
+                teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0, bucket)
+                if this.ignore_case && b0 >= 'a' && b0 <= 'z' {
+                    teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0 - 32, bucket)
+                }
+                teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1, bucket)
+                if this.ignore_case && b1 >= 'a' && b1 <= 'z' {
+                    teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1 - 32, bucket)
+                }
+                teddy_set_byte(@ref(this.teddy3_lo).@cast(ptr), @ref(this.teddy3_hi).@cast(ptr), b2, bucket)
+                if this.ignore_case && b2 >= 'a' && b2 <= 'z' {
+                    teddy_set_byte(@ref(this.teddy3_lo).@cast(ptr), @ref(this.teddy3_hi).@cast(ptr), b2 - 32, bucket)
+                }
+                i++
+            }
+            this.alt_has_teddy3 = true
+            this.alt_has_teddy = true
+        } else if this.alt_min_len >= 2 && this.alts.length <= 32 {
+            let i: uint = 0
+            while i < this.alts.length {
+                let nd = this.alts[i]
+                let bucket: u8 = (1 << (i % 8)).to(u8)
+                let b0 = this.ignore_case ? nd.lo.get(0) : nd.raw.get(0)
+                let b1 = this.ignore_case ? nd.lo.get(1) : nd.raw.get(1)
+
+                teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0, bucket)
+                if this.ignore_case && b0 >= 'a' && b0 <= 'z' {
+                    teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b0 - 32, bucket)
+                }
+
+                teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1, bucket)
+                if this.ignore_case && b1 >= 'a' && b1 <= 'z' {
+                    teddy_set_byte(@ref(this.teddy2_lo).@cast(ptr), @ref(this.teddy2_hi).@cast(ptr), b1 - 32, bucket)
+                }
+                i++
+            }
+            this.alt_has_teddy2 = true
+            this.alt_has_teddy = true
+        }
+
+        // Also collect unique first bytes for non-AVX2 / min_len == 1 fallback
+        let seen: [u8 x 256] = .{ 0... }
+        let unique = Array[u8]{}
+        each this.alts as nd {
+            let b = this.ignore_case ? nd.lo.get(0) : nd.raw.get(0)
+            if this.ignore_case && b >= 'a' && b <= 'z' {
+                if seen[b.to(uint)] == 0 { seen[b.to(uint)] = 1; unique.append(b) }
+                let up = b - 32
+                if seen[up.to(uint)] == 0 { seen[up.to(uint)] = 1; unique.append(up) }
+            } else {
+                if seen[b.to(uint)] == 0 { seen[b.to(uint)] = 1; unique.append(b) }
+            }
+        }
+
+        this.alt_first_count = unique.length
+        if unique.length == 1 {
+            this.alt_first0 = unique[0]
+        } else if unique.length == 2 {
+            this.alt_first0 = unique[0]
+            this.alt_first1 = unique[1]
+        } else if unique.length == 3 {
+            this.alt_first0 = unique[0]
+            this.alt_first1 = unique[1]
+            this.alt_first2 = unique[2]
+        }
+
+        if !this.alt_has_teddy && unique.length > 3 && unique.length <= 32 {
+            let i: uint = 0
+            while i < unique.length {
+                let b = unique[i]
+                let bucket: u8 = (1 << (i % 8)).to(u8)
+                teddy_set_byte(@ref(this.teddy_lo).@cast(ptr), @ref(this.teddy_hi).@cast(ptr), b, bucket)
+                i++
+            }
+            this.alt_has_teddy = true
+        }
+    }
+
+    // Create a lightweight thread-local shell for a worker thread (clones Regex DFA lazily
+    // ONLY if this worker actually encounters a line that passes SIMD prefiltering!)
+    + fn clone_for_worker() SearchEngine {
+        return SearchEngine {
+            kind: this.kind
+            ignore_case: this.ignore_case
+            word_regexp: this.word_regexp
+            line_regexp: this.line_regexp
+            invert_match: this.invert_match
+            crlf: this.crlf
+            lit: this.lit
+            alts: this.alts
+            alt_min_len: this.alt_min_len
+            alt_common_pref: this.alt_common_pref
+            alt_common_suf: this.alt_common_suf
+            alt_first_count: this.alt_first_count
+            alt_first0: this.alt_first0
+            alt_first1: this.alt_first1
+            alt_first2: this.alt_first2
+            alt_has_teddy: this.alt_has_teddy
+            alt_has_teddy2: this.alt_has_teddy2
+            alt_has_teddy3: this.alt_has_teddy3
+            alt_teddy_off: this.alt_teddy_off
+            teddy_lo: this.teddy_lo
+            teddy_hi: this.teddy_hi
+            teddy2_lo: this.teddy2_lo
+            teddy2_hi: this.teddy2_hi
+            teddy3_lo: this.teddy3_lo
+            teddy3_hi: this.teddy3_hi
+            has_avx2: this.has_avx2
+            has_avx512bw: this.has_avx512bw
+            regex_pattern: this.regex_pattern
+            regex_flags: this.regex_flags
+            regex_prefilter: this.regex_prefilter
+            regex_prev_guard: this.regex_prev_guard
+            regex_prev_lo: this.regex_prev_lo
+            regex_prev_hi: this.regex_prev_hi
+            regex_prev_count: this.regex_prev_count
+            regex_next_guard: this.regex_next_guard
+            regex_next_lo: this.regex_next_lo
+            regex_next_hi: this.regex_next_hi
+            regex_next_count: this.regex_next_count
+            regex_range_active: this.regex_range_active
+            regex_range_lo: this.regex_range_lo
+            regex_range_hi: this.regex_range_hi
+            base_regex: null
+            shared_regex: isset(this.base_regex) ? this.base_regex : this.shared_regex
+        }
+    }
+
+    + fn ensure_regex() ?regex.Regex $inline {
+        let re = this.base_regex
+        if isset(re) : return re
+        let sr = this.shared_regex
+        if !isset(sr) : return null
+        let cloned = sr.clone()
+        this.base_regex = cloned
+        return cloned
+    }
+}
+
+fn teddy_set_byte(lo_tbl: ptr, hi_tbl: ptr, b: u8, bucket: u8) $inline {
+    let lo = (b & 0x0f).to(uint)
+    let hi = (b >> 4).to(uint)
+    let lv = @ptrv(lo_tbl, u8, lo) | bucket
+    @ptrv(lo_tbl, u8, lo) = lv
+    @ptrv(lo_tbl, u8, lo + 16) = lv
+    @ptrv(lo_tbl, u8, lo + 32) = lv
+    @ptrv(lo_tbl, u8, lo + 48) = lv
+    let hv = @ptrv(hi_tbl, u8, hi) | bucket
+    @ptrv(hi_tbl, u8, hi) = hv
+    @ptrv(hi_tbl, u8, hi + 16) = hv
+    @ptrv(hi_tbl, u8, hi + 32) = hv
+    @ptrv(hi_tbl, u8, hi + 48) = hv
+}
+
+fn make_literal_needle(raw: String, ignore_case: bool) LiteralNeedle {
+    let lo_buf = ByteBuffer.new(raw.bytes)
+    let has_nl = false
+    let all_ascii = true
+    let i: uint = 0
+    while i < raw.bytes {
+        let b = raw.get(i)
+        if b == '\n' : has_nl = true
+        if b >= 128 : all_ascii = false
+        lo_buf.write_byte(ignore_case ? ascii_lower_byte(b) : b)
+        i++
+    }
+    let lo = lo_buf.into_string()
+    let off1, off2 = pick_probe_pair(raw, ignore_case)
+    let b1: u8 = 0
+    let b2: u8 = 0
+    let m1: u8 = 0
+    let m2: u8 = 0
+    if raw.bytes > 0 {
+        b1 = ignore_case ? lo.get(off1) : raw.get(off1)
+        b2 = ignore_case ? lo.get(off2) : raw.get(off2)
+        if ignore_case {
+            m1 = fold_mask_byte(b1)
+            m2 = fold_mask_byte(b2)
+        }
+    }
+    return LiteralNeedle {
+        raw: raw
+        lo: lo
+        off1: off1
+        b1: b1
+        m1: m1
+        off2: off2
+        b2: b2
+        m2: m2
+        has_nl: has_nl
+        is_ascii: all_ascii
+    }
+}
+
+fn is_all_ascii(s: String) bool {
+    let i: uint = 0
+    while i < s.bytes {
+        if s.get(i) >= 128 : return false
+        i++
+    }
+    return true
+}
+
+fn is_regex_meta(b: u8) bool $inline {
+    return b == '.' || b == '*' || b == '+' || b == '?' || b == '(' || b == ')'
+        || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' || b == '^'
+        || b == '$' || b == '\\'
+}
+
+fn is_pure_literal(p: String) bool {
+    let i: uint = 0
+    while i < p.bytes {
+        if is_regex_meta(p.get(i)) : return false
+        i++
+    }
+    return true
+}
+
+fn is_pure_literal_alt(p: String) bool {
+    let pipes: uint = 0
+    let seg_len: uint = 0
+    let i: uint = 0
+    while i < p.bytes {
+        let b = p.get(i)
+        if b == '|' {
+            if seg_len == 0 : return false
+            pipes++
+            seg_len = 0
+        } else if is_regex_meta(b) {
+            return false
+        } else {
+            seg_len++
+        }
+        i++
+    }
+    return pipes >= 1 && seg_len > 0
+}
+
+fn split_literal_alt(p: String, out: Array[String]) {
+    let start: uint = 0
+    let i: uint = 0
+    while i <= p.bytes {
+        if i == p.bytes || p.get(i) == '|' {
+            out.append(p.range(start, i - start))
+            start = i + 1
+        }
+        i++
+    }
+}
+
+// Extract the best required literal run (including escaped punctuation like `\(` or `\.`,
+// and rare 1-byte literals like `_`, `:`, `@`) from a regex without top-level `|`.
+fn extract_regex_literal_hint(p: String, ignore_case: bool) String {
+    let s, _, _ = extract_regex_literal_hint_span(p, ignore_case)
+    return s
+}
+
+fn extract_regex_literal_hint_span(p: String, ignore_case: bool) (String, uint, uint) {
+    let depth: int = 0
+    let in_class = false
+    let i: uint = 0
+    while i < p.bytes {
+        let b = p.get(i)
+        if b == '\\' { i += 2; continue }
+        if in_class {
+            if b == ']' : in_class = false
+            i++
+            continue
+        }
+        if b == '[' { in_class = true; i++; continue }
+        if b == '(' { depth++; i++; continue }
+        if b == ')' { depth--; i++; continue }
+        if b == '|' && depth == 0 : return ("", 0, 0)
+        i++
+    }
+    if depth != 0 || in_class : return ("", 0, 0)
+
+    let acc = HintAcc {}
+    let cur = ByteBuffer.new(32)
+    let cur_start: uint = 0
+
+    i = 0
+    while i < p.bytes {
+        let b = p.get(i)
+        if b == '\\' {
+            if i + 1 < p.bytes {
+                let nb = p.get(i + 1)
+                let is_esc_lit = is_regex_meta(nb) || nb == '/' || nb == '-' || nb == '_' || nb == ':'
+                if is_esc_lit {
+                    let optional = is_quantified_optional(p, i + 2)
+                    if !optional {
+                        if cur.length == 0 : cur_start = i
+                        cur.write_byte(nb)
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            acc.flush(cur, cur_start, i, ignore_case)
+            i += 2
+            continue
+        }
+        if b == '[' {
+            acc.flush(cur, cur_start, i, ignore_case)
+            i++
+            while i < p.bytes && p.get(i) != ']' {
+                if p.get(i) == '\\' : i++
+                i++
+            }
+            i++
+            continue
+        }
+        if b == '{' {
+            acc.flush(cur, cur_start, i, ignore_case)
+            i++
+            while i < p.bytes && p.get(i) != '}' : i++
+            if i < p.bytes : i++
+            continue
+        }
+        if b == '(' {
+            acc.flush(cur, cur_start, i, ignore_case)
+            let d: int = 1
+            let in_c = false
+            i++
+            while i < p.bytes && d > 0 {
+                let c = p.get(i)
+                if c == '\\' { i += 2; continue }
+                if in_c { if c == ']' : in_c = false; i++; continue }
+                if c == '[' { in_c = true; i++; continue }
+                if c == '(' : d++
+                else if c == ')' : d--
+                i++
+            }
+            continue
+        }
+        if is_regex_meta(b) {
+            acc.flush(cur, cur_start, i, ignore_case)
+            i++
+            continue
+        }
+        if is_quantified_optional(p, i + 1) {
+            acc.flush(cur, cur_start, i, ignore_case)
+            i++
+            continue
+        }
+        if cur.length == 0 : cur_start = i
+        cur.write_byte(b)
+        i++
+    }
+    acc.flush(cur, cur_start, p.bytes, ignore_case)
+    if acc.best.bytes >= 2 : return (acc.best, acc.best_start, acc.best_end)
+    if acc.best_single != 0 : return (acc.best_single.to_ascii_string(), acc.single_start, acc.single_end)
+    return ("", 0, 0)
+}
+
+fn is_quantified_optional(p: String, pos: uint) bool $inline {
+    if pos >= p.bytes : return false
+    let nxt = p.get(pos)
+    if nxt == '?' || nxt == '*' : return true
+    if nxt == '{' && pos + 1 < p.bytes && (p.get(pos + 1) == '0' || p.get(pos + 1) == ',') : return true
+    return false
+}
+
+class HintAcc {
+    + best: String ("")
+    + best_start: uint (0)
+    + best_end: uint (0)
+    + best_single: u8 (0)
+    + single_start: uint (0)
+    + single_end: uint (0)
+    + best_single_freq: uint (160) // only use 1-byte literal if rarer than common vowels/spaces
+
+    + fn flush(cur: ByteBuffer, start: uint, end: uint, ignore_case: bool) {
+        let len = cur.length
+        if len >= 2 {
+            if len > this.best.bytes {
+                this.best = cur.to_string()
+                this.best_start = start
+                this.best_end = end
+            }
+        } else if len == 1 {
+            let ch = cur.get(0)
+            let f = byte_freq(ch, ignore_case)
+            if f < this.best_single_freq {
+                this.best_single = ch
+                this.best_single_freq = f
+                this.single_start = start
+                this.single_end = end
+            }
+        }
+        cur.clear()
+    }
+}
+
+fn parse_brace_min_count(p: String, open: uint, close: uint) uint {
+    let v: uint = 0
+    let k = open + 1
+    while k < close {
+        let ch = p.get(k)
+        if ch == ',' : break
+        if ch < '0' || ch > '9' : return 0
+        v = v * 10 + (ch - '0').to(uint)
+        if v > 16 : v = 16
+        k++
+    }
+    return v
+}
+
+// Check if the atom immediately preceding `pos` in regex `p` is a required ASCII range `[lo-hi]` or `\d`
+fn extract_left_range_guard(p: String, pos: uint) (bool, u8, u8) {
+    let ok, lo, hi, _ = extract_left_range_guard_count(p, pos)
+    return (ok, lo, hi)
+}
+
+fn extract_left_range_guard_count(p: String, pos: uint) (bool, u8, u8, uint) {
+    if pos == 0 : return (false, 0, 0, 0)
+    let j = pos - 1
+    let min_cnt: uint = 1
+    let last = p.get(j)
+    if last == '?' || last == '*' : return (false, 0, 0, 0)
+    if last == '+' {
+        if j == 0 : return (false, 0, 0, 0)
+        j--
+    } else if last == '}' {
+        let open = j
+        while open > 0 && p.get(open) != '{' : open--
+        if p.get(open) != '{' || open == 0 || open + 1 >= j : return (false, 0, 0, 0)
+        let mc = parse_brace_min_count(p, open, j)
+        if mc == 0 : return (false, 0, 0, 0)
+        min_cnt = mc
+        j = open - 1
+    }
+    if j >= 1 && p.get(j) == 'd' && p.get(j - 1) == '\\' {
+        if j >= 2 && p.get(j - 2) == '\\' : return (false, 0, 0, 0)
+        return (true, '0', '9', min_cnt)
+    }
+    if j >= 4 && p.get(j) == ']' && p.get(j - 2) == '-' && p.get(j - 4) == '[' {
+        let lo = p.get(j - 3)
+        let hi = p.get(j - 1)
+        if lo != '^' && lo < hi && hi < 128 : return (true, lo, hi, min_cnt)
+    }
+    return (false, 0, 0, 0)
+}
+
+// Check if the atom immediately following `pos` in regex `p` is a required ASCII range `[lo-hi]` or `\d`
+fn extract_right_range_guard(p: String, pos: uint) (bool, u8, u8) {
+    let ok, lo, hi, _ = extract_right_range_guard_count(p, pos)
+    return (ok, lo, hi)
+}
+
+fn extract_right_range_guard_count(p: String, pos: uint) (bool, u8, u8, uint) {
+    if pos >= p.bytes : return (false, 0, 0, 0)
+    let qpos: uint = 0
+    let lo: u8 = 0
+    let hi: u8 = 0
+    if p.get(pos) == '\\' && pos + 1 < p.bytes && p.get(pos + 1) == 'd' {
+        lo = '0'; hi = '9'; qpos = pos + 2
+    } else if pos + 4 < p.bytes && p.get(pos) == '[' && p.get(pos + 2) == '-' && p.get(pos + 4) == ']' {
+        let c1 = p.get(pos + 1)
+        let c2 = p.get(pos + 3)
+        if c1 == '^' || c1 >= c2 || c2 >= 128 : return (false, 0, 0, 0)
+        lo = c1; hi = c2; qpos = pos + 5
+    } else {
+        return (false, 0, 0, 0)
+    }
+    if is_quantified_optional(p, qpos) : return (false, 0, 0, 0)
+    let min_cnt: uint = 1
+    if qpos < p.bytes && p.get(qpos) == '{' {
+        let cl = qpos + 1
+        while cl < p.bytes && p.get(cl) != '}' : cl++
+        if cl < p.bytes {
+            let mc = parse_brace_min_count(p, qpos, cl)
+            if mc == 0 : return (false, 0, 0, 0)
+            min_cnt = mc
+        }
+    }
+    return (true, lo, hi, min_cnt)
+}
+
+// Extract a required single ASCII range `[a-z]`/`[0-9]`/`\d` if the pattern has no literal hint
+fn extract_regex_range_hint(p: String, ignore_case: bool) (bool, u8, u8) {
+    if ignore_case : return (false, 0, 0)
+    // Only safe when pattern has no top-level alternation
+    let depth: int = 0
+    let in_cls = false
+    let i: uint = 0
+    while i < p.bytes {
+        let b = p.get(i)
+        if b == '\\' { i += 2; continue }
+        if in_cls { if b == ']' : in_cls = false; i++; continue }
+        if b == '[' { in_cls = true; i++; continue }
+        if b == '(' { depth++; i++; continue }
+        if b == ')' { depth--; i++; continue }
+        if b == '|' && depth == 0 : return (false, 0, 0)
+        i++
+    }
+    if depth != 0 || in_cls : return (false, 0, 0)
+
+    i = 0
+    while i < p.bytes {
+        let b = p.get(i)
+        if b == '\\' && i + 1 < p.bytes {
+            if p.get(i + 1) == 'd' && !is_quantified_optional(p, i + 2) {
+                return (true, '0', '9')
+            }
+            i += 2
+            continue
+        }
+        if b == '{' {
+            i++
+            while i < p.bytes && p.get(i) != '}' : i++
+            if i < p.bytes : i++
+            continue
+        }
+        if b == '(' {
+            let d: int = 1
+            let in_c = false
+            i++
+            while i < p.bytes && d > 0 {
+                let c = p.get(i)
+                if c == '\\' { i += 2; continue }
+                if in_c { if c == ']' : in_c = false; i++; continue }
+                if c == '[' { in_c = true; i++; continue }
+                if c == '(' : d++
+                else if c == ')' : d--
+                i++
+            }
+            continue
+        }
+        if b == '[' {
+            if i + 4 < p.bytes && p.get(i + 2) == '-' && p.get(i + 4) == ']' {
+                let lo = p.get(i + 1)
+                let hi = p.get(i + 3)
+                if lo != '^' && lo < hi && hi < 128 && !is_quantified_optional(p, i + 5) {
+                    return (true, lo, hi)
+                }
+            }
+            i++
+            while i < p.bytes && p.get(i) != ']' {
+                if p.get(i) == '\\' : i++
+                i++
+            }
+            if i < p.bytes : i++
+            continue
+        }
+        i++
+    }
+    return (false, 0, 0)
+}
+
+fn build_combined_regex(opts: CliOptions) String {
+    let buf = ByteBuffer.new(64)
+    if opts.line_regexp : buf.write_string("^(?:")
+    else if opts.word_regexp : buf.write_string("\\b(?:")
+
+    let i: uint = 0
+    while i < opts.patterns.length {
+        if i > 0 : buf.write_byte('|')
+        let p = opts.patterns[i]
+        if opts.patterns.length > 1 : buf.write_string("(?:")
+        if opts.fixed_strings {
+            buf.write_string(regex.escape(p))
+        } else {
+            buf.write_string(p)
+        }
+        if opts.patterns.length > 1 : buf.write_byte(')')
+        i++
+    }
+
+    if opts.line_regexp : buf.write_string(")$")
+    else if opts.word_regexp : buf.write_string(")\\b")
+    return buf.into_string()
+}
+
+// ============================================================================
+// Word boundary helper (ASCII word chars: [A-Za-z0-9_])
+// ============================================================================
+fn is_word_byte(b: u8) bool $inline {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn word_ok(data: ptr, line_start: uint, line_end: uint, mstart: uint, mend: uint) bool $inline {
+    if mstart > line_start && is_word_byte(@ptrv(data, u8, mstart - 1)) : return false
+    if mend < line_end && is_word_byte(@ptrv(data, u8, mend)) : return false
+    return true
+}
+
+// ============================================================================
+// Core match primitive: find next candidate hit in data[from..to]
+// Returns (match_start, match_end). If no match, match_start == to.
+// ============================================================================
+fn find_needle_in(nd: LiteralNeedle, ignore_case: bool, data: ptr, from: uint, to: uint) uint $inline {
+    if ignore_case {
+        return simd_find_literal_fold(data, from, to, nd.lo.data, nd.lo.bytes, nd.off1, nd.b1, nd.m1, nd.off2, nd.b2, nd.m2)
+    }
+    return simd_find_literal(data, from, to, nd.raw.data, nd.raw.bytes, nd.off1, nd.b1, nd.off2, nd.b2)
+}
+
+fn find_alt_in(eng: SearchEngine, data: ptr, from: uint, to: uint) (uint, uint) {
+    let alts = eng.alts
+    let min_len = eng.alt_min_len
+    if to < from || to - from < min_len : return (to, to)
+    let limit = to - min_len + 1
+    let ic = eng.ignore_case
+
+    // Fastest multi-literal path 1: common prefix (>= 2 bytes) via 256B/iter AVX-512!
+    let cpref = eng.alt_common_pref
+    if isset(cpref) {
+        let plen = cpref.raw.bytes
+        let pos = from
+        while pos < limit {
+            pos = find_needle_in(cpref, ic, data, pos, to)
+            if pos >= limit : return (to, to)
+            let k: uint = 0
+            while k < alts.length {
+                let nd = alts[k]
+                let nlen = nd.raw.bytes
+                if pos + nlen <= to {
+                    let rem = nlen - plen
+                    if rem == 0 {
+                        return (pos, pos + nlen)
+                    } else if ic {
+                        if ascii_fold_equals(data.@offset(pos + plen), nd.lo.data.@offset(plen), rem) : return (pos, pos + nlen)
+                    } else {
+                        if mem.equals_bytes(data.@offset(pos + plen), nd.raw.data.@offset(plen), rem) : return (pos, pos + nlen)
+                    }
+                }
+                k++
+            }
+            pos++
+        }
+        return (to, to)
+    }
+
+    // Fastest multi-literal path 2: common suffix (>= 2 bytes) via 256B/iter AVX-512!
+    let csuf = eng.alt_common_suf
+    if isset(csuf) {
+        let slen = csuf.raw.bytes
+        let spos = from + (min_len - slen)
+        while spos + slen <= to {
+            spos = find_needle_in(csuf, ic, data, spos, to)
+            if spos + slen > to : return (to, to)
+            let end_pos = spos + slen
+            let best_start = to
+            let best_end = to
+            let k: uint = 0
+            while k < alts.length {
+                let nd = alts[k]
+                let nlen = nd.raw.bytes
+                if end_pos >= nlen {
+                    let cand_start = end_pos - nlen
+                    if cand_start >= from && cand_start < best_start {
+                        let pre = nlen - slen
+                        let ok = false
+                        if pre == 0 {
+                            ok = true
+                        } else if ic {
+                            ok = ascii_fold_equals(data.@offset(cand_start), nd.lo.data, pre)
+                        } else {
+                            ok = mem.equals_bytes(data.@offset(cand_start), nd.raw.data, pre)
+                        }
+                        if ok {
+                            best_start = cand_start
+                            best_end = end_pos
+                        }
+                    }
+                }
+                k++
+            }
+            if best_start < to : return (best_start, best_end)
+            spos++
+        }
+        return (to, to)
+    }
+
+    let pos = from
+    let fcnt = eng.alt_first_count
+
+    while pos < limit {
+        // Fast SIMD jump: prefer 64-lane AVX-512BW Teddy3, then AVX2 Teddy3, then Teddy2!
+        #if ARCH == "x64"
+        if eng.alt_has_teddy3 && eng.has_avx512bw {
+            pos = simd_teddy3_avx512(
+                data, pos, limit, to, eng.alt_teddy_off,
+                @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr),
+                @ref(eng.teddy2_lo).@cast(ptr), @ref(eng.teddy2_hi).@cast(ptr),
+                @ref(eng.teddy3_lo).@cast(ptr), @ref(eng.teddy3_hi).@cast(ptr)
+            )
+        } else if eng.alt_has_teddy3 && eng.has_avx2 {
+            pos = simd_teddy3_avx2(
+                data, pos, limit, to, eng.alt_teddy_off,
+                @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr),
+                @ref(eng.teddy2_lo).@cast(ptr), @ref(eng.teddy2_hi).@cast(ptr),
+                @ref(eng.teddy3_lo).@cast(ptr), @ref(eng.teddy3_hi).@cast(ptr)
+            )
+        } else if eng.alt_has_teddy2 && eng.has_avx2 {
+            pos = simd_teddy2_avx2(
+                data, pos, limit, to,
+                @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr),
+                @ref(eng.teddy2_lo).@cast(ptr), @ref(eng.teddy2_hi).@cast(ptr)
+            )
+        } else if fcnt == 1 {
+            pos = simd_find_byte(data, pos, limit, eng.alt_first0)
+        } else if fcnt == 2 {
+            pos = simd_find_any2(data, pos, limit, eng.alt_first0, eng.alt_first1)
+        } else if fcnt == 3 {
+            pos = simd_find_any3(data, pos, limit, eng.alt_first0, eng.alt_first1, eng.alt_first2)
+        } else if eng.alt_has_teddy {
+            if eng.has_avx2 {
+                pos = simd_teddy1_avx2(data, pos, limit, @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr))
+            } else {
+                pos = simd_teddy1_scalar(data, pos, limit, @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr))
+            }
+        }
+        #else
+        if fcnt == 1 {
+            pos = simd_find_byte(data, pos, limit, eng.alt_first0)
+        } else if fcnt == 2 {
+            pos = simd_find_any2(data, pos, limit, eng.alt_first0, eng.alt_first1)
+        } else if fcnt == 3 {
+            pos = simd_find_any3(data, pos, limit, eng.alt_first0, eng.alt_first1, eng.alt_first2)
+        } else if eng.alt_has_teddy {
+            pos = simd_teddy1_scalar(data, pos, limit, @ref(eng.teddy_lo).@cast(ptr), @ref(eng.teddy_hi).@cast(ptr))
+        }
+        #end
+        if pos >= limit : return (to, to)
+
+        // Verify candidate against all needles
+        let k: uint = 0
+        while k < alts.length {
+            let nd = alts[k]
+            let nlen = nd.raw.bytes
+            if pos + nlen <= to {
+                if ic {
+                    if ascii_fold_equals(data.@offset(pos), nd.lo.data, nlen) : return (pos, pos + nlen)
+                } else {
+                    if mem.equals_bytes(data.@offset(pos), nd.raw.data, nlen) : return (pos, pos + nlen)
+                }
+            }
+            k++
+        }
+        pos++
+    }
+    return (to, to)
+}
+
+// Direct regex verify on [ls..le) when prefilter already matched on this line
+fn regex_match_line_direct(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool $inline {
+    let re = eng.ensure_regex()
+    if !isset(re) : return false
+    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(ls).@cast(*[u8]), length: le - ls }
+    return re.is_match(view)
+}
+// Check if a single line [ls..le) matches the engine (handles -w, -x, regex, etc.)
+// Does NOT apply -v (caller applies invert_match).
+fn line_has_match(eng: SearchEngine, data: ptr, ls: uint, le: uint) bool {
+    if eng.kind == EngineKind.literal {
+        let nd = eng.lit
+        if !isset(nd) : return true
+        let nlen = nd.raw.bytes
+        if eng.line_regexp {
+            if le - ls != nlen : return false
+            if eng.ignore_case : return ascii_fold_equals(data.@offset(ls), nd.lo.data, nlen)
+            return mem.equals_bytes(data.@offset(ls), nd.raw.data, nlen)
+        }
+        let pos = ls
+        while pos <= le {
+            let at = find_needle_in(nd, eng.ignore_case, data, pos, le)
+            if at >= le : return false
+            if !eng.word_regexp || word_ok(data, ls, le, at, at + nlen) : return true
+            pos = at + 1
+        }
+        return false
+    }
+
+    if eng.kind == EngineKind.literal_alt {
+        if eng.line_regexp {
+            let line_len = le - ls
+            each eng.alts as nd {
+                if nd.raw.bytes == line_len {
+                    if eng.ignore_case {
+                        if ascii_fold_equals(data.@offset(ls), nd.lo.data, line_len) : return true
+                    } else {
+                        if mem.equals_bytes(data.@offset(ls), nd.raw.data, line_len) : return true
+                    }
+                }
+            }
+            return false
+        }
+        let pos = ls
+        while pos < le {
+            let ms, me = find_alt_in(eng, data, pos, le)
+            if ms >= le : return false
+            if !eng.word_regexp || word_ok(data, ls, le, ms, me) : return true
+            pos = ms + 1
+        }
+        return false
+    }
+
+    // Regex path (zero-copy via local &[u8]!)
+    let re = eng.ensure_regex()
+    if !isset(re) : return false
+    let pref = eng.regex_prefilter
+    if isset(pref) {
+        if find_needle_in(pref, eng.ignore_case, data, ls, le) >= le : return false
+    }
+    let view: local &[u8] = [u8]{ owner: null, data: data.@offset(ls).@cast(*[u8]), length: le - ls }
+    return re.is_match(view)
+}
+
+// ============================================================================
+// Ultra-fast buffer match/count routines (zero allocations, zero line-start
+// backtracking for -c, -l, -q!)
+// ============================================================================
+
+fn find_prefilter_candidate(eng: SearchEngine, pref: LiteralNeedle, data: ptr, pos: uint, len: uint) uint $inline {
+    let cur = pos
+    let has_prev = eng.regex_prev_guard
+    let has_next = eng.regex_next_guard
+    if !has_prev && !has_next {
+        return find_needle_in(pref, eng.ignore_case, data, cur, len)
+    }
+    let plen = pref.raw.bytes
+    let plo = eng.regex_prev_lo
+    let phi = eng.regex_prev_hi
+    let pcnt = eng.regex_prev_count
+    let nlo = eng.regex_next_lo
+    let nhi = eng.regex_next_hi
+    let ncnt = eng.regex_next_count
+    if plen == 1 && !eng.ignore_case {
+        while cur < len {
+            let hit = simd_find_byte_guarded(data, cur, len, pref.b1, has_prev, plo, phi, has_next, nlo, nhi)
+            if hit >= len : return len
+            let ok = true
+            if has_prev && pcnt > 1 {
+                if hit < pcnt {
+                    ok = false
+                } else {
+                    let k: uint = 2
+                    while k <= pcnt {
+                        let b = @ptrv(data, u8, hit - k)
+                        if b < plo || b > phi { ok = false; break }
+                        k++
+                    }
+                }
+            }
+            if ok && has_next && ncnt > 1 {
+                if hit + ncnt >= len {
+                    ok = false
+                } else {
+                    let k: uint = 2
+                    while k <= ncnt {
+                        let b = @ptrv(data, u8, hit + k)
+                        if b < nlo || b > nhi { ok = false; break }
+                        k++
+                    }
+                }
+            }
+            if ok : return hit
+            cur = hit + 1
+        }
+        return len
+    }
+    while cur < len {
+        let hit = find_needle_in(pref, eng.ignore_case, data, cur, len)
+        if hit >= len : return len
+        let ok = true
+        if has_prev {
+            if hit < pcnt {
+                ok = false
+            } else {
+                let k: uint = 1
+                while k <= pcnt {
+                    let b = @ptrv(data, u8, hit - k)
+                    if b < plo || b > phi { ok = false; break }
+                    k++
+                }
+            }
+        }
+        if ok && has_next {
+            if hit + plen + ncnt > len {
+                ok = false
+            } else {
+                let k: uint = 0
+                while k < ncnt {
+                    let b = @ptrv(data, u8, hit + plen + k)
+                    if b < nlo || b > nhi { ok = false; break }
+                    k++
+                }
+            }
+        }
+        if ok : return hit
+        cur = hit + 1
+    }
+    return len
+}
+
+// Parallel-friendly single-pass line collector for `-n` on huge files:
+// Scans a line-aligned chunk `data[0..len)` in L2 cache, records ONLY matching lines
+// (exact `[base_off + ls .. base_off + line_end_incl)` + relative line number) so the
+// main thread emits only the matching lines instead of re-scanning the entire huge file!
++ fn collect_matching_lines_in_chunk(
+    eng: SearchEngine,
+    data: ptr,
+    len: uint,
+    base_off: uint,
+    start_line: uint,
+    need_total_nl: bool,
+    out_chunks: Array[MatchChunk]
+) (bool, uint) {
+    if len == 0 : return (false, start_line)
+
+    let matched = false
+    let local_line = start_line
+    let nl_scanned: uint = 0
+
+    if !eng.invert_match && !eng.word_regexp && !eng.line_regexp {
+        if eng.kind == EngineKind.literal {
+            let nd = eng.lit
+            if isset(nd) {
+                let nlen = nd.raw.bytes
+                let pos: uint = 0
+                while pos < len {
+                    let hit = find_needle_in(nd, eng.ignore_case, data, pos, len)
+                    if hit >= len : break
+                    let ls = line_start_of(data, nl_scanned, hit)
+                    let nl = simd_find_byte(data, hit + nlen, len, '\n')
+                    let next_pos = nl < len ? nl + 1 : len
+                    local_line += simd_count_byte(data, nl_scanned, ls, '\n')
+                    out_chunks.append(MatchChunk { start: base_off + ls, end: base_off + next_pos, rel_line: local_line })
+                    matched = true
+                    if nl < len : local_line++
+                    nl_scanned = next_pos
+                    pos = next_pos
+                }
+                if need_total_nl && nl_scanned < len {
+                    local_line += simd_count_byte(data, nl_scanned, len, '\n')
+                }
+                return (matched, local_line)
+            }
+        } else if eng.kind == EngineKind.literal_alt {
+            let pos: uint = 0
+            while pos < len {
+                let ms, me = find_alt_in(eng, data, pos, len)
+                if ms >= len : break
+                let ls = line_start_of(data, nl_scanned, ms)
+                let nl = simd_find_byte(data, me, len, '\n')
+                let next_pos = nl < len ? nl + 1 : len
+                local_line += simd_count_byte(data, nl_scanned, ls, '\n')
+                out_chunks.append(MatchChunk { start: base_off + ls, end: base_off + next_pos, rel_line: local_line })
+                matched = true
+                if nl < len : local_line++
+                nl_scanned = next_pos
+                pos = next_pos
+            }
+            if need_total_nl && nl_scanned < len {
+                local_line += simd_count_byte(data, nl_scanned, len, '\n')
+            }
+            return (matched, local_line)
+        } else {
+            let pref = eng.regex_prefilter
+            if isset(pref) {
+                let pos: uint = 0
+                while pos < len {
+                    let hit = find_prefilter_candidate(eng, pref, data, pos, len)
+                    if hit >= len : break
+                    let ls = line_start_of(data, nl_scanned, hit)
+                    let nl = simd_find_byte(data, hit, len, '\n')
+                    let next_pos = nl < len ? nl + 1 : len
+                    let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                    if regex_match_line_direct(eng, data, ls, le) {
+                        local_line += simd_count_byte(data, nl_scanned, ls, '\n')
+                        out_chunks.append(MatchChunk { start: base_off + ls, end: base_off + next_pos, rel_line: local_line })
+                        matched = true
+                        if nl < len : local_line++
+                        nl_scanned = next_pos
+                    }
+                    pos = next_pos
+                }
+                if need_total_nl && nl_scanned < len {
+                    local_line += simd_count_byte(data, nl_scanned, len, '\n')
+                }
+                return (matched, local_line)
+            }
+            if eng.regex_range_active {
+                let pos: uint = 0
+                while pos < len {
+                    let hit = simd_find_range(data, pos, len, eng.regex_range_lo, eng.regex_range_hi)
+                    if hit >= len : break
+                    let ls = line_start_of(data, nl_scanned, hit)
+                    let nl = simd_find_byte(data, hit, len, '\n')
+                    let next_pos = nl < len ? nl + 1 : len
+                    let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                    if regex_match_line_direct(eng, data, ls, le) {
+                        local_line += simd_count_byte(data, nl_scanned, ls, '\n')
+                        out_chunks.append(MatchChunk { start: base_off + ls, end: base_off + next_pos, rel_line: local_line })
+                        matched = true
+                        if nl < len : local_line++
+                        nl_scanned = next_pos
+                    }
+                    pos = next_pos
+                }
+                if need_total_nl && nl_scanned < len {
+                    local_line += simd_count_byte(data, nl_scanned, len, '\n')
+                }
+                return (matched, local_line)
+            }
+        }
+    }
+
+    // Fallback for -v / -w / -x / unprefiltered regex: record whole chunk if it matches
+    if buffer_has_any_match(eng, data, len) {
+        out_chunks.append(MatchChunk { start: base_off, end: base_off + len, rel_line: local_line })
+        matched = true
+    }
+    if need_total_nl {
+        local_line += simd_count_byte(data, 0, len, '\n')
+    }
+    return (matched, local_line)
+}
+
+// Fast negative filter for small whole-file buffers: returns true ONLY when the
+// buffer is guaranteed to have zero matches (so the caller can skip path joining,
+// NUL checking, JSON timing, and output framing on 99%+ of files!).
++ fn fast_definitely_no_match(eng: SearchEngine, data: ptr, len: uint) bool $inline {
+    if eng.invert_match : return false
+    if eng.kind == EngineKind.literal {
+        let nd = eng.lit
+        if !isset(nd) : return false
+        return find_needle_in(nd, eng.ignore_case, data, 0, len) >= len
+    }
+    if eng.kind == EngineKind.literal_alt {
+        let ms, _ = find_alt_in(eng, data, 0, len)
+        return ms >= len
+    }
+    let pref = eng.regex_prefilter
+    if isset(pref) {
+        return find_prefilter_candidate(eng, pref, data, 0, len) >= len
+    }
+    if eng.regex_range_active {
+        return simd_find_range(data, 0, len, eng.regex_range_lo, eng.regex_range_hi) >= len
+    }
+    return false
+}
+
+// Returns whether buffer has at least 1 matching line (for -l, -q, --files-without-match)
++ fn buffer_has_any_match(eng: SearchEngine, data: ptr, len: uint) bool {
+    if len == 0 : return false
+
+    // Ultra-fast literal without -v/-w/-x: a single SIMD scan over the whole buffer!
+    if !eng.invert_match && !eng.word_regexp && !eng.line_regexp {
+        if eng.kind == EngineKind.literal {
+            let nd = eng.lit
+            if !isset(nd) : return true
+            return find_needle_in(nd, eng.ignore_case, data, 0, len) < len
+        }
+        if eng.kind == EngineKind.literal_alt {
+            let ms, _ = find_alt_in(eng, data, 0, len)
+            return ms < len
+        }
+        // Regex with literal prefilter: jump straight to candidate lines!
+        let pref = eng.regex_prefilter
+        if isset(pref) {
+            let pos: uint = 0
+            while pos < len {
+                let hit = find_prefilter_candidate(eng, pref, data, pos, len)
+                if hit >= len : return false
+                let ls = line_start_of(data, 0, hit)
+                let le = simd_find_byte(data, hit, len, '\n')
+                let le_no_cr = (eng.crlf && le > ls && @ptrv(data, u8, le - 1) == '\r') ? le - 1 : le
+                if regex_match_line_direct(eng, data, ls, le_no_cr) : return true
+                pos = le < len ? le + 1 : len
+            }
+            return false
+        }
+        // Regex with ASCII byte-range prefilter: jump straight to candidate lines!
+        if eng.regex_range_active {
+            let pos: uint = 0
+            while pos < len {
+                let hit = simd_find_range(data, pos, len, eng.regex_range_lo, eng.regex_range_hi)
+                if hit >= len : return false
+                let ls = line_start_of(data, 0, hit)
+                let le = simd_find_byte(data, hit, len, '\n')
+                let le_no_cr = (eng.crlf && le > ls && @ptrv(data, u8, le - 1) == '\r') ? le - 1 : le
+                if regex_match_line_direct(eng, data, ls, le_no_cr) : return true
+                pos = le < len ? le + 1 : len
+            }
+            return false
+        }
+    }
+
+    // Whole-buffer literal scan with -w or -x (still skips non-matching regions via SIMD!)
+    if !eng.invert_match && eng.kind == EngineKind.literal {
+        let nd = eng.lit
+        if isset(nd) {
+            let nlen = nd.raw.bytes
+            let pos: uint = 0
+            while pos < len {
+                let hit = find_needle_in(nd, eng.ignore_case, data, pos, len)
+                if hit >= len : return false
+                let ls = line_start_of(data, 0, hit)
+                let le = simd_find_byte(data, hit + nlen, len, '\n')
+                let le_no_cr = (eng.crlf && le > ls && @ptrv(data, u8, le - 1) == '\r') ? le - 1 : le
+                if eng.line_regexp {
+                    if hit == ls && hit + nlen == le_no_cr : return true
+                } else if word_ok(data, ls, le_no_cr, hit, hit + nlen) {
+                    return true
+                }
+                pos = hit + 1
+            }
+            return false
+        }
+    }
+
+    // General line-by-line scan (needed for -v or regex without prefilter)
+    let pos: uint = 0
+    while pos < len {
+        let nl = simd_find_byte(data, pos, len, '\n')
+        let le = (eng.crlf && nl > pos && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        let matched = line_has_match(eng, data, pos, le)
+        if eng.invert_match : matched = !matched
+        if matched : return true
+        pos = nl < len ? nl + 1 : len
+    }
+    return false
+}
+
+// Fast line/match counter for -c and --count-matches (respects max_count if > 0)
++ fn buffer_count_matches(eng: SearchEngine, data: ptr, len: uint, count_individual: bool, max_count: uint) uint {
+    if len == 0 : return 0
+
+    // Fastest case: 1-byte case-sensitive literal with -c (carry-propagating SIMD bitmask!)
+    if !count_individual && !eng.invert_match && !eng.word_regexp && !eng.line_regexp && max_count == 0 && eng.kind == EngineKind.literal && !eng.ignore_case {
+        let nd = eng.lit
+        if isset(nd) && nd.raw.bytes == 1 {
+            return simd_count_lines_byte(data, len, nd.b1)
+        }
+    }
+
+    // Fast literal / multi-literal / prefiltered-regex jump loop (no line_start scan needed for -c!)
+    if !count_individual && !eng.invert_match && !eng.word_regexp && !eng.line_regexp {
+        if eng.kind == EngineKind.literal {
+            let nd = eng.lit
+            if !isset(nd) : return count_total_lines(data, len)
+            let count: uint = 0
+            let pos: uint = 0
+            while pos < len {
+                let hit = find_needle_in(nd, eng.ignore_case, data, pos, len)
+                if hit >= len : break
+                count++
+                if max_count > 0 && count >= max_count : return count
+                let nl = simd_find_byte(data, hit + nd.raw.bytes, len, '\n')
+                pos = nl < len ? nl + 1 : len
+            }
+            return count
+        }
+        if eng.kind == EngineKind.literal_alt {
+            let count: uint = 0
+            let pos: uint = 0
+            while pos < len {
+                let ms, me = find_alt_in(eng, data, pos, len)
+                if ms >= len : break
+                count++
+                if max_count > 0 && count >= max_count : return count
+                let nl = simd_find_byte(data, me, len, '\n')
+                pos = nl < len ? nl + 1 : len
+            }
+            return count
+        }
+        let pref = eng.regex_prefilter
+        if isset(pref) {
+            let count: uint = 0
+            let pos: uint = 0
+            while pos < len {
+                let hit = find_prefilter_candidate(eng, pref, data, pos, len)
+                if hit >= len : break
+                let ls = line_start_of(data, 0, hit)
+                let nl = simd_find_byte(data, hit, len, '\n')
+                let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                if regex_match_line_direct(eng, data, ls, le) {
+                    count++
+                    if max_count > 0 && count >= max_count : return count
+                }
+                pos = nl < len ? nl + 1 : len
+            }
+            return count
+        }
+        if eng.regex_range_active {
+            let count: uint = 0
+            let pos: uint = 0
+            while pos < len {
+                let hit = simd_find_range(data, pos, len, eng.regex_range_lo, eng.regex_range_hi)
+                if hit >= len : break
+                let ls = line_start_of(data, 0, hit)
+                let nl = simd_find_byte(data, hit, len, '\n')
+                let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                if regex_match_line_direct(eng, data, ls, le) {
+                    count++
+                    if max_count > 0 && count >= max_count : return count
+                }
+                pos = nl < len ? nl + 1 : len
+            }
+            return count
+        }
+    }
+
+    // Fast literal with -w or -x (still jumps via SIMD!)
+    if !count_individual && !eng.invert_match && eng.kind == EngineKind.literal {
+        let nd = eng.lit
+        if isset(nd) {
+            let nlen = nd.raw.bytes
+            let count: uint = 0
+            let pos: uint = 0
+            while pos < len {
+                let hit = find_needle_in(nd, eng.ignore_case, data, pos, len)
+                if hit >= len : break
+                let ls = line_start_of(data, 0, hit)
+                let nl = simd_find_byte(data, hit + nlen, len, '\n')
+                let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+                let ok = eng.line_regexp ? (hit == ls && hit + nlen == le) : word_ok(data, ls, le, hit, hit + nlen)
+                if ok {
+                    count++
+                    if max_count > 0 && count >= max_count : return count
+                    pos = nl < len ? nl + 1 : len
+                } else {
+                    pos = hit + 1
+                }
+            }
+            return count
+        }
+    }
+
+    // General line-by-line counter
+    let count: uint = 0
+    let pos: uint = 0
+    while pos < len {
+        let nl = simd_find_byte(data, pos, len, '\n')
+        let le = (eng.crlf && nl > pos && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        if count_individual && !eng.invert_match {
+            let line_hits = count_line_submatches(eng, data, pos, le)
+            if line_hits > 0 {
+                count += line_hits
+                if max_count > 0 && count >= max_count : return count
+            }
+        } else {
+            let matched = line_has_match(eng, data, pos, le)
+            if eng.invert_match : matched = !matched
+            if matched {
+                count++
+                if max_count > 0 && count >= max_count : return count
+            }
+        }
+        pos = nl < len ? nl + 1 : len
+    }
+    return count
+}
+
+fn count_total_lines(data: ptr, len: uint) uint {
+    if len == 0 : return 0
+    let nls = simd_count_byte(data, 0, len, '\n')
+    if @ptrv(data, u8, len - 1) != '\n' : nls++
+    return nls
+}
+
+fn count_line_submatches(eng: SearchEngine, data: ptr, ls: uint, le: uint) uint {
+    if eng.kind == EngineKind.literal {
+        let nd = eng.lit
+        if !isset(nd) : return 1
+        let nlen = nd.raw.bytes
+        if nlen == 0 : return 1
+        let c: uint = 0
+        let pos = ls
+        while pos + nlen <= le {
+            let at = find_needle_in(nd, eng.ignore_case, data, pos, le)
+            if at >= le : break
+            if (!eng.line_regexp || (at == ls && at + nlen == le)) && (!eng.word_regexp || word_ok(data, ls, le, at, at + nlen)) {
+                c++
+                pos = at + nlen
+            } else {
+                pos = at + 1
+            }
+        }
+        return c
+    }
+    if eng.kind == EngineKind.literal_alt {
+        let c: uint = 0
+        let pos = ls
+        while pos < le {
+            let ms, me = find_alt_in(eng, data, pos, le)
+            if ms >= le : break
+            if (!eng.line_regexp || (ms == ls && me == le)) && (!eng.word_regexp || word_ok(data, ls, le, ms, me)) {
+                c++
+                pos = me > ms ? me : ms + 1
+            } else {
+                pos = ms + 1
+            }
+        }
+        return c
+    }
+    let re = eng.ensure_regex()
+    if !isset(re) : return 0
+    let line_str = String.copy_from_ptr(data.@offset(ls), le - ls)
+    let matches = re.find_all(line_str)
+    return matches.length
+}
+
+fn line_start_of(data: ptr, floor: uint, at: uint) uint $inline {
+    if at <= floor : return floor
+    let prev_nl = simd_rfind_byte(data, floor, at, '\n')
+    if prev_nl < at : return prev_nl + 1
+    return floor
+}
+
+// ============================================================================
+// Direct streaming match emitter into a worker's ByteBuffer
+//
+// `base_line` is the 1-based line number of `data[0]` (1 for whole-file buffers,
+// or running line count for chunked/parallel-pread slices).
+// `base_offset` is the 0-based file byte offset of `data[0]`.
+// Returns (matched_lines_in_slice, total_submatches_in_slice, started_file_now).
+// ============================================================================
++ fn search_slice_emit(
+    eng: SearchEngine,
+    opts: CliOptions,
+    path_ptr: ptr,
+    path_len: uint,
+    data: ptr,
+    len: uint,
+    base_line: uint,
+    base_offset: uint,
+    already_started: bool,
+    prior_matches: uint,
+    out: ByteBuffer
+) (uint, uint, bool) {
+    if len == 0 : return (0, 0, already_started)
+
+    let has_context = opts.before_context > 0 || opts.after_context > 0
+    let max_count = opts.max_count
+    let remaining = max_count > 0 ? (max_count > prior_matches ? max_count - prior_matches : 0) : 0
+    if max_count > 0 && remaining == 0 : return (0, 0, already_started)
+
+    // FAST PATH: no context lines, no -v, jump directly between SIMD hits!
+    if !has_context && !eng.invert_match && (eng.kind == EngineKind.literal || eng.kind == EngineKind.literal_alt || isset(eng.regex_prefilter) || eng.regex_range_active) {
+        return emit_fast_jump(eng, opts, path_ptr, path_len, data, len, base_line, base_offset, already_started, remaining, out)
+    }
+
+    // GENERAL LINE-BY-LINE PATH (handles -v, -A/-B/-C context, unprefiltered regex)
+    return emit_line_by_line(eng, opts, path_ptr, path_len, data, len, base_line, base_offset, already_started, remaining, out)
+}
+
+fn emit_fast_jump(
+    eng: SearchEngine,
+    opts: CliOptions,
+    path_ptr: ptr,
+    path_len: uint,
+    data: ptr,
+    len: uint,
+    base_line: uint,
+    base_offset: uint,
+    started: bool,
+    remaining: uint,
+    out: ByteBuffer
+) (uint, uint, bool) {
+    let need_line_num = opts.show_line_number
+    let cur_line = base_line
+    let counted_up_to: uint = 0
+    let matched_lines: uint = 0
+    let total_subs: uint = 0
+    let pos: uint = 0
+
+    let nd_lit = eng.lit
+    let nd_pref = eng.regex_prefilter
+
+    while pos < len {
+        let hit: uint = len
+        let hit_end: uint = len
+
+        if eng.kind == EngineKind.literal {
+            if !isset(nd_lit) : break
+            hit = find_needle_in(nd_lit, eng.ignore_case, data, pos, len)
+            hit_end = hit + nd_lit.raw.bytes
+        } else if eng.kind == EngineKind.literal_alt {
+            let ah, ahe = find_alt_in(eng, data, pos, len)
+            hit = ah
+            hit_end = ahe
+        } else if isset(nd_pref) {
+            hit = find_prefilter_candidate(eng, nd_pref, data, pos, len)
+            hit_end = hit + nd_pref.raw.bytes
+        } else {
+            hit = simd_find_range(data, pos, len, eng.regex_range_lo, eng.regex_range_hi)
+            hit_end = hit + 1
+        }
+
+        if hit >= len : break
+
+        let ls = line_start_of(data, counted_up_to, hit)
+        let nl = simd_find_byte(data, hit_end <= len ? hit_end : len, len, '\n')
+        let le = (eng.crlf && nl > ls && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        let next_line_pos = nl < len ? nl + 1 : len
+
+        // Verify match for -w / -x / regex
+        let ok = true
+        if eng.kind == EngineKind.literal {
+            if eng.line_regexp {
+                ok = (hit == ls && hit_end == le)
+            } else if eng.word_regexp {
+                ok = word_ok(data, ls, le, hit, hit_end)
+                if !ok {
+                    pos = hit + 1
+                    continue
+                }
+            }
+        } else if eng.kind == EngineKind.literal_alt {
+            if eng.line_regexp {
+                ok = (hit == ls && hit_end == le)
+                if !ok {
+                    pos = next_line_pos
+                    continue
+                }
+            } else if eng.word_regexp {
+                ok = word_ok(data, ls, le, hit, hit_end)
+                if !ok {
+                    pos = hit + 1
+                    continue
+                }
+            }
+        } else {
+            ok = regex_match_line_direct(eng, data, ls, le)
+        }
+
+        if !ok {
+            pos = next_line_pos
+            continue
+        }
+
+        // Advance lazy SIMD newline count only up to `ls`!
+        if need_line_num {
+            cur_line += simd_count_byte(data, counted_up_to, ls, '\n')
+            counted_up_to = ls
+        }
+
+        if !started {
+            if opts.json_mode {
+                json_emit_begin(out, path_ptr, path_len)
+                started = true
+            } else if opts.show_heading && opts.show_filename {
+                write_heading(out, path_ptr, path_len, opts)
+                started = true
+            }
+        }
+
+        let nsubs = emit_matched_line(eng, opts, path_ptr, path_len, data, ls, le, next_line_pos, cur_line, base_offset + ls, hit, hit_end, out)
+
+        matched_lines++
+        total_subs += nsubs
+        if remaining > 0 && matched_lines >= remaining : break
+
+        if need_line_num {
+            if nl < len : cur_line++
+            counted_up_to = next_line_pos
+        }
+        pos = next_line_pos
+    }
+
+    return (matched_lines, total_subs, started)
+}
+
+fn emit_line_by_line(
+    eng: SearchEngine,
+    opts: CliOptions,
+    path_ptr: ptr,
+    path_len: uint,
+    data: ptr,
+    len: uint,
+    base_line: uint,
+    base_offset: uint,
+    started: bool,
+    remaining: uint,
+    out: ByteBuffer
+) (uint, uint, bool) {
+    let before = opts.before_context
+    let after = opts.after_context
+    let has_context = before > 0 || after > 0
+
+    // Ring buffer of recent non-matching lines for -B context
+    let ring_ls = Array[uint]{}
+    let ring_le = Array[uint]{}
+    let ring_fe = Array[uint]{}
+    let ring_ln = Array[uint]{}
+    let after_rem: uint = 0
+    let last_printed_line: uint = 0
+    let any_printed = false
+
+    let cur_line = base_line
+    let matched_lines: uint = 0
+    let total_subs: uint = 0
+    let pos: uint = 0
+
+    while pos < len {
+        let nl = simd_find_byte(data, pos, len, '\n')
+        let le = (eng.crlf && nl > pos && @ptrv(data, u8, nl - 1) == '\r') ? nl - 1 : nl
+        let next_pos = nl < len ? nl + 1 : len
+
+        let matched = line_has_match(eng, data, pos, le)
+        if eng.invert_match : matched = !matched
+
+        if matched {
+            if !started {
+                if opts.json_mode {
+                    json_emit_begin(out, path_ptr, path_len)
+                    started = true
+                } else if opts.show_heading && opts.show_filename {
+                    write_heading(out, path_ptr, path_len, opts)
+                    started = true
+                }
+            }
+
+            // Flush -B context lines
+            if before > 0 && ring_ls.length > 0 {
+                let first_ctx_ln = ring_ln[0]
+                if !opts.json_mode && has_context && any_printed && !opts.no_context_sep && first_ctx_ln > last_printed_line + 1 {
+                    out.write_string(opts.context_sep)
+                    out.write_byte('\n')
+                }
+                let k: uint = 0
+                while k < ring_ls.length {
+                    let rls = ring_ls[k]
+                    let rle = ring_le[k]
+                    let rfe = ring_fe[k]
+                    let rln = ring_ln[k]
+                    emit_context_line(opts, path_ptr, path_len, data, rls, rle, rfe, rln, base_offset + rls, out)
+                    last_printed_line = rln
+                    any_printed = true
+                    k++
+                }
+                ring_ls.clear()
+                ring_le.clear()
+                ring_fe.clear()
+                ring_ln.clear()
+            } else if !opts.json_mode && has_context && any_printed && !opts.no_context_sep && cur_line > last_printed_line + 1 {
+                out.write_string(opts.context_sep)
+                out.write_byte('\n')
+            }
+
+            let nsubs = emit_matched_line(eng, opts, path_ptr, path_len, data, pos, le, next_pos, cur_line, base_offset + pos, le, le, out)
+            last_printed_line = cur_line
+            any_printed = true
+            after_rem = after
+
+            matched_lines++
+            total_subs += nsubs
+            if remaining > 0 && matched_lines >= remaining : break
+        } else if after_rem > 0 {
+            emit_context_line(opts, path_ptr, path_len, data, pos, le, next_pos, cur_line, base_offset + pos, out)
+            last_printed_line = cur_line
+            any_printed = true
+            after_rem--
+        } else if before > 0 {
+            if ring_ls.length >= before {
+                ring_ls.remove(0)
+                ring_le.remove(0)
+                ring_fe.remove(0)
+                ring_ln.remove(0)
+            }
+            ring_ls.append(pos)
+            ring_le.append(le)
+            ring_fe.append(next_pos)
+            ring_ln.append(cur_line)
+        }
+
+        cur_line++
+        pos = next_pos
+    }
+
+    return (matched_lines, total_subs, started)
+}
+
+fn write_heading(out: ByteBuffer, path_ptr: ptr, path_len: uint, opts: CliOptions) $inline {
+    if opts.use_color : out.write_string(ANSI_PATH)
+    write_raw_bytes(out, path_ptr, path_len)
+    if opts.use_color : out.write_string(ANSI_RESET)
+    out.write_byte(opts.null_sep ? 0 : '\n')
+}
+
+fn write_raw_bytes(out: ByteBuffer, p: ptr, len: uint) $inline {
+    if len == 0 : return
+    let view: local &[u8] = [u8]{ owner: null, data: p.@cast(*[u8]), length: len }
+    out.write(view)
+}
+
+fn write_line_prefix(out: ByteBuffer, opts: CliOptions, path_ptr: ptr, path_len: uint, line_num: uint, col: uint, byte_off: uint, sep: u8) $inline {
+    if opts.show_filename && !opts.show_heading {
+        if opts.use_color : out.write_string(ANSI_PATH)
+        write_raw_bytes(out, path_ptr, path_len)
+        if opts.use_color : out.write_string(ANSI_RESET)
+        out.write_byte(opts.null_sep ? 0 : sep)
+    }
+    if opts.show_line_number {
+        if opts.use_color : out.write_string(ANSI_LINE)
+        out.write_uint_ascii(line_num)
+        if opts.use_color : out.write_string(ANSI_RESET)
+        out.write_byte(sep)
+    }
+    if opts.column && col > 0 {
+        out.write_uint_ascii(col)
+        out.write_byte(sep)
+    }
+    if opts.byte_offset {
+        out.write_uint_ascii(byte_off)
+        out.write_byte(sep)
+    }
+}
+
+fn emit_context_line(opts: CliOptions, path_ptr: ptr, path_len: uint, data: ptr, ls: uint, le: uint, full_end: uint, line_num: uint, byte_off: uint, out: ByteBuffer) {
+    if opts.json_mode {
+        json_emit_context(out, opts, path_ptr, path_len, data.@offset(ls), full_end - ls, line_num, byte_off)
+        return
+    }
+    write_line_prefix(out, opts, path_ptr, path_len, line_num, 0, byte_off, '-')
+    write_raw_bytes(out, data.@offset(ls), le - ls)
+    out.write_byte('\n')
+}
+
+// Expand literal replacement (`$$` -> `$`, `$0`/`${0}` -> matched text)
+fn expand_literal_replace(template: String, matched_ptr: ptr, matched_len: uint) String {
+    let has_dollar = isset(template.index_of_byte('$') ! null)
+    if !has_dollar : return template
+    let buf = ByteBuffer.new(template.bytes + 16)
+    let i: uint = 0
+    let n = template.bytes
+    while i < n {
+        let b = template.get(i)
+        if b == '$' && i + 1 < n {
+            let nxt = template.get(i + 1)
+            if nxt == '$' {
+                buf.write_byte('$')
+                i += 2
+                continue
+            }
+            if nxt == '0' {
+                write_raw_bytes(buf, matched_ptr, matched_len)
+                i += 2
+                continue
+            }
+            if nxt == '{' {
+                let close = template.index_of_byte('}', i + 2) ! n
+                if close < n {
+                    let name = template.range(i + 2, close - i - 2)
+                    if name == "0" : write_raw_bytes(buf, matched_ptr, matched_len)
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        buf.write_byte(b)
+        i++
+    }
+    return buf.into_string()
+}
+
+// Emit one matching line (handling plain fast path, color, -o, --vimgrep, --column, -r, --json)
+// Returns number of submatches on this line (at least 1 for inverted matches).
+fn emit_matched_line(
+    eng: SearchEngine,
+    opts: CliOptions,
+    path_ptr: ptr,
+    path_len: uint,
+    data: ptr,
+    ls: uint,
+    le: uint,
+    full_end: uint,
+    line_num: uint,
+    byte_off: uint,
+    hint_ms: uint,
+    hint_me: uint,
+    out: ByteBuffer
+) uint {
+    let need_spans = !eng.invert_match && (opts.json_mode || opts.has_replace || opts.use_color || opts.only_matching || opts.vimgrep || opts.column)
+
+    // Fastest plain line emit: zero submatch loop, direct raw memcpy into out buffer!
+    if !need_spans {
+        if opts.json_mode {
+            // Inverted match in --json mode has empty submatches
+            let empty_s = Array[uint]{}
+            let empty_e = Array[uint]{}
+            let empty_r = Array[String]{}
+            json_emit_match(out, opts, path_ptr, path_len, data, ls, full_end, line_num, byte_off, empty_s, empty_e, empty_r)
+            return 0
+        }
+        write_line_prefix(out, opts, path_ptr, path_len, line_num, 0, byte_off, ':')
+        write_raw_bytes(out, data.@offset(ls), le - ls)
+        out.write_byte('\n')
+        return 1
+    }
+
+    // Collect match spans (and expanded replacements if -r is active) on this line
+    let starts = Array[uint]{}
+    let ends = Array[uint]{}
+    let repls = Array[String]{}
+    collect_line_spans(eng, opts, data, ls, le, hint_ms, hint_me, starts, ends, repls)
+
+    if opts.json_mode {
+        json_emit_match(out, opts, path_ptr, path_len, data, ls, full_end, line_num, byte_off, starts, ends, repls)
+        return starts.length
+    }
+
+    if opts.only_matching {
+        let k: uint = 0
+        while k < starts.length {
+            let ms = starts[k]
+            let me = ends[k]
+            let col = ms - ls + 1
+            write_line_prefix(out, opts, path_ptr, path_len, line_num, col, byte_off + (ms - ls), ':')
+            if opts.use_color : out.write_string(ANSI_MATCH)
+            if opts.has_replace && k < repls.length {
+                out.write_string(repls[k])
+            } else {
+                write_raw_bytes(out, data.@offset(ms), me - ms)
+            }
+            if opts.use_color : out.write_string(ANSI_RESET)
+            out.write_byte('\n')
+            k++
+        }
+        return starts.length
+    }
+
+    if opts.vimgrep {
+        if opts.has_replace {
+            let rbuf = ByteBuffer.new((le - ls) + 64)
+            let rcols = Array[uint]{}
+            let cur = ls
+            let k: uint = 0
+            while k < starts.length {
+                let ms = starts[k]
+                let me = ends[k]
+                if ms > cur : write_raw_bytes(rbuf, data.@offset(cur), ms - cur)
+                rcols.append(rbuf.length + 1)
+                if k < repls.length : rbuf.write_string(repls[k])
+                cur = me
+                k++
+            }
+            if cur < le : write_raw_bytes(rbuf, data.@offset(cur), le - cur)
+            k = 0
+            while k < rcols.length {
+                write_line_prefix(out, opts, path_ptr, path_len, line_num, rcols[k], byte_off + (starts[k] - ls), ':')
+                write_raw_bytes(out, rbuf.data, rbuf.length)
+                out.write_byte('\n')
+                k++
+            }
+            return starts.length
+        }
+        let k: uint = 0
+        while k < starts.length {
+            let ms = starts[k]
+            let col = ms - ls + 1
+            write_line_prefix(out, opts, path_ptr, path_len, line_num, col, byte_off + (ms - ls), ':')
+            write_raw_bytes(out, data.@offset(ls), le - ls)
+            out.write_byte('\n')
+            k++
+        }
+        return starts.length
+    }
+
+    let first_col: uint = starts.length > 0 ? (starts[0] - ls + 1) : 1
+    write_line_prefix(out, opts, path_ptr, path_len, line_num, first_col, byte_off, ':')
+
+    if opts.has_replace {
+        write_replaced_line(out, data, ls, le, starts, ends, repls, opts.use_color)
+        out.write_byte('\n')
+        return starts.length
+    }
+
+    if !opts.use_color || starts.length == 0 {
+        write_raw_bytes(out, data.@offset(ls), le - ls)
+        out.write_byte('\n')
+        return starts.length > 0 ? starts.length : 1
+    }
+
+    // Highlight every submatch span in ANSI bold red
+    let cur = ls
+    let k: uint = 0
+    while k < starts.length {
+        let ms = starts[k]
+        let me = ends[k]
+        if ms > cur : write_raw_bytes(out, data.@offset(cur), ms - cur)
+        out.write_string(ANSI_MATCH)
+        write_raw_bytes(out, data.@offset(ms), me - ms)
+        out.write_string(ANSI_RESET)
+        cur = me
+        k++
+    }
+    if cur < le : write_raw_bytes(out, data.@offset(cur), le - cur)
+    out.write_byte('\n')
+    return starts.length
+}
+
+fn write_replaced_line(out: ByteBuffer, data: ptr, ls: uint, le: uint, starts: Array[uint], ends: Array[uint], repls: Array[String], color: bool) {
+    let cur = ls
+    let k: uint = 0
+    while k < starts.length {
+        let ms = starts[k]
+        let me = ends[k]
+        if ms > cur : write_raw_bytes(out, data.@offset(cur), ms - cur)
+        if color : out.write_string(ANSI_MATCH)
+        if k < repls.length : out.write_string(repls[k])
+        if color : out.write_string(ANSI_RESET)
+        cur = me
+        k++
+    }
+    if cur < le : write_raw_bytes(out, data.@offset(cur), le - cur)
+}
+
+fn collect_line_spans(eng: SearchEngine, opts: CliOptions, data: ptr, ls: uint, le: uint, hint_ms: uint, hint_me: uint, starts: Array[uint], ends: Array[uint], repls: Array[String]) {
+    let want_repl = opts.has_replace
+    if eng.kind == EngineKind.literal {
+        let nd = eng.lit
+        if !isset(nd) : return
+        let nlen = nd.raw.bytes
+        if nlen == 0 {
+            starts.append(ls); ends.append(ls)
+            if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(ls), 0))
+            return
+        }
+        if eng.line_regexp {
+            if le - ls == nlen {
+                starts.append(ls); ends.append(le)
+                if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(ls), nlen))
+            }
+            return
+        }
+        let pos = ls
+        if hint_ms < hint_me && hint_ms >= ls && hint_me <= le && (!eng.word_regexp || word_ok(data, ls, le, hint_ms, hint_me)) {
+            starts.append(hint_ms)
+            ends.append(hint_me)
+            if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(hint_ms), hint_me - hint_ms))
+            pos = hint_me
+        }
+        while pos + nlen <= le {
+            let at = find_needle_in(nd, eng.ignore_case, data, pos, le)
+            if at >= le : break
+            if !eng.word_regexp || word_ok(data, ls, le, at, at + nlen) {
+                starts.append(at)
+                ends.append(at + nlen)
+                if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(at), nlen))
+                pos = at + nlen
+            } else {
+                pos = at + 1
+            }
+        }
+        return
+    }
+
+    if eng.kind == EngineKind.literal_alt {
+        let pos = ls
+        while pos < le {
+            let ms, me = find_alt_in(eng, data, pos, le)
+            if ms >= le : break
+            if (!eng.line_regexp || (ms == ls && me == le)) && (!eng.word_regexp || word_ok(data, ls, le, ms, me)) {
+                starts.append(ms)
+                ends.append(me)
+                if want_repl : repls.append(expand_literal_replace(opts.replace, data.@offset(ms), me - ms))
+                pos = me > ms ? me : ms + 1
+            } else {
+                pos = ms + 1
+            }
+        }
+        return
+    }
+
+    let re = eng.ensure_regex()
+    if !isset(re) : return
+    let line_str = String.copy_from_ptr(data.@offset(ls), le - ls)
+    let matches = re.find_all(line_str)
+    each matches as m {
+        starts.append(ls + m.start)
+        ends.append(ls + m.end)
+        if want_repl {
+            repls.append(m.expand(opts.replace))
+        }
+    }
+}

@@ -1,0 +1,18 @@
+{
+    "make": {
+        "vgrep": {
+            "dir": "vgrep",
+            "args": "--release --cpu native",
+            "global": true
+        },
+        "vgrep-portable": {
+            "dir": "vgrep",
+            "args": "--release"
+        },
+        "vgrep-debug": {
+            "dir": "vgrep",
+            "args": "--debug"
+        },
+        "test": "valk build ./vgrep --test --run"
+    }
+}
