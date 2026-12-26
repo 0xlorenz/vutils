@@ -39,10 +39,24 @@
             "dir": "vloc",
             "args": "--debug"
         },
+        "vdu": {
+            "dir": "vdu",
+            "args": "--release --cpu native",
+            "global": true
+        },
+        "vdu-portable": {
+            "dir": "vdu",
+            "args": "--release"
+        },
+        "vdu-debug": {
+            "dir": "vdu",
+            "args": "--debug"
+        },
         "test": [
             "valk build ./vgrep --test --run",
             "valk build ./vfind --test --run",
-            "valk build ./vloc --test --run"
+            "valk build ./vloc --test --run",
+            "valk build ./vdu --test --run"
         ]
     }
 }

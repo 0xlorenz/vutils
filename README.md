@@ -10,6 +10,7 @@
 | [`vgrep`](./vgrep) | Cross-platform, `ripgrep`-compatible SIMD text searcher | [vgrep/README.md](./vgrep/README.md) |
 | [`vfind`](./vfind) | Cross-platform, `fd`-compatible parallel file finder | [vfind/README.md](./vfind/README.md) |
 | [`vloc`](./vloc) | Cross-platform, `tokei`/`scc`-inspired SIMD lines-of-code counter | [vloc/README.md](./vloc/README.md) |
+| [`vdu`](./vdu) | Cross-platform, `dua`/`dust`-inspired parallel disk usage analyzer | [vdu/README.md](./vdu/README.md) |
 
 ## Requirements
 
@@ -22,11 +23,13 @@
 valk make vgrep
 valk make vfind
 valk make vloc
+valk make vdu
 
 # Build portable release binaries
 valk make vgrep-portable
 valk make vfind-portable
 valk make vloc-portable
+valk make vdu-portable
 
 # Run unit tests
 valk make test
@@ -82,3 +85,18 @@ See [vfind/README.md](./vfind/README.md) for the full benchmark table, architect
 **Binary size (Linux x64, stripped release):** `vloc` **395 KiB** (portable: **348 KiB**) vs `tokei 12.1.2` **6.0 MiB** vs `scc 4.1.0` **18 MiB**.
 
 See [vloc/README.md](./vloc/README.md) for the full benchmark table, supported languages, and CLI flags.
+
+### `vdu`
+
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Exact byte-for-byte parity verified against GNU `du 9.12` on both allocated blocks and apparent size across 75,653 files (8.7 GiB).
+
+| Workload | GNU `du 9.12` | `dua 3.2.0` | `dust 1.2.8` | `vdu` | vs `du` | vs `dua` | vs `dust` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 75k repo (`-s` summary) | 147.62 ms | 85.57 ms | 42.86 ms | **19.51 ms** | 7.57x | 4.39x | 2.20x |
+| 75k repo (`-t -d 3` tree) | 148.88 ms | 84.40 ms | 51.15 ms | **20.05 ms** | 7.43x | 4.21x | 2.55x |
+| 75k repo (`-s -A` apparent) | 149.01 ms | 85.39 ms | 42.67 ms | **17.70 ms** | 8.42x | 4.82x | 2.41x |
+| 30k tree (`-s` summary) | 31.84 ms | 24.25 ms | 10.22 ms | **5.28 ms** | 6.03x | 4.59x | 1.94x |
+
+**Binary size (Linux x64, stripped release):** `vdu` **307 KiB** (portable: **262 KiB**) vs `dust 1.2.8` **2.8 MiB** vs `dua 3.2.0` **5.3 MiB** vs GNU `du 9.12` **143 KiB**.
+
+See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture notes, and supported CLI flags.

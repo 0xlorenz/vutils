@@ -11,6 +11,10 @@ vloc-bin
 vloc-portable
 vloc-debug
 /vloc/vloc
+vdu-bin
+vdu-portable
+vdu-debug
+/vdu/vdu
 /bin/
 /out/
 *.o

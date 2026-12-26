@@ -1,0 +1,24 @@
+fn main(args: Array[String]) i32 {
+    sys_ignore_sigpipe_default()
+
+    let opts = parse_cli(args)
+    if opts.show_help {
+        print_usage()
+        return 0
+    }
+    if opts.show_version {
+        print_version()
+        return 0
+    }
+    if opts.parse_error.bytes > 0 {
+        let msg = "vdu: " + opts.parse_error + "\n"
+        @unsafe { sys_write_all(2, msg.data, msg.bytes) }
+        return 2
+    }
+
+    let code = run_vdu(opts)
+    #if OS == "linux"
+    sys_fast_exit(code)
+    #end
+    return code
+}

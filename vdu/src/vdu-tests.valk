@@ -1,0 +1,82 @@
+test "vdu: size formatting and parsing" {
+    assert(format_size(0, SizeUnit.human_bin) == "0 B")
+    assert(format_size(512, SizeUnit.human_bin) == "512 B")
+    assert(format_size(1024, SizeUnit.human_bin) == "1.0 KiB")
+    assert(format_size(1536, SizeUnit.human_bin) == "1.5 KiB")
+    assert(format_size(1048576, SizeUnit.human_bin) == "1.0 MiB")
+    assert(format_size(1500, SizeUnit.human_si) == "1.5 KB")
+    assert(format_size(4096, SizeUnit.bytes) == "4096")
+    assert(format_size(4096, SizeUnit.kib) == "4")
+
+    let ok1, v1 = parse_size_arg("10K")
+    assert(ok1 && v1 == 10240)
+    let ok2, v2 = parse_size_arg("2MiB")
+    assert(ok2 && v2 == 2097152)
+    let ok3, v3 = parse_size_arg("1G")
+    assert(ok3 && v3 == 1073741824)
+    let ok4, _ = parse_size_arg("bad")
+    assert(!ok4)
+}
+
+test "vdu: inode deduplication hash set" {
+    let s = InodeSet.new()
+    assert(s.insert(1, 100))
+    assert(!s.insert(1, 100))
+    assert(s.insert(2, 100))
+    let i: uint = 0
+    while i < 400 {
+        assert(s.insert(7, 1000 + i))
+        i++
+    }
+    assert(!s.insert(7, 1250))
+    s.free_set()
+}
+
+test "vdu: glob exclusion and CLI parsing" {
+    @unsafe {
+        let p = "*.o"
+        let a = "main.o"
+        let b = "main.c"
+        assert(glob_match_bytes(p.data, p.bytes, a.data, a.bytes))
+        assert(!glob_match_bytes(p.data, p.bytes, b.data, b.bytes))
+    }
+
+    let opts = parse_cli(Array[String]{ "vdu", "-s", "-b", "-x", "-X", "node_modules", "/tmp" })
+    assert(opts.parse_error.bytes == 0)
+    assert(opts.summarize)
+    assert(opts.max_depth == 0)
+    assert(opts.apparent_size)
+    assert(opts.unit == SizeUnit.bytes)
+    assert(opts.one_file_system)
+    assert(opts.exclude_globs.length == 1 && opts.exclude_globs[0] == "node_modules")
+    assert(opts.paths.length == 1 && opts.paths[0] == "/tmp")
+}
+
+test "vdu: tree node rollup" {
+    @unsafe {
+        let tree = DuTree.new(8)
+        let r = "root"
+        let a = "a"
+        let b = "b"
+        let ra = "root/a"
+        let rab = "root/a/b"
+        let id0 = tree.add_node(0, 0, true, r.data, r.bytes, r.data, r.bytes)
+        let id1 = tree.add_node(id0, 1, true, a.data, a.bytes, ra.data, ra.bytes)
+        let id2 = tree.add_node(id1, 2, true, b.data, b.bytes, rab.data, rab.bytes)
+        assert(id0 == 0 && id1 == 1 && id2 == 2)
+
+        let w = DuWorker.new(CliOptions {}, 8)
+        w.add_to_bucket(0, 4096, 1, 1)
+        w.add_to_bucket(1, 8192, 2, 1)
+        w.add_to_bucket(2, 16384, 3, 1)
+        tree.merge_worker_buckets(w.buckets, w.buckets_cap)
+        w.free_buffers()
+
+        let nodes = tree.materialize_and_rollup()
+        assert(nodes.length == 3)
+        assert(nodes[2].bytes == 16384 && nodes[2].files == 3)
+        assert(nodes[1].bytes == 24576 && nodes[1].files == 5)
+        assert(nodes[0].bytes == 28672 && nodes[0].files == 6 && nodes[0].dirs == 3)
+        tree.free_tree()
+    }
+}

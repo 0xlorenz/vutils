@@ -1,0 +1,177 @@
+@unsafe
+
+use valk.ext
+use valk.io
+use valk.core
+
+value KIND_UNKNOWN (0)
+value KIND_REG (1)
+value KIND_DIR (2)
+value KIND_LNK (3)
+value KIND_OTHER (4)
+
+struct DuStat {
+    + ok: bool (false)
+    + kind: u8 (KIND_UNKNOWN)
+    + dev: uint (0)
+    + ino: uint (0)
+    + nlink: uint (1)
+    + size: uint (0)
+    + blocks_bytes: uint (0)
+}
+
+#if OS == "linux"
+
+#if ARCH == "arm64"
+value SYS_GETDENTS64 (61)
+#else
+value SYS_GETDENTS64 (217)
+#end
+
+value DT_UNKNOWN (0)
+value DT_DIR (4)
+value DT_REG (8)
+value DT_LNK (10)
+
+value AT_SYMLINK_NOFOLLOW (0x100)
+value SC_NPROCESSORS_ONLN (84)
+value SIGPIPE_NUM (13)
+
+extern fn openat(dirfd: i32, pathname: ptr, flags: i32, ...) i32;
+extern fn fstatat(dirfd: i32, pathname: ptr, statbuf: *ext.libc_stat, flags: i32) i32;
+extern fn fstat(fd: i32, statbuf: *ext.libc_stat) i32;
+extern fn signal(signum: i32, handler: ptr) ptr;
+extern fn isatty(fd: i32) i32;
+extern fn close(fd: i32) i32;
+extern fn write(fd: i32, buf: ptr, size: uint) int;
+extern fn syscall(number: int, ...) int;
+extern fn sysconf(name: i32) int;
+extern fn sched_yield() i32;
+extern fn _exit(code: i32) void $exit;
+
++ fn sys_cpu_count() uint {
+    let n = sysconf(SC_NPROCESSORS_ONLN)
+    return n > 0 ? n.to(uint) : 1
+}
+
++ fn sys_sched_yield() $inline {
+    sched_yield()
+}
+
++ fn sys_fast_exit(code: i32) $exit {
+    _exit(code)
+}
+
++ fn sys_ignore_sigpipe_default() {
+    signal(SIGPIPE_NUM, (0).@cast(ptr))
+}
+
++ fn sys_is_tty(fd: i32) bool {
+    return isatty(fd) != 0
+}
+
++ fn sys_open_dir(path_cstr: ptr) i32 {
+    return openat(ext.AT_FDCWD, path_cstr, ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC)
+}
+
++ fn sys_close(fd: i32) {
+    if fd >= 0 : close(fd)
+}
+
++ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
+    let off: uint = 0
+    while off < len {
+        let n = write(fd, buf.@offset(off), len - off)
+        if n < 0 {
+            let err = ext.get_errno()
+            if err == ext.EINTR : continue
+            return false
+        }
+        if n == 0 : return false
+        off += n.to(uint)
+    }
+    return true
+}
+
++ fn sys_getdents64(fd: i32, buf: ptr, size: uint) int {
+    while true {
+        let n = syscall(SYS_GETDENTS64, fd.to(int), buf.@cast(int), size.to(int))
+        if n < 0 && ext.get_errno() == ext.EINTR : continue
+        return n
+    }
+}
+
+fn fill_du_stat(st: *ext.libc_stat) DuStat $inline {
+    let fmt = st.st_mode & ext.S_IFMT
+    let kind: u8 = KIND_OTHER
+    if fmt == ext.S_IFREG : kind = KIND_REG
+    else if fmt == ext.S_IFDIR : kind = KIND_DIR
+    else if fmt == ext.S_IFLNK : kind = KIND_LNK
+    let sz: uint = st.st_size > 0 ? st.st_size.to(uint) : 0
+    let bl: uint = st.st_blocks > 0 ? (st.st_blocks.to(uint) * 512) : 0
+    return DuStat {
+        ok: true
+        kind: kind
+        dev: st.st_dev
+        ino: st.st_ino
+        nlink: st.st_nlink
+        size: sz
+        blocks_bytes: bl
+    }
+}
+
++ fn sys_fstatat(dirfd: i32, name_cstr: ptr, follow: bool) DuStat $inline {
+    let st: ext.libc_stat = @undefined
+    let flags: i32 = follow ? 0 : AT_SYMLINK_NOFOLLOW
+    if fstatat(dirfd, name_cstr, @ref(st), flags) != 0 : return DuStat {}
+    return fill_du_stat(@ref(st))
+}
+
++ fn sys_fstat(fd: i32) DuStat $inline {
+    let st: ext.libc_stat = @undefined
+    if fstat(fd, @ref(st)) != 0 : return DuStat {}
+    return fill_du_stat(@ref(st))
+}
+
++ fn sys_stat_path(path_cstr: ptr, follow: bool) DuStat {
+    return sys_fstatat(ext.AT_FDCWD, path_cstr, follow)
+}
+
++ fn sys_dt_to_kind(d_type: u8) u8 $inline {
+    if d_type == DT_REG : return KIND_REG
+    if d_type == DT_DIR : return KIND_DIR
+    if d_type == DT_LNK : return KIND_LNK
+    if d_type == DT_UNKNOWN : return KIND_UNKNOWN
+    return KIND_OTHER
+}
+
+#else
+
++ fn sys_cpu_count() uint {
+    let n = core.cpu_thread_count()
+    return n > 0 ? n : 1
+}
+
++ fn sys_sched_yield() {}
++ fn sys_ignore_sigpipe_default() {}
+
++ fn sys_is_tty(fd: i32) bool {
+    #if OS == "win"
+    return false
+    #else
+    return ext.isatty(fd) != 0
+    #end
+}
+
++ fn sys_write_all(fd: i32, buf: ptr, len: uint) bool {
+    if len == 0 : return true
+    let view: local &[u8] = [u8]{ owner: null, data: buf.@cast(*[u8]), length: len }
+    if fd == 1 {
+        io.write_all(io.stdout, view) ! return false
+        return true
+    }
+    io.write_all(io.stderr, view) ! return false
+    return true
+}
+
+#end
