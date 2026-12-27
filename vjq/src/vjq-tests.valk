@@ -87,3 +87,47 @@ test "vjq: direct-byte streaming projection (duplicate keys, escapes, fallback)"
     assert(rc1 == 1 && out.length == 0) // last status=200 -> filtered out!
     assert(eval_json_str(src, ".[] | select(.status >= 500) | .id", true, false, true) == "hit1\nhit2")
 }
+
+test "vjq: radix+merge sort stability, mixed types, large-object hash index, and fast-path builtins" {
+    // Stable sort_by preserves relative order of equal keys
+    assert(eval_json_str(
+        "[{\"k\":2,\"i\":0},{\"k\":1,\"i\":1},{\"k\":2,\"i\":2},{\"k\":1,\"i\":3}]",
+        "sort_by(.k) | map(.i)", true, false, false
+    ) == "[1,3,0,2]")
+
+    // Total jq order across null, bool, negative/positive floats & ints, strings, arrays, objects
+    assert(eval_json_str(
+        "[{\"a\":1},[1],\"abcdefgh1\",\"abcdefgh0\",\"b\",\"a\",\"\",100,1.5,0,-10,-10.5,true,false,null]",
+        "sort", true, false, false
+    ) == "[null,false,true,-10.5,-10,0,1.5,100,\"\",\"a\",\"abcdefgh0\",\"abcdefgh1\",\"b\",[1],{\"a\":1}]")
+
+    // Large array (>= 256) exercises LSD radix sort + tie refinement on shared 8-byte prefixes
+    assert(eval_json_str(
+        "null",
+        "[range(300) | \"prefix_8_\\((300 - .) % 10)_\\(.)\"] | sort | [first, last]",
+        true, false, false
+    ) == "[\"prefix_8_0_0\",\"prefix_8_9_91\"]")
+    assert(eval_json_str(
+        "null",
+        "[range(400) | (. - 200) * -1] | sort | [first, last, length]",
+        true, false, false
+    ) == "[-199,200,400]")
+
+    // Large object (> 24 keys) triggers lazy open-addressed hash table, including duplicate-key override
+    let big_obj = "{"
+    let ki: int = 0
+    while ki < 40 {
+        if ki > 0 : big_obj = big_obj + ","
+        big_obj = big_obj + "\"k" + ki.to_string() + "\":" + ki.to_string()
+        ki++
+    }
+    big_obj = big_obj + ",\"k7\":777}"
+    assert(eval_json_str(big_obj, "[.k0, .k7, .k39, .missing]", true, false, false) == "[0,777,39,null]")
+
+    // Fast-path add (ints, mixed int+float, nulls, strings) and min/max
+    assert(eval_json_str("[null,1,2,null,3]", "add", true, false, false) == "6")
+    assert(eval_json_str("[1,2.5,3]", "add", true, false, false) == "6.5")
+    assert(eval_json_str("[\"he\",null,\"llo\",\"!\"]", "add", true, false, true) == "hello!")
+    assert(eval_json_str("[5,-3,12,0,-9,4]", "[min, max]", true, false, false) == "[-9,12]")
+    assert(eval_json_str("null", "[range(10) | (. * 3 + 1) % 7] | [min, max, add]", true, false, false) == "[0,6,26]")
+}

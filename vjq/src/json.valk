@@ -40,6 +40,8 @@ struct JNode {
     + children: Array[u32]      // flat u32 pool for array elements & object (k,v) pairs
     + str_pool: ByteBuffer      // flat byte pool for unescaped/synthesized strings
     + scratch_kids: Array[u32]  // temporary u32 stack used during parsing nested arrays/objects
+    + obj_ht_slots: Array[u32]  // lazy open-addressed hash tables for large objects (> 24 keys)
+    + ser_buf: ByteBuffer       // reusable scratch buffer for tojson/tostring/str_interp
 
     + err_msg: String ("")
     + err_pos: uint (0)
@@ -53,6 +55,8 @@ struct JNode {
             children: Array[u32].new(cc)
             str_pool: ByteBuffer.new(4096)
             scratch_kids: Array[u32].new(4096)
+            obj_ht_slots: Array[u32]{}
+            ser_buf: ByteBuffer.new(256)
         }
     }
 
@@ -61,7 +65,10 @@ struct JNode {
         this.nodes.clear()
         this.children.clear()
         this.str_pool.clear()
-        this.scratch_kids.clear()
+        this.obj_ht_slots.clear()
+        this.ser_buf.clear()
+        // Keep scratch_kids pre-sized across resets so set_scratch_kid does not
+        // re-zero 4096 entries on every NDJSON line / streamed array element.
         this.err_msg = ""
         this.err_pos = 0
         // Pre-allocate singleton constant nodes: 0 = null, 1 = false, 2 = true
@@ -141,6 +148,51 @@ struct JNode {
         return this.alloc_node(J_OBJECT, (pairs.length / 2).to(u32), start.to(u64), 0, 0)
     }
 
+    + fn make_object2(k0: u32, v0: u32, k1: u32, v1: u32) u32 $inline {
+        let start = this.children.length
+        this.children.append(k0)
+        this.children.append(v0)
+        this.children.append(k1)
+        this.children.append(v1)
+        return this.alloc_node(J_OBJECT, 2, start.to(u64), 0, 0)
+    }
+
+    + fn make_object_slice(pairs: local &[u32]) u32 $inline {
+        let start = this.children.length
+        if pairs.length > 0 : this.children.append_many(pairs)
+        return this.alloc_node(J_OBJECT, (pairs.length / 2).to(u32), start.to(u64), 0, 0)
+    }
+
+    + fn make_array_reversed(base: uint, cnt: uint) u32 {
+        let start = this.children.length
+        this.children.reserve(start + cnt)
+        let i = cnt
+        while i > 0 {
+            i--
+            this.children.append(this.children[base + i])
+        }
+        return this.alloc_node(J_ARRAY, cnt.to(u32), start.to(u64), 0, 0)
+    }
+
+    + fn make_int_range_array(s: i64, en: i64) u32 {
+        if en <= s : return this.alloc_node(J_ARRAY, 0, 0, 0, 0)
+        let cnt = (en - s).to(uint)
+        let nstart = this.nodes.length
+        let cstart = this.children.length
+        this.nodes.reserve(nstart + cnt + 1)
+        this.children.reserve(cstart + cnt)
+        let i = s
+        while i < en {
+            let id = this.nodes.length.to(u32)
+            this.nodes.append(JNode {
+                tag: J_INT, flags: 0, _pad: 0, count: 0, val: i.to(u64), raw_off: 0, raw_len: 0
+            })
+            this.children.append(id)
+            i++
+        }
+        return this.alloc_node(J_ARRAY, cnt.to(u32), cstart.to(u64), 0, 0)
+    }
+
     + fn concat_arrays(base_a: uint, ca: uint, base_b: uint, cb: uint) u32 {
         let start = this.children.length
         this.children.reserve(start + ca + cb)
@@ -170,23 +222,83 @@ struct JNode {
         return this.children[n.val.to(uint) + pair_idx * 2 + 1]
     }
 
+    fn build_obj_index(obj_id: u32, base: uint, cnt: uint) (uint, uint) {
+        let cap: uint = 64
+        while cap < cnt * 2 : cap = cap * 2
+        let mask = cap - 1
+        let ht_off = this.obj_ht_slots.length
+        this.obj_ht_slots.reserve(ht_off + cap)
+        let z: uint = 0
+        while z < cap { this.obj_ht_slots.append(0); z++ }
+
+        let i: uint = 0
+        while i < cnt {
+            let kid = this.children[base + i * 2]
+            let ks = this.str_slice(kid)
+            let slot = (fnv1a_bytes(ks).to(uint)) & mask
+            while true {
+                let entry = this.obj_ht_slots[ht_off + slot]
+                if entry == 0 {
+                    this.obj_ht_slots[ht_off + slot] = (i + 1).to(u32)
+                    break
+                }
+                let ekid = this.children[base + (entry - 1).to(uint) * 2]
+                let eks = this.str_slice(ekid)
+                if eks.length == ks.length && (ks.length == 0 || mem.equals(eks, ks)) {
+                    // Duplicate key: overwrite with later index (jq last-value-wins semantics)
+                    this.obj_ht_slots[ht_off + slot] = (i + 1).to(u32)
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+            i++
+        }
+        let n = &this.nodes[obj_id.to(uint)]
+        n.raw_off = ht_off.to(u32)
+        n.raw_len = cap.to(u32)
+        return (ht_off, cap)
+    }
+
     + fn obj_get(obj_id: u32, key: local &[u8]) u32 {
         let n = &this.nodes[obj_id.to(uint)]
         if n.tag != J_OBJECT : return J_INVALID
         let base = n.val.to(uint)
         let cnt = n.count.to(uint)
         let klen = key.length
-        // Search from last to first (jq semantics: duplicate keys keep last value!)
-        let i = cnt
-        while i > 0 {
-            i--
-            let kid = this.children[base + i * 2]
+        if cnt <= 24 {
+            // Search from last to first (jq semantics: duplicate keys keep last value!)
+            let i = cnt
+            while i > 0 {
+                i--
+                let kid = this.children[base + i * 2]
+                let s = this.str_slice(kid)
+                if s.length == klen && (klen == 0 || mem.equals(s, key)) {
+                    return this.children[base + i * 2 + 1]
+                }
+            }
+            return J_INVALID
+        }
+        // Large object (> 24 keys): lazily build & probe O(1) open-addressed hash table
+        let ht_off = n.raw_off.to(uint)
+        let cap = n.raw_len.to(uint)
+        if cap == 0 {
+            let new_off, new_cap = this.build_obj_index(obj_id, base, cnt)
+            ht_off = new_off
+            cap = new_cap
+        }
+        let mask = cap - 1
+        let slot = (fnv1a_bytes(key).to(uint)) & mask
+        while true {
+            let entry = this.obj_ht_slots[ht_off + slot]
+            if entry == 0 : return J_INVALID
+            let pair_i = (entry - 1).to(uint)
+            let kid = this.children[base + pair_i * 2]
             let s = this.str_slice(kid)
             if s.length == klen && (klen == 0 || mem.equals(s, key)) {
-                return this.children[base + i * 2 + 1]
+                return this.children[base + pair_i * 2 + 1]
             }
+            slot = (slot + 1) & mask
         }
-        return J_INVALID
     }
 
     fn set_scratch_kid(idx: uint, val: u32) $inline {
@@ -743,24 +855,324 @@ fn tag_rank(t: u8) i32 $inline {
     return 0
 }
 
+fn fnv1a_bytes(s: local &[u8]) u64 $inline {
+    let h: u64 = 14695981039346656037
+    let i: uint = 0
+    let len = s.length
+    while i < len {
+        h = (h ^ s[i].to(u64)) * 1099511628211
+        i++
+    }
+    return h
+}
+
+// ============================================================================
+// Prefix-Encoded LSD Radix Sort + Stable Merge Sort (O(N) common, O(N log N) worst)
+// ============================================================================
+struct SortEntry {
+    + prefix: u64
+    + elem: u32
+    + key: u32
+    + rank: u8
+    + exact: u8
+}
+
+fn make_sort_entry(doc: JsonDoc, elem: u32, key: u32) SortEntry $inline {
+    let n = doc.node(key)
+    let t = n.tag
+    if t == J_NULL : return SortEntry { prefix: 0, elem: elem, key: key, rank: 0, exact: 1 }
+    if t == J_FALSE : return SortEntry { prefix: 0, elem: elem, key: key, rank: 1, exact: 1 }
+    if t == J_TRUE : return SortEntry { prefix: 0, elem: elem, key: key, rank: 2, exact: 1 }
+    if t == J_INT || t == J_FLOAT {
+        let f = doc.node_as_f64(key)
+        let prefix: u64 = 0
+        let exact: u8 = 0
+        if f == f {
+            let bits = (f + 0.0).to_bits()
+            prefix = (bits >> 63) != 0 ? ~bits : (bits | (1.to(u64) << 63))
+            if t == J_FLOAT {
+                exact = 1
+            } else {
+                let iv = n.val.to(i64)
+                if iv >= -9007199254740992 && iv <= 9007199254740992 : exact = 1
+            }
+        }
+        return SortEntry { prefix: prefix, elem: elem, key: key, rank: 3, exact: exact }
+    }
+    if t == J_STR_RAW || t == J_STR_OWNED {
+        let s = doc.str_slice(key)
+        let slen = s.length
+        let prefix: u64 = 0
+        let lim = slen < 8 ? slen : 8
+        let i: uint = 0
+        while i < lim {
+            prefix = prefix | (s[i].to(u64) << ((7 - i) * 8).to(u64))
+            i++
+        }
+        return SortEntry { prefix: prefix, elem: elem, key: key, rank: 4, exact: slen == 0 ? 1 : 0 }
+    }
+    if t == J_ARRAY : return SortEntry { prefix: 0, elem: elem, key: key, rank: 5, exact: 0 }
+    return SortEntry { prefix: 0, elem: elem, key: key, rank: 6, exact: 0 }
+}
+
+fn sort_entry_cmp(doc: JsonDoc, a: local &SortEntry, b: local &SortEntry) i32 $inline {
+    if a.rank != b.rank : return a.rank < b.rank ? -1 : 1
+    if a.prefix != b.prefix : return a.prefix < b.prefix ? -1 : 1
+    if a.exact == 1 && b.exact == 1 : return 0
+    return json_compare(doc, a.key, b.key)
+}
+
+fn stable_merge_sort_entries(doc: JsonDoc, arr: Array[SortEntry], tmp: Array[SortEntry], start: uint, end: uint) {
+    let n = end - start
+    if n <= 1 : return
+    if n <= 24 {
+        let i = start + 1
+        while i < end {
+            let cur = arr[i]
+            let j = i
+            while j > start {
+                if sort_entry_cmp(doc, &cur, &arr[j - 1]) < 0 {
+                    arr[j] = arr[j - 1]
+                    j--
+                } else {
+                    break
+                }
+            }
+            arr[j] = cur
+            i++
+        }
+        return
+    }
+    let mid = start + n / 2
+    stable_merge_sort_entries(doc, arr, tmp, start, mid)
+    stable_merge_sort_entries(doc, arr, tmp, mid, end)
+    // Already sorted check
+    if sort_entry_cmp(doc, &arr[mid - 1], &arr[mid]) <= 0 : return
+    // Merge [start..mid) and [mid..end) into tmp[0..n)
+    let li = start
+    let ri = mid
+    let ti: uint = 0
+    while li < mid && ri < end {
+        if sort_entry_cmp(doc, &arr[li], &arr[ri]) <= 0 {
+            tmp[ti] = arr[li]
+            li++
+        } else {
+            tmp[ti] = arr[ri]
+            ri++
+        }
+        ti++
+    }
+    while li < mid { tmp[ti] = arr[li]; li++; ti++ }
+    while ri < end { tmp[ti] = arr[ri]; ri++; ti++ }
+    let k: uint = 0
+    while k < n { arr[start + k] = tmp[k]; k++ }
+}
+
+fn radix_sort_entries(doc: JsonDoc, entries: Array[SortEntry]) Array[SortEntry] {
+    let n = entries.length
+    if n <= 1 : return entries
+    let tmp = Array[SortEntry].new(n)
+    let z: uint = 0
+    while z < n { tmp.append(entries[0]); z++ }
+
+    if n < 256 {
+        stable_merge_sort_entries(doc, entries, tmp, 0, n)
+        return entries
+    }
+
+    // Check if all ranks match so we can skip the rank pass
+    let first_rank = (&entries[0]).rank
+    let same_rank = true
+    let ri: uint = 1
+    while ri < n {
+        if (&entries[ri]).rank != first_rank { same_rank = false; break }
+        ri++
+    }
+
+    let src = entries
+    let dst = tmp
+    let pass: uint = 0
+    while pass < 8 {
+        let shift = (pass * 8).to(u64)
+        let counts: [uint x 256] = { 0... }
+        let i: uint = 0
+        while i < n {
+            let b = (((&src[i]).prefix >> shift) & 0xFF).to(uint)
+            counts[b]++
+            i++
+        }
+        // Skip byte pass if all entries share the same byte value
+        let first_b = (((&src[0]).prefix >> shift) & 0xFF).to(uint)
+        if counts[first_b] == n {
+            pass++
+            continue
+        }
+        let sum: uint = 0
+        let bi: uint = 0
+        while bi < 256 {
+            let c = counts[bi]
+            counts[bi] = sum
+            sum += c
+            bi++
+        }
+        i = 0
+        while i < n {
+            let e = src[i]
+            let b = ((e.prefix >> shift) & 0xFF).to(uint)
+            let pos = counts[b]
+            counts[b] = pos + 1
+            dst[pos] = e
+            i++
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        pass++
+    }
+
+    if !same_rank {
+        let rcounts: [uint x 8] = { 0... }
+        let i: uint = 0
+        while i < n {
+            rcounts[(&src[i]).rank.to(uint)]++
+            i++
+        }
+        let sum: uint = 0
+        let bi: uint = 0
+        while bi < 8 {
+            let c = rcounts[bi]
+            rcounts[bi] = sum
+            sum += c
+            bi++
+        }
+        i = 0
+        while i < n {
+            let e = src[i]
+            let r = e.rank.to(uint)
+            let pos = rcounts[r]
+            rcounts[r] = pos + 1
+            dst[pos] = e
+            i++
+        }
+        let sw = src
+        src = dst
+        dst = sw
+    }
+
+    // Refine any contiguous runs with identical (rank, prefix) that aren't exact
+    let s: uint = 0
+    while s < n {
+        let sr = (&src[s]).rank
+        let sp = (&src[s]).prefix
+        let all_exact = (&src[s]).exact == 1
+        let e = s + 1
+        while e < n && (&src[e]).rank == sr && (&src[e]).prefix == sp {
+            if (&src[e]).exact == 0 : all_exact = false
+            e++
+        }
+        if e - s > 1 && !all_exact {
+            stable_merge_sort_entries(doc, src, dst, s, e)
+        }
+        s = e
+    }
+    return src
+}
+
 + fn sort_u32_keys(doc: JsonDoc, keys: Array[u32]) {
     let n = keys.length
     if n <= 1 : return
-    let gap = n / 2
-    while gap > 0 {
-        let i = gap
+    let entries = Array[SortEntry].new(n)
+    let i: uint = 0
+    while i < n {
+        let k = keys[i]
+        entries.append(make_sort_entry(doc, k, k))
+        i++
+    }
+    let sorted = radix_sort_entries(doc, entries)
+    i = 0
+    while i < n {
+        keys[i] = (&sorted[i]).elem
+        i++
+    }
+}
+
++ fn sort_elem_keys(doc: JsonDoc, elems: Array[u32], keys: Array[u32]) {
+    let n = elems.length
+    if n <= 1 : return
+    // Fast path: if all keys are J_INT, use exact offset-binary u64 prefix (sorts small ints in 1-2 radix passes!)
+    let all_int = true
+    let ci: uint = 0
+    while ci < n {
+        if doc.node(keys[ci]).tag != J_INT { all_int = false; break }
+        ci++
+    }
+    let entries = Array[SortEntry].new(n)
+    if all_int {
+        let sign_bit: u64 = 1.to(u64) << 63
+        let i: uint = 0
         while i < n {
-            let tmp = keys[i]
-            let j = i
-            while j >= gap && json_compare(doc, tmp, keys[j - gap]) < 0 {
-                keys[j] = keys[j - gap]
-                j -= gap
-            }
-            keys[j] = tmp
+            let k = keys[i]
+            let prefix = doc.node(k).val ^ sign_bit
+            entries.append(SortEntry { prefix: prefix, elem: elems[i], key: k, rank: 3, exact: 1 })
             i++
         }
-        gap = gap / 2
+    } else {
+        let i: uint = 0
+        while i < n {
+            entries.append(make_sort_entry(doc, elems[i], keys[i]))
+            i++
+        }
     }
+    let sorted = radix_sort_entries(doc, entries)
+    let i: uint = 0
+    while i < n {
+        let e = &sorted[i]
+        elems[i] = e.elem
+        keys[i] = e.key
+        i++
+    }
+}
+
+// Direct-to-children sort for plain `sort` (avoids intermediate elems/keys arrays)
++ fn sort_array_direct(doc: JsonDoc, base: uint, cnt: uint) u32 {
+    if cnt <= 1 {
+        let start = doc.children.length
+        if cnt == 1 : doc.children.append(doc.children[base])
+        return doc.alloc_node(J_ARRAY, cnt.to(u32), start.to(u64), 0, 0)
+    }
+    let all_int = true
+    let ci: uint = 0
+    while ci < cnt {
+        if doc.node(doc.children[base + ci]).tag != J_INT { all_int = false; break }
+        ci++
+    }
+    let entries = Array[SortEntry].new(cnt)
+    if all_int {
+        let sign_bit: u64 = 1.to(u64) << 63
+        let i: uint = 0
+        while i < cnt {
+            let el = doc.children[base + i]
+            let prefix = doc.node(el).val ^ sign_bit
+            entries.append(SortEntry { prefix: prefix, elem: el, key: el, rank: 3, exact: 1 })
+            i++
+        }
+    } else {
+        let i: uint = 0
+        while i < cnt {
+            let el = doc.children[base + i]
+            entries.append(make_sort_entry(doc, el, el))
+            i++
+        }
+    }
+    let sorted = radix_sort_entries(doc, entries)
+    let start = doc.children.length
+    doc.children.reserve(start + cnt)
+    let i: uint = 0
+    while i < cnt {
+        doc.children.append((&sorted[i]).elem)
+        i++
+    }
+    return doc.alloc_node(J_ARRAY, cnt.to(u32), start.to(u64), 0, 0)
 }
 
 // ============================================================================
@@ -919,30 +1331,18 @@ fn write_indent(out: ByteBuffer, depth: uint, indent_n: uint, use_tab: bool) $in
             i++
         }
     } else {
-        // Deduplicate & sort pair indices by key
-        let order = Array[uint]{}
+        // Sort pair indices stably by key using prefix-encoded radix/merge sort
+        let entries = Array[SortEntry].new(cnt)
         let i: uint = 0
-        while i < cnt { order.append(i); i++ }
-        // Shell sort indices by key
-        let gap = cnt / 2
-        while gap > 0 {
-            let si = gap
-            while si < cnt {
-                let tmp = order[si]
-                let sj = si
-                while sj >= gap && json_compare(doc, doc.child_raw(base + tmp * 2), doc.child_raw(base + order[sj - gap] * 2)) < 0 {
-                    order[sj] = order[sj - gap]
-                    sj -= gap
-                }
-                order[sj] = tmp
-                si++
-            }
-            gap = gap / 2
+        while i < cnt {
+            entries.append(make_sort_entry(doc, i.to(u32), doc.child_raw(base + i * 2)))
+            i++
         }
+        let sorted = radix_sort_entries(doc, entries)
         i = 0
         while i < cnt {
             if !compact : write_indent(out, depth + 1, indent_n, use_tab)
-            let pi = order[i]
+            let pi = (&sorted[i]).elem.to(uint)
             let kid = doc.child_raw(base + pi * 2)
             let vid = doc.child_raw(base + pi * 2 + 1)
             let ks = doc.str_slice(kid)

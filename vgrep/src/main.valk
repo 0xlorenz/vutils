@@ -157,6 +157,6 @@ fn main(args: Array[String]) i32 {
 }
 
 fn search_stdin(w: WorkerState) {
-    search_open_fd(w, io.stdin().fd, "<stdin>", true, null)
+    search_open_fd(w, io.stdin().fd, "<stdin>", true, null, false)
     w.flush_out(true)
 }

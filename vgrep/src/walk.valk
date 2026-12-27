@@ -435,7 +435,7 @@ class MatchChunk {
 // 2. If n == 65536: check NUL immediately; if binary skip without reading rest!
 // 3. Read up to 256 KiB; if still not EOF, stream in 256 KiB L2-resident chunks!
 // ============================================================================
-+ fn search_open_fd(w: WorkerState, fd: io.Fd, path: local &[u8], is_explicit: bool, stop_stats: ?imut AtomicWalkStats) {
++ fn search_open_fd(w: WorkerState, fd: io.Fd, path: local &[u8], is_explicit: bool, stop_stats: ?imut AtomicWalkStats, is_reg: bool (true)) {
     let opts = w.opts
 
     let got1 = io.read_sync(fd, w.read_buf.view(0, READ_BLOCK)) ! {
@@ -445,11 +445,47 @@ class MatchChunk {
     w.files_searched++
 
     // -z / --search-zip: auto-detect gzip / zstd magic bytes and stream-decompress in process!
-    if opts.search_zip && got1 >= 2 {
-        let fmt = detect_compressed_format(w.read_buf.view(0, got1))
-        if isset(fmt) {
-            search_compressed_stream(w, fmt, w.read_buf.view(0, got1), got1 >= READ_BLOCK, fd, path, is_explicit, stop_stats)
+    if opts.search_zip {
+        // Pipes/streams may deliver fewer than 4 bytes on the first read; top up before magic check.
+        let z_eof = false
+        if !is_reg && got1 > 0 {
+            while got1 < 4 {
+                let nr = io.read_sync(fd, w.read_buf.view(got1, READ_BLOCK - got1)) ! { z_eof = true; break }
+                if nr == 0 { z_eof = true; break }
+                got1 += nr
+            }
+        }
+        if got1 >= 2 {
+            let fmt = detect_compressed_format(w.read_buf.view(0, got1))
+            if isset(fmt) {
+                let has_more = is_reg ? (got1 >= READ_BLOCK) : !z_eof
+                search_compressed_stream(w, fmt, w.read_buf.view(0, got1), has_more, fd, path, is_explicit, stop_stats)
+                return
+            }
+        }
+    }
+
+    // Non-regular streams (pipes, FIFOs, sockets, stdin): never assume a short read means EOF!
+    if !is_reg {
+        if got1 == 0 {
+            if !opts.json_mode && opts.mode == OutputMode.files_without_match {
+                write_path_line(w.out_buf, path, opts)
+                w.matched_any = true
+                w.files_matched++
+            } else if !opts.json_mode && (opts.mode == OutputMode.count || opts.mode == OutputMode.count_matches) && opts.include_zero {
+                write_count_line(w.out_buf, path, 0, opts)
+            }
             return
+        }
+        if opts.before_context == 0 && opts.after_context == 0 && !opts.multiline {
+            stream_large_fd(w, fd, path, got1, is_explicit, stop_stats, true)
+            return
+        }
+        // Context / multiline on a stream: fill until READ_BLOCK or true EOF
+        while got1 < READ_BLOCK {
+            let nr = io.read_sync(fd, w.read_buf.view(got1, READ_BLOCK - got1)) ! break
+            if nr == 0 : break
+            got1 += nr
         }
     }
 
@@ -509,10 +545,10 @@ class MatchChunk {
         return
     }
 
-    stream_large_fd(w, fd, path, filled, is_explicit, stop_stats)
+    stream_large_fd(w, fd, path, filled, is_explicit, stop_stats, !is_reg)
 }
 
-fn stream_large_fd(w: WorkerState, fd: io.Fd, path: local &[u8], initial_len: uint, is_explicit: bool, stop_stats: ?imut AtomicWalkStats) {
+fn stream_large_fd(w: WorkerState, fd: io.Fd, path: local &[u8], initial_len: uint, is_explicit: bool, stop_stats: ?imut AtomicWalkStats, is_stream: bool (false)) {
     let opts = w.opts
     let eng = w.eng
 
@@ -537,15 +573,23 @@ fn stream_large_fd(w: WorkerState, fd: io.Fd, path: local &[u8], initial_len: ui
             if last_nl < buf_len {
                 proc_len = last_nl + 1
             } else {
-                // Single line exceeds current buffer capacity: grow buffer and keep reading
-                let new_cap = cur_buf.length * 2
-                let new_buf = Array[u8].fill(0, new_cap)
-                mem.copy(cur_buf.view(0, buf_len), new_buf.view(0, buf_len))
-                cur_buf = new_buf
-                while buf_len < cur_buf.length {
-                    let nr = io.read_sync(fd, cur_buf.view(buf_len, cur_buf.length - buf_len)) ! { eof = true; break }
-                    if nr == 0 { eof = true; break }
-                    buf_len += nr
+                // Grow buffer only if it is actually full (a stream read may simply not have seen '\n' yet)
+                if buf_len >= cur_buf.length {
+                    let new_cap = cur_buf.length * 2
+                    let new_buf = Array[u8].fill(0, new_cap)
+                    mem.copy(cur_buf.view(0, buf_len), new_buf.view(0, buf_len))
+                    cur_buf = new_buf
+                }
+                if is_stream {
+                    let nr = io.read_sync(fd, cur_buf.view(buf_len, cur_buf.length - buf_len)) ! 0
+                    if nr == 0 { eof = true }
+                    else { buf_len += nr }
+                } else {
+                    while buf_len < cur_buf.length {
+                        let nr = io.read_sync(fd, cur_buf.view(buf_len, cur_buf.length - buf_len)) ! { eof = true; break }
+                        if nr == 0 { eof = true; break }
+                        buf_len += nr
+                    }
                 }
                 continue
             }
@@ -606,10 +650,16 @@ fn stream_large_fd(w: WorkerState, fd: io.Fd, path: local &[u8], initial_len: ui
         buf_len = carry
 
         if !eof {
-            while buf_len < cur_buf.length {
-                let nr = io.read_sync(fd, cur_buf.view(buf_len, cur_buf.length - buf_len)) ! { eof = true; break }
-                if nr == 0 { eof = true; break }
-                buf_len += nr
+            if is_stream {
+                let nr = io.read_sync(fd, cur_buf.view(buf_len, cur_buf.length - buf_len)) ! 0
+                if nr == 0 { eof = true }
+                else { buf_len += nr }
+            } else {
+                while buf_len < cur_buf.length {
+                    let nr = io.read_sync(fd, cur_buf.view(buf_len, cur_buf.length - buf_len)) ! { eof = true; break }
+                    if nr == 0 { eof = true; break }
+                    buf_len += nr
+                }
             }
         }
     }
@@ -758,7 +808,7 @@ fn try_mapped_parallel(path: String, opts: imut CliOptions, shared_eng: imut Sea
         }
     }
 
-    search_open_fd(stats_out, fd, path, true, null)
+    search_open_fd(stats_out, fd, path, true, null, is_reg)
     io.close(fd) _
 }
 
