@@ -121,18 +121,19 @@ See [vdu/README.md](./vdu/README.md) for the full benchmark table, architecture 
 
 ### `vjq`
 
-11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Output verified byte-for-byte identical to `jq 1.8.2` across all 9 tested queries.
+11-run medians on warm cache (AMD Ryzen 5 7600X, Linux x64). Output verified byte-for-byte identical to `jq 1.8.2` and `jaq 3.2.0` across all 13 tested queries.
 
 | Workload | `jq 1.8.2` | `jaq 3.2.0` | `vjq` | vs `jq` | vs `jaq` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 14.9M array: `.[] \| select(.status >= 500) \| .id` (`-r`) | 218.27 ms | 437.14 ms | **17.82 ms** | 12.25x | 24.53x |
-| 9.2M JSON: `.events[] \| select(...) \| .email` (`-r`) | 156.21 ms | 253.78 ms | **12.12 ms** | 12.89x | 20.95x |
-| 9.2M JSON: compact identity (`-c .`) | 242.24 ms | 306.79 ms | **34.99 ms** | 6.92x | 8.77x |
-| 10.1M NDJSON: `select(.status == 500) \| {...}` (`-c`) | 121.33 ms | 186.14 ms | **4.41 ms** | 27.50x | 42.19x |
+| 14.3M array: `.[] \| select(.status >= 500) \| .id` (`-r`) | 203.01 ms | 337.53 ms | **11.56 ms** | 17.56x | 29.19x |
+| 15.0M OpenAPI: `.paths \| to_entries \| map(...)` | 131.50 ms | 69.20 ms | **14.06 ms** | 9.36x | 4.92x |
+| 20.0M i18n JSON: pretty identity (`.`) | 220.51 ms | 71.79 ms | **11.84 ms** | 18.63x | 6.06x |
+| 25.0M GitHub NDJSON: `group_by(.repo.name)` (`-s`) | 240.77 ms | 257.83 ms | **28.63 ms** | 8.41x | 9.01x |
+| 25.0M GitHub NDJSON: `.repo.name` (`-r`) | 140.46 ms | 87.27 ms | **3.30 ms** | 42.61x | 26.48x |
 
-**Binary size (Linux x64):** `vjq` **644 KiB** (portable: **622 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.2 MiB**.
+**Binary size (Linux x64):** `vjq` **688 KiB** (portable: **672 KiB**) vs `jq 1.8.2` **1.1 MiB** (`jq` + `libjq` + `libonig`) vs `jaq 3.2.0` **4.3 MiB**.
 
-See [vjq/README.md](./vjq/README.md) for the full 9-case benchmark table, supported filter syntax/builtins, and CLI flags.
+See [vjq/README.md](./vjq/README.md) for the full 13-case benchmark table (including single-threaded NDJSON and pure compute), supported filter syntax/builtins, and CLI flags.
 
 ### `vwc`
 
