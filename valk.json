@@ -1,9 +1,16 @@
 {
+    "name": "vutils",
+    "require": {
+        "valk": {
+            "min": "0.12.2"
+        }
+    },
     "make": {
         "vgrep": {
             "dir": "vgrep",
             "args": "--release --cpu native",
-            "global": true
+            "global": true,
+            "auto": false
         },
         "vgrep-portable": {
             "dir": "vgrep",
@@ -16,7 +23,8 @@
         "vfind": {
             "dir": "vfind",
             "args": "--release --cpu native",
-            "global": true
+            "global": true,
+            "auto": false
         },
         "vfind-portable": {
             "dir": "vfind",
@@ -29,7 +37,8 @@
         "vloc": {
             "dir": "vloc",
             "args": "--release --cpu native",
-            "global": true
+            "global": true,
+            "auto": false
         },
         "vloc-portable": {
             "dir": "vloc",
@@ -42,7 +51,8 @@
         "vdu": {
             "dir": "vdu",
             "args": "--release --cpu native",
-            "global": true
+            "global": true,
+            "auto": false
         },
         "vdu-portable": {
             "dir": "vdu",
@@ -55,7 +65,8 @@
         "vjq": {
             "dir": "vjq",
             "args": "--release --cpu native",
-            "global": true
+            "global": true,
+            "auto": false
         },
         "vjq-portable": {
             "dir": "vjq",
@@ -68,7 +79,8 @@
         "vwc": {
             "dir": "vwc",
             "args": "--release --cpu native",
-            "global": true
+            "global": true,
+            "auto": false
         },
         "vwc-portable": {
             "dir": "vwc",

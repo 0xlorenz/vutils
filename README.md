@@ -17,6 +17,18 @@
 ## Requirements
 
 - [Valk](https://valk-lang.dev) (`0.12.2+`)
+- `vman` `0.3.6+` (for installing individual tools globally)
+
+## Installing
+
+```sh
+# Install one or more utilities globally
+vman global install github.com/0xlorenz/vutils --select vgrep
+vman global install github.com/0xlorenz/vutils --select vgrep,vfind,vjq
+
+# Or install all utilities
+vman global install github.com/0xlorenz/vutils --all
+```
 
 ## Building & Testing
 
